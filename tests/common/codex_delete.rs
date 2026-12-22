@@ -1,6 +1,4 @@
 //! Runs `codex delete`, `archive` and `unarchive` on disposable sessions and reports what changes.
-//!
-//! Side chats are not covered: only the interactive TUI creates them.
 
 use super::{
     Entry, Sandbox, Snapshot,
@@ -18,7 +16,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 type Row =
@@ -142,10 +140,9 @@ fn rows(database: &Path, label: &str, groups: &[[&str; 2]]) -> Vec<Rows> {
                 ))
             });
             let key = format!("{label}: {table}");
-            match read {
-                Ok(rows) if rows.is_empty() => {}
-                Ok(rows) => drop(found.insert(key, rows)),
-                Err(error) => drop(found.insert(format!("{key} (unreadable: {error})"), vec![])),
+            let rows = read.unwrap_or_else(|error| panic!("unreadable table {key}: {error}"));
+            if !rows.is_empty() {
+                found.insert(key, rows);
             }
         }
     }
@@ -217,10 +214,106 @@ fn thread_row_belongs_to_its_first_column() {
     assert!(!is_thread_row("db: thread_items", fork, "fork"));
 }
 
+/// The only tables that may keep rows of a deleted session. Codex cleans them in the background
+/// and sometimes exits first.
+const LEFTOVERS: [&str; 2] = [
+    "turn_metadata_1.sqlite: turns",
+    "turn_metadata_1.sqlite: facts",
+];
+
+/// Whether `command` on the sessions `ids` may have `kind` (added, changed, removed) `path`.
+fn expected(command: &str, kind: &str, path: &Path, ids: &[&str]) -> bool {
+    let name = path.file_name().unwrap().to_string_lossy();
+    // SQLite's own files. The rows are compared separately.
+    if path.starts_with("sqlite") || path.starts_with("custom-sqlite") {
+        return name.ends_with(".sqlite-shm")
+            || name.ends_with(".sqlite-wal")
+            || name.ends_with(".sqlite") && kind == "changed";
+    }
+    // Codex's log about its Windows sandbox. One file per day.
+    if path.starts_with("codex/.sandbox") {
+        return name.starts_with("sandbox.") && name.ends_with(".log") && kind != "removed";
+    }
+    // Helper scripts of one Codex process. A later process removes them if it could not.
+    if path.starts_with("codex/tmp/arg0-windows") {
+        return true;
+    }
+    // Stale locks. Codex also removes those of other sessions that no process has open.
+    if path.starts_with("codex/thread-writer-locks") {
+        return kind == "removed" && name.strip_suffix(".lock").is_some_and(is_session_id);
+    }
+    // The names of all sessions. `check` and `assert_gone` compare its lines.
+    if path == Path::new("codex/session_index.jsonl") {
+        return command == "delete" && kind == "changed";
+    }
+    let rollout = (path.starts_with("codex/sessions")
+        || path.starts_with("codex/archived_sessions"))
+        && name.starts_with("rollout-")
+        && ids.iter().any(|id| name.contains(id));
+    match command {
+        "delete" => rollout && kind == "removed",
+        // The turn that caused the refusal ends in the meantime.
+        "refused delete" => rollout && kind == "changed",
+        // The file moves. The first archive also creates the folder.
+        _ => {
+            rollout && kind != "changed"
+                || path == Path::new("codex/archived_sessions") && kind == "added"
+        }
+    }
+}
+
+#[test]
+fn only_known_changes_are_expected() {
+    let id = "00000000-0000-4000-8000-00000000000a";
+    let other = "00000000-0000-4000-8000-00000000000b";
+    let rollout = format!("codex/sessions/2026/01/01/rollout-time-{id}.jsonl");
+    let archived = format!("codex/archived_sessions/rollout-time-{id}.jsonl");
+    let foreign = rollout.replace(id, other);
+    let lock = format!("codex/thread-writer-locks/{other}.lock");
+    for (command, kind, path, allowed) in [
+        ("delete", "removed", rollout.as_str(), true),
+        ("delete", "changed", &rollout, false),
+        ("delete", "removed", &foreign, false),
+        ("refused delete", "changed", &rollout, true),
+        ("refused delete", "removed", &rollout, false),
+        ("archive", "added", &archived, true),
+        ("archive", "added", "codex/archived_sessions", true),
+        ("delete", "removed", "codex/archived_sessions", false),
+        ("delete", "removed", &lock, true),
+        ("delete", "added", &lock, false),
+        ("delete", "removed", "codex/thread-writer-locks", false),
+        ("delete", "removed", "sqlite/state_5.sqlite-wal", true),
+        ("delete", "changed", "sqlite/state_5.sqlite", true),
+        ("delete", "removed", "sqlite/state_5.sqlite", false),
+        ("delete", "changed", "codex/.sandbox/sandbox.x.log", true),
+        ("delete", "changed", "codex/config.toml", false),
+        ("delete", "changed", "codex/history.jsonl", false),
+        ("delete", "changed", "codex/session_index.jsonl", true),
+        ("delete", "removed", "codex/session_index.jsonl", false),
+        ("archive", "changed", "codex/session_index.jsonl", false),
+        ("delete", "added", "project/one/file", false),
+        ("delete", "removed", "temp/file", false),
+    ] {
+        assert_eq!(
+            expected(command, kind, Path::new(path), &[id]),
+            allowed,
+            "{command}: {kind} {path}"
+        );
+    }
+}
+
 struct State {
     files: Snapshot,
     /// In the order of `Lab::sessions`.
     rows: Vec<Rows>,
+    /// Lines of `codex/session_index.jsonl`, which only interactive sessions get.
+    index: Vec<String>,
+}
+
+impl State {
+    fn index_of(&self, id: &str) -> Vec<&String> {
+        self.index.iter().filter(|line| line.contains(id)).collect()
+    }
 }
 
 struct Lab {
@@ -298,16 +391,26 @@ impl Lab {
         self.codex(folder, &all)
     }
 
-    /// Runs one new session and records the thread that got its prompt. Returns every new thread.
     fn create(&mut self, label: &str, folder: &str, args: &[&str]) -> Vec<(String, PathBuf)> {
+        self.record(label, folder, |lab, folder, prompt| {
+            let mut all = args.to_vec();
+            all.push(prompt);
+            assert_answered(&lab.exec(folder, &all));
+        })
+    }
+
+    /// Records the thread that got the prompt given to `run`. Returns every new thread.
+    fn record(
+        &mut self,
+        label: &str,
+        folder: &str,
+        run: impl FnOnce(&Self, &Path, &str),
+    ) -> Vec<(String, PathBuf)> {
         let folder = self.sandbox.root().join("project").join(folder);
         let marker = format!("marker-{label}-{:016x}", RandomState::new().hash_one(label));
         let prompt = format!("Session {marker}");
         let before = snapshot(self.sandbox.root()).unwrap();
-        let mut all = args.to_vec();
-        all.push(&prompt);
-        let output = self.exec(&folder, &all);
-        assert_answered(&output);
+        run(self, &folder, &prompt);
         let after = snapshot(self.sandbox.root()).unwrap();
         print_diff(&format!("session {label}"), &before, &after);
         let added: Vec<_> = diff(&before, &after)
@@ -325,13 +428,74 @@ impl Lab {
             .collect();
         let own: Vec<_> = added
             .iter()
-            .filter(|(_, path)| self.read(path).contains(&prompt))
+            .filter(|(_, path)| {
+                // A side chat may start with a copy of its parent.
+                let text = self.read(path);
+                text.contains(&prompt) && !text.contains(SIDE_PROMPT)
+            })
             .collect();
         let [(id, _)] = own.as_slice() else {
             panic!("expected one new rollout with the prompt, found {own:?}");
         };
         self.add(label, id.clone(), marker, folder);
         added
+    }
+
+    /// Types `lines` into one interactive session, waiting for the answer to each, then `/exit`.
+    fn terminal(&self, folder: &Path, lines: &[&str]) {
+        let args = ["--no-daemon", "--sandbox", "read-only"];
+        println!(
+            "\ninteractive: codex {args:?}\nin: {}\ntyped: {lines:?}",
+            folder.display()
+        );
+        // Each line takes three steps: type it, press Enter, wait.
+        let (mut step, mut mark, mut since) = (0, 0, Instant::now());
+        let output = process::run_terminal(
+            &self.sandbox,
+            folder,
+            "codex",
+            &args,
+            Duration::from_secs(150),
+            &[("MASKL_MOCK_API_KEY", "mock-key")],
+            |screen| {
+                let waited = |seconds| since.elapsed() >= Duration::from_secs(seconds);
+                let line = lines.get(step / 3).copied();
+                let keys = match (step % 3, line) {
+                    _ if step / 3 > lines.len() => None,
+                    // A key, not a prompt: only wait for its effect.
+                    (1 | 2, Some(LEAVE_SIDE)) => waited(2).then_some(""),
+                    (0, _) => (waited(1) && screen.contains("AskCodextodoanything"))
+                        .then_some(line.unwrap_or("/exit")),
+                    // Enter is sent alone, once the text shows, so that it is not taken for a paste.
+                    (1, _) => {
+                        let typed = line.unwrap_or("/exit").replace(' ', "");
+                        let shown = screen.get(mark..).is_some_and(|new| new.contains(&typed));
+                        (waited(1) && shown || waited(3)).then_some("\r")
+                    }
+                    // Goes on without an answer too, so that the session always ends by itself.
+                    (_, Some(line)) => {
+                        let sent = self.sent(line.trim_start_matches("/side "));
+                        (waited(8) && sent || waited(30)).then_some("")
+                    }
+                    // The first Enter may only have picked the command from the menu.
+                    (_, None) => waited(5).then_some("\r"),
+                }?;
+                (step, mark, since) = (step + 1, screen.len(), Instant::now());
+                Some(keys.to_owned())
+            },
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        let shown = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let skip = shown.chars().count().saturating_sub(6000);
+        println!(
+            "exit: {} (timeout: {}, step: {step})\nend of the terminal output:\n{}",
+            output.status,
+            output.timed_out,
+            shown.chars().skip(skip).collect::<String>()
+        );
+        assert!(!output.timed_out, "stopped in step {step}");
+        assert!(output.status.success());
     }
 
     fn add(&mut self, label: &str, id: String, marker: String, folder: PathBuf) {
@@ -375,7 +539,17 @@ impl Lab {
                 }
             }
         }
-        State { files, rows: all }
+        let index = Path::new("codex/session_index.jsonl");
+        let index = if files.contains_key(index) {
+            self.read(index).lines().map(str::to_owned).collect()
+        } else {
+            Vec::new()
+        };
+        State {
+            files,
+            rows: all,
+            index,
+        }
     }
 
     /// Runs `command` on one session of this sandbox, always by UUID.
@@ -402,6 +576,11 @@ impl Lab {
     }
 
     fn report(&self, command: &str, affected: &[usize], before: &State, after: &State) {
+        self.show(command, affected, before, after);
+        self.check(command, affected, before, after);
+    }
+
+    fn show(&self, command: &str, affected: &[usize], before: &State, after: &State) {
         let title = format!("{command} {}", self.sessions[affected[0]].label);
         print_diff(&title, &before.files, &after.files);
         println!("\n== {title}: rows (session | table | before | after)");
@@ -427,21 +606,63 @@ impl Lab {
                 );
             }
         }
-        println!(
-            "\ncodex/history.jsonl: {}",
-            if after.files.contains_key(Path::new("codex/history.jsonl")) {
-                "present"
-            } else {
-                "not produced"
-            }
-        );
-        let changes = diff(&before.files, &after.files);
-        for path in [changes.added, changes.changed, changes.removed].concat() {
-            assert!(
-                !path.starts_with("project") && !path.starts_with("claude"),
-                "{path:?} changed"
+        for (when, state) in [("before", before), ("after", after)] {
+            print_list(
+                &format!("{title}: session_index.jsonl {when}"),
+                &state.index,
             );
         }
+        self.show_history(&title, affected);
+    }
+
+    /// Prints each `history.jsonl` line with an ID or marker. The prompts are the test's own.
+    fn show_history(&self, title: &str, affected: &[usize]) {
+        let Ok(text) = fs::read_to_string(self.sandbox.root().join("codex/history.jsonl")) else {
+            return println!("\ncodex/history.jsonl: not produced");
+        };
+        println!("\ncodex/history.jsonl: {} line(s)", text.lines().count());
+        for &n in affected {
+            let Session {
+                label, id, marker, ..
+            } = &self.sessions[n];
+            print_list(
+                &format!("{title}: history.jsonl lines of {label} (has ID, has marker, line)"),
+                text.lines()
+                    .map(|line| {
+                        (
+                            line.contains(id.as_str()),
+                            line.contains(marker.as_str()),
+                            line,
+                        )
+                    })
+                    .filter(|(id, marker, _)| *id || *marker),
+            );
+        }
+    }
+
+    /// Fails on every change that is not known to belong to `command`.
+    fn check(&self, command: &str, affected: &[usize], before: &State, after: &State) {
+        let ids: Vec<_> = affected
+            .iter()
+            .map(|&n| self.sessions[n].id.as_str())
+            .collect();
+        let changes = diff(&before.files, &after.files);
+        let unexpected: Vec<_> = [
+            ("added", changes.added),
+            ("changed", changes.changed),
+            ("removed", changes.removed),
+        ]
+        .into_iter()
+        .flat_map(|(kind, paths)| paths.into_iter().map(move |path| (kind, path)))
+        .filter(|(kind, path)| !expected(command, kind, path, &ids))
+        .collect();
+        assert!(unexpected.is_empty(), "{command}: {unexpected:?}");
+        let others = |state: &State| {
+            let mut lines = state.index.clone();
+            lines.retain(|line| !ids.iter().any(|id| line.contains(id)));
+            lines
+        };
+        assert_eq!(others(before), others(after), "session_index.jsonl");
         for n in 0..self.sessions.len() {
             if !affected.contains(&n) {
                 self.assert_untouched(n, affected, before, after);
@@ -457,13 +678,17 @@ impl Lab {
             rollouts(&after.files, id),
             "rollout of {label}"
         );
+        assert_eq!(before.index_of(id), after.index_of(id), "name of {label}");
         for table in before.rows[n].keys() {
             let kept = |state: &State| {
                 let mut rows = state.rows[n].get(table).cloned().unwrap_or_default();
                 rows.retain(|row| {
-                    !affected
-                        .iter()
-                        .any(|&a| is_thread_row(table, row, &self.sessions[a].id))
+                    !affected.iter().any(|&a| {
+                        let id = &self.sessions[a].id;
+                        // A side chat's log lines can name its parent too, and go with the chat.
+                        is_thread_row(table, row, id)
+                            || table.ends_with(": logs") && row.contains(id)
+                    })
                 });
                 rows
             };
@@ -480,15 +705,39 @@ impl Lab {
     fn assert_gone(&self, n: usize, before: &State, after: &State) {
         let Session { label, id, .. } = &self.sessions[n];
         assert!(rollouts(&after.files, id).is_empty(), "rollout of {label}");
-        let has_row = |state: &State| {
-            let mut tables = state.rows[n].iter();
-            tables.any(|(table, rows)| rows.iter().any(|row| is_thread_row(table, row, id)))
-        };
+        assert!(after.index_of(id).is_empty(), "name of {label}");
+        let mut tables = before.rows[n].iter();
         assert!(
-            has_row(before),
+            tables.any(|(table, rows)| rows.iter().any(|row| is_thread_row(table, row, id))),
             "{label} had no row, so this proves nothing"
         );
-        assert!(!has_row(after), "{label} still has a row");
+        let mut left = after.rows[n].keys().cloned().collect::<Vec<_>>();
+        left.retain(|table| !LEFTOVERS.iter().any(|known| table.ends_with(known)));
+        assert!(left.is_empty(), "{label} still has rows in {left:?}");
+    }
+
+    /// If the delete that led to `after` left rows, records whether a second delete or a later run
+    /// removes them.
+    fn follow_leftovers(&self, affected: &[usize], after: &State) {
+        if affected.iter().all(|&n| after.rows[n].is_empty()) {
+            return println!("\nleftover rows: none, so no second delete");
+        }
+        let (output, _, _) = self.step("delete", affected);
+        println!("\nleftover rows: second delete: {}", output.status);
+        let folder = &self.sessions[affected[0]].folder;
+        assert_answered(&self.exec(folder, &["Later run."]));
+        let state = self.state();
+        for &n in affected {
+            print_list(
+                &format!(
+                    "leftover rows of {} after a later run (table, rows)",
+                    self.sessions[n].label
+                ),
+                state.rows[n]
+                    .iter()
+                    .map(|(table, rows)| (table, rows.len())),
+            );
+        }
     }
 
     /// Deletes `affected[0]` and requires all of `affected` to be gone.
@@ -498,6 +747,7 @@ impl Lab {
         for &n in affected {
             self.assert_gone(n, &before, &after);
         }
+        self.follow_leftovers(affected, &after);
     }
 
     fn resume(&self, n: usize, prompt: &str) -> process::RunOutput {
@@ -529,6 +779,22 @@ impl Lab {
 fn assert_answered(output: &process::RunOutput) {
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("Hello from mock."));
+}
+
+/// Starts the prompt of every side chat and occurs nowhere else.
+const SIDE_PROMPT: &str = "Side marker-";
+
+/// F12, set as the key back to the main conversation, because a side chat refuses `/exit`. The
+/// default, Ctrl+/, depends on the keyboard layout.
+const LEAVE_SIDE: &str = "\x1b[24~";
+
+/// Answers the interactive folder question in advance, in the sandbox only.
+fn trust(sandbox: &Sandbox) -> String {
+    let folders = ["one", "two"].map(|name| {
+        let folder = sandbox.root().join("project").join(name);
+        format!("'{}' = {{ trust_level = \"trusted\" }}", folder.display())
+    });
+    format!("projects = {{ {} }}\n", folders.join(", "))
 }
 
 const A: usize = 0;
@@ -607,6 +873,7 @@ fn codex_delete_with_missing_rollout() {
     println!("delete with a missing rollout: {}", output.status);
     if output.status.success() {
         lab.assert_gone(A, &before, &after);
+        lab.follow_leftovers(&[A], &after);
     }
     lab.assert_resumes(B);
     lab.assert_resumes(C);
@@ -823,6 +1090,182 @@ fn codex_delete_of_compressed_session() {
     );
     lab.isolated();
     lab.delete(&[A]);
+    lab.assert_resumes(B);
+    lab.finish();
+}
+
+#[test]
+#[ignore]
+fn codex_interactive_session_delete() {
+    let mut lab = Lab::new(trust, |_| None);
+    for label in ["A", "B"] {
+        lab.record(label, "one", |lab, folder, prompt| {
+            lab.terminal(folder, &[prompt]);
+        });
+    }
+    lab.isolated();
+    lab.show_history("before the delete", &[A, B]);
+    let before = lab.state();
+    for session in &lab.sessions {
+        assert_eq!(before.index_of(&session.id).len(), 1, "{}", session.label);
+    }
+    let output = lab.act("delete", A);
+    let after = lab.state();
+    lab.show("delete", &[A], &before, &after);
+    // Interactive leftovers are new ground, so record everything before a check can fail.
+    lab.assert_resumes(B);
+    assert!(output.status.success());
+    lab.check("delete", &[A], &before, &after);
+    lab.assert_gone(A, &before, &after);
+    lab.follow_leftovers(&[A], &after);
+    lab.finish();
+}
+
+#[test]
+#[ignore]
+fn codex_delete_with_side_chat() {
+    let mut lab = Lab::new(
+        |sandbox| {
+            let key = "tui.keymap.global.toggle_side_conversation = \"f12\"\n";
+            trust(sandbox) + key
+        },
+        |_| None,
+    );
+    let marker = format!("marker-side-{:016x}", RandomState::new().hash_one("side"));
+    let command = format!("/side Side {marker}");
+    assert!(command.contains(SIDE_PROMPT));
+    let threads = lab.record("A", "one", |lab, folder, prompt| {
+        lab.terminal(folder, &[prompt, &command, LEAVE_SIDE]);
+    });
+    let Session { id, folder, .. } = &lab.sessions[A];
+    let side: Vec<_> = threads.iter().filter(|(other, _)| other != id).collect();
+    let [(side, _)] = side.as_slice() else {
+        panic!("not produced: a saved side chat, rollouts {threads:?}");
+    };
+    let folder = folder.clone();
+    lab.add("side chat", side.clone(), marker, folder);
+    lab.isolated();
+    let (output, before, after) = lab.step("delete", &[A]);
+    println!("delete of a session with a side chat: {}", output.status);
+    if output.status.success() {
+        lab.assert_gone(A, &before, &after);
+        lab.follow_leftovers(&[A], &after);
+    } else {
+        lab.assert_untouched(A, &[], &before, &after);
+        lab.delete(&[1]);
+        lab.delete(&[A]);
+    }
+    lab.finish();
+}
+
+/// Records whether `--no-daemon` keeps a delete away from a server that has the session open.
+#[test]
+#[ignore]
+fn codex_delete_while_a_server_runs() {
+    // Codex does not discover a server when either side is elevated.
+    const ELEVATED: &str = "([Security.Principal.WindowsPrincipal]\
+        [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(544)";
+    let mut lab = Lab::new(|_| String::new(), |_| None);
+    lab.create("A", "one", &[]);
+    lab.create("B", "one", &[]);
+    lab.isolated();
+    let elevated = process::run(
+        &lab.sandbox,
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", ELEVATED],
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    let elevated = String::from_utf8_lossy(&elevated.stdout).trim().to_owned();
+    println!("\nelevated terminal: {elevated}");
+    let before = lab.state();
+    lab.bodies.lock().unwrap().clear();
+    let Session {
+        id, marker, folder, ..
+    } = &lab.sessions[A];
+    let control = lab.sandbox.root().join("codex/app-server-control");
+    let socket = control.join("app-server-control.sock");
+    // The harness returns from each command only when it can read the whole sandbox, so after the
+    // server's end. That is why the steps are spaced by time and run in threads.
+    let (server, own, shared, explicit) = thread::scope(|scope| {
+        let pause = |seconds| thread::sleep(Duration::from_secs(seconds));
+        let server = scope.spawn(|| {
+            process::run_in(
+                &lab.sandbox,
+                folder,
+                "codex",
+                &["app-server", "--listen", "unix://"],
+                Duration::from_secs(55),
+                &[("MASKL_MOCK_API_KEY", "mock-key")],
+            )
+            .unwrap()
+        });
+        while fs::symlink_metadata(&socket).is_err() {
+            assert!(!server.is_finished(), "not produced: a running server");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let load = scope.spawn(|| {
+            let args = ["exec", "--remote", "unix://", "resume", id, "Continue."];
+            lab.codex(folder, &args)
+        });
+        while !lab.sent(marker) {
+            assert!(!load.is_finished(), "the server never resumed A");
+            thread::sleep(Duration::from_millis(50));
+        }
+        pause(5);
+        let own = scope.spawn(|| lab.act("delete", A));
+        pause(10);
+        // The control: without the flag, Codex uses the server in this sandbox's CODEX_HOME.
+        let shared = scope.spawn(|| lab.codex(folder, &["delete", "--force", id]));
+        pause(10);
+        // Shows whether the server itself can delete A, if the control did not reach it.
+        let explicit = scope.spawn(|| {
+            let args = ["delete", "--remote", "unix://", "--force", id];
+            lab.codex(folder, &args)
+        });
+        assert_answered(&load.join().unwrap());
+        (
+            server.join().unwrap(),
+            own.join().unwrap(),
+            shared.join().unwrap(),
+            explicit.join().unwrap(),
+        )
+    });
+    println!(
+        "\nserver: {} (still running at its timeout: {})\n{}",
+        server.status,
+        server.timed_out,
+        String::from_utf8_lossy(&server.stderr)
+    );
+    assert!(server.timed_out, "the server ended early");
+    let [own, shared, explicit] = [own, shared, explicit].map(|output| output.status.success());
+    println!(
+        "with --no-daemon: success {own}\nwithout it: success {shared}\n\
+         through --remote: success {explicit}"
+    );
+    println!(
+        "--no-daemon stays away from the server: {}",
+        match (own, shared, elevated.as_str()) {
+            (false, true, _) => "proven",
+            (_, _, "True") => "unproven, needs a terminal that is not elevated",
+            _ => "unproven",
+        }
+    );
+    // The server writes files of its own, so only the sessions are checked.
+    let mut after = lab.state();
+    lab.show("delete", &[A], &before, &after);
+    lab.assert_untouched(B, &[A], &before, &after);
+    if own || shared || explicit {
+        // The server can log about A after its delete removed the earlier lines. Shown, not hidden.
+        after.rows[A].retain(|table, rows| {
+            let logs = table.ends_with(": logs");
+            if logs {
+                print_list(&format!("leftover rows of A in {table}"), rows);
+            }
+            !logs
+        });
+        lab.assert_gone(A, &before, &after);
+    }
     lab.assert_resumes(B);
     lab.finish();
 }

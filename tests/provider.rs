@@ -201,6 +201,38 @@ fn snapshot_detects_changes() {
     assert_eq!(result.changed, vec![PathBuf::from("changed")]);
 }
 
+/// A Codex server leaves a Unix socket in its home.
+#[cfg(windows)]
+#[test]
+fn snapshot_records_a_unix_socket() {
+    #[link(name = "ws2_32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn socket(family: i32, kind: i32, protocol: i32) -> usize;
+        fn bind(socket: usize, address: *const u8, length: i32) -> i32;
+        fn closesocket(socket: usize) -> i32;
+    }
+    let sandbox = Sandbox::new().unwrap();
+    let project = sandbox.root().join("project");
+    let path = project.join("s");
+    // `sockaddr_un`: the family AF_UNIX (1), then the path.
+    let mut address = [0u8; 110];
+    address[0] = 1;
+    let bytes = path.to_str().unwrap().as_bytes();
+    address[2..2 + bytes.len()].copy_from_slice(bytes);
+    // Makes the standard library start Winsock.
+    let _winsock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // The address outlives the call.
+    unsafe {
+        let server = socket(1, 1, 0);
+        let length = address.len() as i32;
+        assert_eq!(bind(server, address.as_ptr(), length), 0);
+        assert_eq!(closesocket(server), 0);
+    }
+    assert_eq!(
+        snapshot(&project).unwrap(),
+        [(PathBuf::from("s"), Entry::Link(PathBuf::new()))].into()
+    );
+}
 #[cfg(windows)]
 #[test]
 fn harness_environment() {

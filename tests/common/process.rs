@@ -92,6 +92,26 @@ fn search_path(current: &Path, project: &Path) -> io::Result<Vec<PathBuf>> {
         .collect())
 }
 
+fn trusted(candidate: &Path, forbidden: &[&Path]) -> io::Result<PathBuf> {
+    let executable = resolve(candidate)?;
+    if forbidden.iter().any(|root| contains(root, &executable)) {
+        return Err(refused());
+    }
+    Ok(executable)
+}
+
+/// The program that npm's `codex.cmd` starts, because a pseudo console cannot run a script.
+/// Any other program is returned as it is.
+fn native(program: PathBuf, forbidden: &[&Path]) -> io::Result<PathBuf> {
+    if program.file_name().is_none_or(|name| name != "codex.cmd") {
+        return Ok(program);
+    }
+    // shortcut: npm's nested x64 package only, extend it when another layout is in use.
+    let package = "node_modules/@openai/codex/node_modules/@openai/codex-win32-x64";
+    let executable = "vendor/x86_64-pc-windows-msvc/bin/codex.exe";
+    trusted(&program.with_file_name(package).join(executable), forbidden)
+}
+
 fn program(name: &str, dirs: &[PathBuf], forbidden: &[&Path]) -> io::Result<PathBuf> {
     if name.is_empty()
         || !name
@@ -104,11 +124,7 @@ fn program(name: &str, dirs: &[PathBuf], forbidden: &[&Path]) -> io::Result<Path
         for extension in ["exe", "cmd", "bat", "com"] {
             let candidate = dir.join(format!("{name}.{extension}"));
             if candidate.is_file() {
-                let executable = resolve(&candidate)?;
-                if forbidden.iter().any(|root| contains(root, &executable)) {
-                    return Err(refused());
-                }
-                return Ok(executable);
+                return trusted(&candidate, forbidden);
             }
         }
     }
@@ -307,12 +323,14 @@ pub fn run_with_env(
 
 /// Checks the sandbox and builds the isolated command, still without its standard streams.
 /// Also returns the real home when the program is a provider, for `verify`.
+/// `terminal` asks for a program that can run in a pseudo console.
 fn prepare(
     sandbox: &Sandbox,
     project: &Path,
     name: &str,
     args: &[&str],
     extra: &[(&str, &str)],
+    terminal: bool,
 ) -> io::Result<(Command, Option<PathBuf>)> {
     for (key, _) in extra {
         if ![
@@ -350,7 +368,11 @@ fn prepare(
     let current = resolve(&env::current_dir()?)?;
     let temp = resolve(&env::temp_dir())?;
     let dirs = search_path(&current, &resolve(project)?)?;
-    let executable = program(name, &dirs, &[&root, &current, &temp])?;
+    let forbidden = [root.as_path(), &current, &temp];
+    let mut executable = program(name, &dirs, &forbidden)?;
+    if terminal {
+        executable = native(executable, &forbidden)?;
+    }
     let mut command = Command::new(executable);
     command.args(args).env_clear().current_dir(project);
     for key in ["SystemRoot", "ComSpec", "PATHEXT"] {
@@ -389,7 +411,7 @@ pub fn run_in(
     timeout: Duration,
     extra: &[(&str, &str)],
 ) -> io::Result<RunOutput> {
-    let (mut command, home) = prepare(sandbox, project, name, args, extra)?;
+    let (mut command, home) = prepare(sandbox, project, name, args, extra, false)?;
     let executable = PathBuf::from(command.get_program());
     // Regular temporary files avoid pipe readers hanging on inherited handles.
     let stdout = tempfile::tempfile_in(sandbox.root().join("temp"))?;
@@ -560,7 +582,7 @@ pub fn run_terminal(
     extra: &[(&str, &str)],
     mut drive: impl FnMut(&str) -> Option<String>,
 ) -> io::Result<RunOutput> {
-    let (command, home) = prepare(sandbox, project, name, args, extra)?;
+    let (command, home) = prepare(sandbox, project, name, args, extra, true)?;
     let (console_input, mut keys) = io::pipe()?;
     let (mut screen, console_output) = io::pipe()?;
     let mut handle = 0;
@@ -766,4 +788,24 @@ fn program_rejects_untrusted_locations() {
         let error = program("fixture", &dirs, &[&root]).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
+}
+
+#[test]
+fn native_resolves_only_the_npm_shim() {
+    let sandbox = Sandbox::new().unwrap();
+    let bin = resolve(&sandbox.root().join("project")).unwrap();
+    let shim = bin.join("codex.cmd");
+    let error = native(shim.clone(), &[]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    let folder = bin
+        .join("node_modules/@openai/codex/node_modules/@openai/codex-win32-x64")
+        .join("vendor/x86_64-pc-windows-msvc/bin");
+    fs::create_dir_all(&folder).unwrap();
+    let executable = folder.join("codex.exe");
+    fs::write(&executable, b"fixture").unwrap();
+    assert_eq!(native(shim.clone(), &[]).unwrap(), executable);
+    let error = native(shim, &[&bin]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    let other = bin.join("claude.exe");
+    assert_eq!(native(other.clone(), &[]).unwrap(), other);
 }

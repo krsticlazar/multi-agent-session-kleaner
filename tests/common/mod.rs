@@ -210,7 +210,11 @@ pub fn snapshot(root: &Path) -> io::Result<Snapshot> {
             if path == root {
                 return Err(refused());
             }
-            Entry::Link(fs::read_link(path)?)
+            // A Unix socket is a reparse point without a target, which is not an OS error.
+            Entry::Link(match fs::read_link(path) {
+                Err(error) if error.raw_os_error().is_none() => PathBuf::new(),
+                target => target?,
+            })
         } else if metadata.is_dir() {
             for entry in fs::read_dir(path)? {
                 walk(root, &entry?.path(), entries)?;
