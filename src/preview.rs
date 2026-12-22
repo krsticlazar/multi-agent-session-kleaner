@@ -21,6 +21,7 @@ MASKL prints a plan and changes nothing. Usage:
   maskl --plan claude delete-project FOLDER
   maskl --plan codex delete|archive|unarchive SESSION-ID...
   maskl --plan codex delete-project FOLDER
+The preview of a purge is only in the app.
 ";
 
 pub fn run(arguments: impl Iterator<Item = OsString>) -> io::Result<()> {

@@ -152,7 +152,8 @@ pub fn execute(plan: ConfirmedPlan, access: &Access) -> Report {
             // Its files have moved, so they are measured where they are now.
             let sessions = data.projects.iter().flat_map(|project| &project.sessions);
             let own = sessions.filter(|session| session.id == result.item);
-            result.after = Some(own.map(Session::size).sum());
+            // None if it is not listed at all.
+            result.after = own.map(Session::size).reduce(|a, b| a + b);
         }
         if result.status != Status::Deleted {
             continue;
@@ -160,14 +161,15 @@ pub fn execute(plan: ConfirmedPlan, access: &Access) -> Report {
         let mut sessions = operation.sessions.iter();
         if let Some(back) = sessions.find(|session| listed.contains(session.id.as_str())) {
             result.status = Status::Partial;
-            result.reason = format!("{} is listed again after it was deleted", back.id);
+            let reason = format!("{} is listed again after it was deleted", back.id);
+            add_reason(&mut result.reason, &reason);
         } else if let Some(note) = unseen {
             result.status = Status::Unknown;
-            result.reason = format!("the last check is incomplete: {note}");
+            let reason = format!("the last check is incomplete: {note}");
+            add_reason(&mut result.reason, &reason);
         }
         if let Some(copies) = kept_copies(operation) {
-            let reasons = [std::mem::take(&mut result.reason), copies];
-            result.reason = reasons.join("; ").trim_start_matches("; ").into();
+            add_reason(&mut result.reason, &copies);
         }
     }
     results.extend(plan.blocked.iter().map(|blocked| ItemResult {
@@ -179,6 +181,14 @@ pub fn execute(plan: ConfirmedPlan, access: &Access) -> Report {
         after: None,
     }));
     Report { results, data }
+}
+
+/// Keeps what is already said.
+fn add_reason(reason: &mut String, more: &str) {
+    if !reason.is_empty() {
+        reason.push_str("; ");
+    }
+    reason.push_str(more);
 }
 
 /// `claude purge PROJECT --dry-run`, for the preview and again right before the purge.
@@ -473,7 +483,8 @@ impl Executor<'_> {
                     if !still.is_empty() {
                         done.status = Status::Partial;
                         done.surprise = true;
-                        done.reason = "not everything was removed from the shared files".into();
+                        let reason = "not everything was removed from the shared files";
+                        add_reason(&mut done.reason, reason);
                         done.leftovers.extend(still);
                     }
                 }
@@ -1719,16 +1730,25 @@ fn main() {
     #[test]
     fn a_purge_must_also_clean_the_shared_files() {
         let lab = purge_lab();
+        let other = lab.fixture.home(&format!("projects/other/{C}.jsonl"));
+        let row = serde_json::json!(
+            {"type": "user", "sessionId": C, "cwd": lab.fixture.path("other")}
+        );
+        write(&other, &format!("{row}\n"));
         let plan = lab.purge(lab.dry_run());
         // The dry run keeps listing the settings entry and the prompts.
         let script = lab.fixture.path("bin/--yes.txt");
         let text = fs::read_to_string(&script).unwrap();
-        let lines: Vec<_> = text.lines().take(3).map(str::to_owned).collect();
+        let mut lines: Vec<_> = text.lines().take(3).map(str::to_owned).collect();
+        lines.push(format!("remove|{}", other.display()));
         lab.script("--yes", &lines);
         let results = lab.execute(&plan);
         assert_eq!(statuses(&results), [Partial], "{results:?}");
         assert_eq!(results[0].leftovers.len(), 2, "{results:?}");
         assert!(results[0].leftovers[1].contains("history.jsonl"));
+        // Both problems are said.
+        assert_reason(&results[0], &format!("{C}.jsonl is gone too"));
+        assert_reason(&results[0], "removed from the shared files");
     }
 
     #[test]
@@ -1756,6 +1776,19 @@ fn main() {
         let results = lab.delete(&[A, B]);
         assert_eq!(statuses(&results), [Unknown, Skipped], "{results:?}");
         assert_reason(&results[0], "cannot be checked");
+        assert_eq!(results[0].reclaimed(), None);
+
+        // The same after an archive.
+        let lab = Lab::codex(&[A]);
+        moves(&lab, A, true, true, true);
+        let script = lab.fixture.path(&format!("bin/{A}.txt"));
+        let (home, away) = (lab.fixture.path("codex č 東"), lab.fixture.path("away"));
+        let text = fs::read_to_string(&script).unwrap();
+        let rename = format!("rename|{}|{}\n", home.display(), away.display());
+        fs::write(&script, text + &rename).unwrap();
+        let results = lab.execute(&lab.plan(Request::Archive(&ids(&[A]))));
+        assert_eq!(statuses(&results), [Unknown], "{results:?}");
+        assert!(results[0].before.is_some());
         assert_eq!(results[0].reclaimed(), None);
 
         let lab = purge_lab();
