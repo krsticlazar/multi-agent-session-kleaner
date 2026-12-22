@@ -1,0 +1,277 @@
+use super::{FOLDERS, Sandbox, contains, refused, resolve};
+use std::{
+    env,
+    fs::File,
+    io::{self, Read, Seek, SeekFrom},
+    os::windows::{io::AsRawHandle, process::CommandExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
+    System::{Diagnostics::ToolHelp::*, JobObjects::*, Threading::*},
+};
+
+struct Handle(HANDLE);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+fn job() -> io::Result<Handle> {
+    // Closing this job terminates every process assigned to it, including descendants.
+    let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let job = Handle(handle);
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if unsafe {
+        SetInformationJobObject(
+            job.0,
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of_val(&limits) as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(job)
+}
+
+fn resume(pid: u32) -> io::Result<()> {
+    // A newly created suspended process has one primary thread.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let snapshot = Handle(snapshot);
+    let mut entry = THREADENTRY32 {
+        dwSize: size_of::<THREADENTRY32>() as u32,
+        ..Default::default()
+    };
+    let mut found = unsafe { Thread32First(snapshot.0, &mut entry) };
+    while found != 0 {
+        if entry.th32OwnerProcessID == pid {
+            let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let handle = Handle(handle);
+            if unsafe { ResumeThread(handle.0) } == u32::MAX {
+                return Err(io::Error::last_os_error());
+            }
+            return Ok(());
+        }
+        entry.dwSize = size_of::<THREADENTRY32>() as u32;
+        found = unsafe { Thread32Next(snapshot.0, &mut entry) };
+    }
+    Err(io::Error::last_os_error())
+}
+
+fn search_path(current: &Path, project: &Path) -> io::Result<Vec<PathBuf>> {
+    let path = env::var_os("PATH").ok_or_else(refused)?;
+    Ok(env::split_paths(&path)
+        .filter_map(|p| resolve(&p).ok())
+        .filter(|p| {
+            p.is_dir()
+                && !(contains(p, current) && contains(current, p))
+                && !(contains(p, project) && contains(project, p))
+        })
+        .collect())
+}
+
+fn program(name: &str, dirs: &[PathBuf], forbidden: &[&Path]) -> io::Result<PathBuf> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(refused());
+    }
+    for dir in dirs {
+        for extension in ["exe", "cmd", "bat", "com"] {
+            let candidate = dir.join(format!("{name}.{extension}"));
+            if candidate.is_file() {
+                let executable = resolve(&candidate)?;
+                if forbidden.iter().any(|root| contains(root, &executable)) {
+                    return Err(refused());
+                }
+                return Ok(executable);
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "program not found on PATH",
+    ))
+}
+
+const STOP_GRACE: Duration = Duration::from_secs(2);
+
+fn wait_for_exit(child: &mut Child, timeout: Duration) -> io::Result<Option<ExitStatus>> {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if start.elapsed() >= timeout {
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn stop_job(job: &Handle, child: &mut Child) -> io::Result<ExitStatus> {
+    // Terminate any remaining descendants, even when the original process exited normally.
+    if unsafe { TerminateJobObject(job.0, 1) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let start = Instant::now();
+    loop {
+        let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        if unsafe {
+            QueryInformationJobObject(
+                job.0,
+                JobObjectBasicAccountingInformation,
+                (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                size_of_val(&accounting) as u32,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if accounting.ActiveProcesses == 0
+            && let Some(status) = child.try_wait()?
+        {
+            return Ok(status);
+        }
+        if start.elapsed() >= STOP_GRACE {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "process tree did not stop",
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn read_capture(mut file: File) -> io::Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    let length = file.metadata()?.len();
+    file.take(length).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub struct RunOutput {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
+}
+
+pub fn run(
+    sandbox: &Sandbox,
+    name: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> io::Result<RunOutput> {
+    let root = sandbox.guard().check(sandbox.root())?;
+    for folder in FOLDERS {
+        let path = sandbox.guard().check(&sandbox.root().join(folder))?;
+        if !contains(&root, &path) || contains(&path, &root) || !path.is_dir() {
+            return Err(refused());
+        }
+    }
+    let project = sandbox.root().join("project");
+    let current = resolve(&env::current_dir()?)?;
+    let temp = resolve(&env::temp_dir())?;
+    let dirs = search_path(&current, &resolve(&project)?)?;
+    let executable = program(name, &dirs, &[&root, &current, &temp])?;
+    // Regular temporary files avoid pipe readers hanging on inherited handles.
+    let stdout = tempfile::tempfile_in(sandbox.root().join("temp"))?;
+    let stderr = tempfile::tempfile_in(sandbox.root().join("temp"))?;
+    let mut command = Command::new(executable);
+    command
+        .args(args)
+        .env_clear()
+        .current_dir(project)
+        .stdin(Stdio::null())
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .creation_flags(CREATE_SUSPENDED);
+    for key in ["SystemRoot", "ComSpec", "PATHEXT"] {
+        if let Some(value) = env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    command.env("PATH", env::join_paths(dirs).map_err(io::Error::other)?);
+    for (key, folder) in [
+        ("CODEX_HOME", "codex"),
+        ("CODEX_SQLITE_HOME", "sqlite"),
+        ("CLAUDE_CONFIG_DIR", "claude"),
+        ("USERPROFILE", "profile"),
+        ("HOME", "profile"),
+        ("APPDATA", "appdata"),
+        ("LOCALAPPDATA", "localappdata"),
+        ("TEMP", "temp"),
+        ("TMP", "temp"),
+    ] {
+        command.env(key, sandbox.root().join(folder));
+    }
+    command
+        .env("HTTP_PROXY", "http://127.0.0.1:1")
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("NO_PROXY", "127.0.0.1,localhost");
+
+    let job = job()?;
+    let mut child = command.spawn()?;
+    drop(command);
+    // Assign before any provider code can execute or spawn children.
+    if unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) } == 0 {
+        let error = io::Error::last_os_error();
+        child.kill()?;
+        if wait_for_exit(&mut child, STOP_GRACE)?.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "suspended process did not stop",
+            ));
+        }
+        return Err(error);
+    }
+    if let Err(error) = resume(child.id()) {
+        stop_job(&job, &mut child)?;
+        return Err(error);
+    }
+    let status = wait_for_exit(&mut child, timeout)?;
+    let exit = stop_job(&job, &mut child)?;
+    Ok(RunOutput {
+        timed_out: status.is_none(),
+        status: status.unwrap_or(exit),
+        stdout: read_capture(stdout)?,
+        stderr: read_capture(stderr)?,
+    })
+}
+
+#[test]
+fn program_rejects_untrusted_locations() {
+    let sandbox = Sandbox::new().unwrap();
+    let project = sandbox.root().join("project");
+    let bin = project.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(bin.join("fixture.cmd"), b"@echo fixture").unwrap();
+    let dirs = [resolve(&bin).unwrap()];
+    for root in [sandbox.root(), project.as_path(), env::temp_dir().as_path()] {
+        let root = resolve(root).unwrap();
+        let error = program("fixture", &dirs, &[&root]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+}
