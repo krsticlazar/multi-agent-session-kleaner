@@ -6,7 +6,7 @@ use crate::{
     },
     store::{self, Env, Memo},
 };
-use rusqlite::{Connection, OpenFlags, Transaction, params_from_iter};
+use rusqlite::{Connection, OpenFlags, Transaction, params_from_iter, types::ValueRef};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -568,21 +568,27 @@ pub fn state(roots: &[Root]) -> Result<State, String> {
 }
 
 /// Rows of one session in one table.
-#[derive(Debug, PartialEq, Eq)]
 pub struct Rows {
-    pub database: PathBuf,
+    pub id: String,
     pub table: String,
-    pub count: i64,
+    pub count: usize,
 }
 
-/// Every row with the session's ID in any column, in all databases of all folders.
-pub fn rows(roots: &[Root], id: &str) -> Result<Vec<Rows>, String> {
+/// The rows of the sessions in one file, or why it cannot be read.
+pub struct Database {
+    pub path: PathBuf,
+    pub rows: Result<Vec<Rows>, String>,
+}
+
+/// Every row with one of the IDs in any column, in all `.sqlite` files of all folders. Each file is
+/// read once.
+pub fn rows(roots: &[Root], ids: &[&str]) -> Result<Vec<Database>, String> {
     let mut notes = Vec::new();
     let folders = database_folders(roots, &mut notes);
     if let Some(reason) = notes.first() {
         return Err(reason.to_string());
     }
-    let mut rows = Vec::new();
+    let mut databases = Vec::new();
     for folder in folders {
         let entries = fs::read_dir(folder).and_then(Iterator::collect::<io::Result<Vec<_>>>);
         for entry in entries.map_err(|error| format!("{}: {error}", folder.display()))? {
@@ -591,20 +597,16 @@ pub fn rows(roots: &[Root], id: &str) -> Result<Vec<Rows>, String> {
                 .extension()
                 .is_some_and(|extension| extension == "sqlite")
             {
-                let found = read_database(folder, &path, |transaction| count(transaction, id))
-                    .map_err(|(_, detail)| unreadable(&path, &detail))?;
-                rows.extend(found.into_iter().map(|(table, count)| Rows {
-                    database: path.clone(),
-                    table,
-                    count,
-                }));
+                let rows = read_database(folder, &path, |transaction| count(transaction, ids))
+                    .map_err(|(_, detail)| unreadable(&path, &detail));
+                databases.push(Database { path, rows });
             }
         }
     }
-    Ok(rows)
+    Ok(databases)
 }
 
-fn count(transaction: &Transaction, id: &str) -> rusqlite::Result<Vec<(String, i64)>> {
+fn count(transaction: &Transaction, ids: &[&str]) -> rusqlite::Result<Vec<Rows>> {
     let names = |sql: &str, table: &[&str]| {
         transaction
             .prepare(sql)?
@@ -612,26 +614,39 @@ fn count(transaction: &Transaction, id: &str) -> rusqlite::Result<Vec<(String, i
             .collect::<rusqlite::Result<Vec<String>>>()
     };
     let quoted = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
+    let longest = ids.iter().map(|id| id.len()).max().unwrap_or(0);
     let mut found = Vec::new();
     for table in names(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
         &[],
     )? {
         // SQLite knows the length without loading the text, so long texts are not read.
-        let matches: Vec<_> = names("SELECT name FROM pragma_table_info(?1)", &[&table])?
+        let columns: Vec<_> = names("SELECT name FROM pragma_table_info(?1)", &[&table])?
             .iter()
             .map(|column| quoted(column))
-            .map(|column| format!("(octet_length({column}) = octet_length(?1) AND {column} = ?1)"))
+            .map(|column| {
+                format!("CASE WHEN octet_length({column}) <= {longest} THEN {column} END")
+            })
             .collect();
-        let sql = format!(
-            "SELECT count(*) FROM {} WHERE {}",
-            quoted(&table),
-            matches.join(" OR ")
-        );
-        let count = transaction.query_row(&sql, [id], |row| row.get(0))?;
-        if count > 0 {
-            found.push((table, count));
+        let sql = format!("SELECT {} FROM {}", columns.join(", "), quoted(&table));
+        let mut counts = vec![0; ids.len()];
+        let mut statement = transaction.prepare(&sql)?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let mut hits = HashSet::new();
+            for column in 0..columns.len() {
+                if let ValueRef::Text(text) = row.get_ref(column)? {
+                    hits.extend(ids.iter().position(|id| id.as_bytes() == text));
+                }
+            }
+            hits.into_iter().for_each(|id: usize| counts[id] += 1);
         }
+        let counted = ids.iter().zip(counts).filter(|(_, count)| *count > 0);
+        found.extend(counted.map(|(id, count)| Rows {
+            id: id.to_string(),
+            table: table.clone(),
+            count,
+        }));
     }
     Ok(found)
 }

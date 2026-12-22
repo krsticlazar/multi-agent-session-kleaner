@@ -369,7 +369,6 @@ fn timeout_kills_live_descendant() {
     let pid_file = project.join("descendant.pid");
     let marker = project.join("late-marker");
     let timeout = Duration::from_secs(5);
-    let start = Instant::now();
     // The parent waits for a child that publishes its PID before attempting a delayed write.
     let script = "& (Join-Path $PSHOME 'powershell.exe') -NoProfile -NonInteractive -Command 'Set-Content -LiteralPath descendant.pid -Value $PID; Start-Sleep -Seconds 15; Set-Content -LiteralPath late-marker -Value late'";
     thread::scope(|scope| {
@@ -387,9 +386,11 @@ fn timeout_kills_live_descendant() {
             {
                 break pid;
             }
-            assert!(start.elapsed() < timeout, "descendant never started");
+            assert!(!run.is_finished(), "descendant never started");
             thread::sleep(Duration::from_millis(20));
         };
+        // Not from the launch, which can take seconds while other tests start programs.
+        let start = Instant::now();
         let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
         assert!(!handle.is_null(), "could not open live descendant");
         let handle = unsafe { OwnedHandle::from_raw_handle(handle) };

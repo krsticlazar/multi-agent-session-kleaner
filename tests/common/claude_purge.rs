@@ -719,6 +719,9 @@ fn claude_executor_purges_a_project() {
     let state = shared(root);
     assert!(!state.projects.contains_key(&slashes(target.path())));
     assert!(!state.history.iter().any(|line| is_line_of(line, target)));
+    // For the record: what the executor's last check has to understand.
+    println!("\ndry run of the purged project:");
+    run_purge(&case.sandbox, &path, "--dry-run", &url);
     assert!(!resumes(&case, 0), "the purged session resumed");
     assert!(resumes(&case, 1), "another project lost its session");
     assert_end(&case);

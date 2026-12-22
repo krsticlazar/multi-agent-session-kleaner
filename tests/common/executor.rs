@@ -30,6 +30,9 @@ pub enum Mode {
     /// Only makes the plan.
     Preview,
     Execute,
+    /// Executes a plan to archive, or to bring back from the archive.
+    Archive,
+    Unarchive,
     /// Waits for `go` between the plan and its execution.
     Wait,
 }
@@ -45,10 +48,15 @@ pub struct Answer {
 impl Answer {
     #[track_caller]
     pub fn assert_deleted(&self, count: usize) {
+        self.assert_all("Deleted", count);
+    }
+
+    #[track_caller]
+    pub fn assert_all(&self, expected: &str, count: usize) {
         assert!(self.blocked.is_empty(), "{self:?}");
         assert_eq!(self.results.len(), count, "{self:?}");
         let mut statuses = self.results.iter().map(|[_, status, _]| status);
-        assert!(statuses.all(|status| status == "Deleted"), "{self:?}");
+        assert!(statuses.all(|status| status == expected), "{self:?}");
     }
 }
 
@@ -66,6 +74,11 @@ pub fn run(
         "targets": targets,
         "preview": mode == Mode::Preview,
         "wait": mode == Mode::Wait,
+        "archive": match mode {
+            Mode::Archive => Some(true),
+            Mode::Unarchive => Some(false),
+            _ => None,
+        },
     });
     fs::write(file(REQUEST_FILE), request.to_string()).unwrap();
     println!("\nexecutor: {request}");
@@ -158,7 +171,11 @@ fn executor_process() {
             dry_run: execute::dry_run(&program, project, &folder, timeout),
         }
     } else {
-        Request::Delete(&targets)
+        match request["archive"].as_bool() {
+            Some(true) => Request::Archive(&targets),
+            Some(false) => Request::Unarchive(&targets),
+            None => Request::Delete(&targets),
+        }
     };
     let plan = plan::plan(&data, program.version, &request_for_plan, &check_paths);
     println!("{plan:#?}");
@@ -189,6 +206,9 @@ fn executor_process() {
         };
         let report = execute::execute(plan, &access);
         println!("{:#?}", report.results);
+        if !request["archive"].is_null() {
+            assert!(report.results.iter().all(|r| r.reclaimed() == Some(0)));
+        }
         for result in report.results {
             let status = format!("{:?}", result.status);
             results.push([result.item, status, result.reason]);

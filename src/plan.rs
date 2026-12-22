@@ -254,7 +254,7 @@ pub fn check_paths(files: &[PlannedFile], folders: &[PlannedFolder]) -> Result<(
 pub type PathCheck<'a> = &'a dyn Fn(&[PlannedFile], &[PlannedFolder]) -> Result<(), String>;
 
 /// The same for a session file and its compressed form. Codex keeps the first name for both.
-fn unpacked(path: &Path) -> String {
+pub fn unpacked(path: &Path) -> String {
     let key = key(path);
     key.strip_suffix(".zst").map(str::to_owned).unwrap_or(key)
 }
@@ -925,6 +925,15 @@ impl Item {
 }
 
 impl DryRun {
+    /// The settings entry and the prompts, which are parts of files that stay.
+    pub fn shared(&self) -> impl Iterator<Item = &str> {
+        let shared = |item: &&Item| matches!(item.kind, ItemKind::Config | ItemKind::Filter);
+        self.items
+            .iter()
+            .filter(shared)
+            .map(|item| item.value.as_str())
+    }
+
     /// Reads the standard output and the standard error. An item that is not understood makes the
     /// whole plan unknown, and a note is kept for the user.
     pub fn parse(output: &str, errors: &str) -> Result<Self, String> {

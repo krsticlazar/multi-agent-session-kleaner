@@ -208,7 +208,11 @@ impl Drop for Sandbox {
         if self.guard.check(&self.root).is_ok()
             && fs::symlink_metadata(&self.root).is_ok_and(|m| !link(&m))
         {
-            remove_tree(&self.root).expect("sandbox cleanup failed");
+            match remove_tree(&self.root) {
+                // A second panic would hide the first one.
+                Err(error) if std::thread::panicking() => println!("sandbox cleanup: {error}"),
+                result => result.expect("sandbox cleanup failed"),
+            }
         }
     }
 }

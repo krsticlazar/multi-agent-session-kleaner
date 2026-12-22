@@ -1381,6 +1381,49 @@ fn codex_interactive_session_delete() {
     lab.finish();
 }
 
+/// Interactive sessions have a name in `session_index.jsonl`, which must stay.
+#[test]
+#[ignore]
+fn codex_executor_archives_an_interactive_session() {
+    let mut lab = Lab::new(trust, |_| None);
+    for label in ["A", "B"] {
+        lab.record(label, "one", |lab, folder, prompt| {
+            lab.terminal(folder, &[prompt]);
+        });
+    }
+    lab.isolated();
+    let id = &lab.sessions[A].id;
+    let start = lab.state();
+    assert_eq!(start.index_of(id).len(), 1, "not an interactive session");
+    let content = |state: &State| {
+        let files = rollouts(&state.files, id);
+        files.values().map(|e| format!("{e:?}")).collect::<Vec<_>>()
+    };
+    let mut before = start;
+    for (mode, status, folder) in [
+        (Mode::Archive, "Archived", "codex/archived_sessions"),
+        (Mode::Unarchive, "Unarchived", "codex/sessions"),
+        (Mode::Archive, "Archived", "codex/archived_sessions"),
+    ] {
+        let answer = lab.executor(mode, &[A]);
+        let after = lab.state();
+        lab.report("archive", &[A], &before, &after);
+        answer.assert_all(status, 1);
+        let files = rollouts(&after.files, id);
+        assert!(!files.is_empty() && files.keys().all(|path| path.starts_with(folder)));
+        assert_eq!(content(&before), content(&after));
+        assert_eq!(before.index_of(id), after.index_of(id));
+        before = after;
+        if mode == Mode::Unarchive {
+            lab.assert_resumes(A);
+            before = lab.state();
+        }
+    }
+    lab.assert_resumes(B);
+    lab.execute(&[A], &[A]);
+    lab.finish();
+}
+
 #[test]
 #[ignore]
 fn codex_delete_with_side_chat() {

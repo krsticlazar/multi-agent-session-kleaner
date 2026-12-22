@@ -15,6 +15,7 @@ mod model;
 // The interface will use the planner.
 #[allow(dead_code)]
 mod plan;
+mod preview;
 mod proc;
 #[cfg(windows)]
 #[allow(dead_code)]
@@ -29,6 +30,9 @@ use eframe::egui;
 fn main() -> eframe::Result {
     if std::env::args_os().skip(1).any(|arg| arg == "--dump") {
         std::process::exit(dump::run().is_err().into());
+    }
+    if std::env::args_os().skip(1).any(|arg| arg == "--plan") {
+        std::process::exit(preview::run(std::env::args_os().skip(1)).is_err().into());
     }
     // Mica needs an alpha surface; some OpenGL drivers cannot make one, so retry opaque once.
     let mut result = run(cfg!(windows));

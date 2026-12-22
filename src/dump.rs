@@ -12,7 +12,6 @@ use std::{
 };
 
 pub fn run() -> io::Result<()> {
-    #[cfg(windows)]
     connect_output()?;
     let data = inventory::collect(&|name| std::env::var_os(name), Processes::read);
     let mut text = String::new();
@@ -24,7 +23,7 @@ pub fn run() -> io::Result<()> {
 
 /// The release exe is not a console program: a redirect works, but a terminal must be attached.
 #[cfg(windows)]
-fn connect_output() -> io::Result<()> {
+pub fn connect_output() -> io::Result<()> {
     use std::os::windows::io::IntoRawHandle;
     use windows_sys::Win32::{
         Storage::FileSystem::{FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType},
@@ -54,6 +53,11 @@ fn connect_output() -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
     }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn connect_output() -> io::Result<()> {
     Ok(())
 }
 

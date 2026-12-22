@@ -102,6 +102,8 @@ pub fn inventory(env: Env, roots: &[Root], transcripts: &mut Memo<Transcript>) -
         .filter(|root| root.kind == RootKind::ClaudeHome)
         .find_map(Root::ready)
     else {
+        const MISSING: &str = "the Claude home is missing or cannot be read";
+        out.notes.push(MISSING);
         return out;
     };
     if store::var(env, "CLAUDE_CODE_DEBUG_LOGS_DIR").is_some()

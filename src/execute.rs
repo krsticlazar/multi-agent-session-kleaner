@@ -4,10 +4,10 @@
 use crate::{
     codex,
     inventory::{self, Cache, ProviderData},
-    model::Provider,
+    model::{Provider, Root, Session},
     plan::{
         self, Acknowledgement, ConfirmedPlan, DryRun, Method, Operation, PlannedFile,
-        PlannedFolder, Request, SAFE_PURGE, check_paths,
+        PlannedFolder, Request, SAFE_PURGE, check_paths, unpacked,
     },
     proc::Processes,
     run::{self, Outcome, Program},
@@ -41,6 +41,10 @@ pub struct Access<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Deleted,
+    /// It moved to the archive. This frees no space.
+    Archived,
+    /// It moved back from the archive.
+    Unarchived,
     /// Nothing was tried.
     Skipped,
     /// Some of it is gone.
@@ -52,7 +56,7 @@ pub enum Status {
     Unknown,
 }
 
-/// What happened to one operation of the plan.
+/// What happened to one operation of the plan, or to one blocked item.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemResult {
     /// The ID of the main session, or the project path for a purge.
@@ -62,10 +66,21 @@ pub struct ItemResult {
     pub reason: String,
     /// What was found afterwards. `Operation::leftovers` has the traces that are not looked for.
     pub leftovers: Vec<String>,
+    /// The measured length of its files before and after. `None` if it could not be measured, and
+    /// for a blocked item. Space inside Codex's databases does not count: it is not given back.
+    pub before: Option<u64>,
+    pub after: Option<u64>,
+}
+
+impl ItemResult {
+    pub fn reclaimed(&self) -> Option<u64> {
+        Some(self.before?.saturating_sub(self.after?))
+    }
 }
 
 pub struct Report {
-    /// One for each operation, in the order of the plan.
+    /// One for each operation, in the order of the plan, then one for each blocked item, so that a
+    /// batch with blocked items never looks like a full success.
     pub results: Vec<ItemResult>,
     /// The inventory after the last operation.
     pub data: ProviderData,
@@ -96,6 +111,7 @@ pub fn execute(plan: ConfirmedPlan, access: &Access) -> Report {
         access,
         provider: plan.provider,
         accepted: &plan.acknowledgements,
+        warnings: &plan.warnings,
         cache: Cache::default(),
     };
     let mut results: Vec<ItemResult> = Vec::new();
@@ -105,6 +121,7 @@ pub fn execute(plan: ConfirmedPlan, access: &Access) -> Report {
             Method::Purge { command, .. } => command.get(2).cloned().unwrap_or_default(),
             _ => operation.sessions[0].id.clone(),
         };
+        let before = space(operation);
         let done = match &stopped {
             Some(reason) => Done::untouched(Status::Skipped, reason),
             None => executor.operation(operation),
@@ -117,6 +134,8 @@ pub fn execute(plan: ConfirmedPlan, access: &Access) -> Report {
             status: done.status,
             reason: done.reason,
             leftovers: done.leftovers,
+            before,
+            after: space(operation),
         });
     }
 
@@ -129,6 +148,12 @@ pub fn execute(plan: ConfirmedPlan, access: &Access) -> Report {
         .collect();
     let unseen = data.notes.iter().find(|note| !plan.notes.contains(note));
     for (result, operation) in results.iter_mut().zip(&plan.operations) {
+        if archives(&operation.method).is_some() {
+            // Its files have moved, so they are measured where they are now.
+            let sessions = data.projects.iter().flat_map(|project| &project.sessions);
+            let own = sessions.filter(|session| session.id == result.item);
+            result.after = Some(own.map(Session::size).sum());
+        }
         if result.status != Status::Deleted {
             continue;
         }
@@ -140,7 +165,19 @@ pub fn execute(plan: ConfirmedPlan, access: &Access) -> Report {
             result.status = Status::Unknown;
             result.reason = format!("the last check is incomplete: {note}");
         }
+        if let Some(copies) = kept_copies(operation) {
+            let reasons = [std::mem::take(&mut result.reason), copies];
+            result.reason = reasons.join("; ").trim_start_matches("; ").into();
+        }
     }
+    results.extend(plan.blocked.iter().map(|blocked| ItemResult {
+        item: blocked.item.clone(),
+        status: Status::Skipped,
+        reason: blocked.reasons.join("; "),
+        leftovers: Vec::new(),
+        before: None,
+        after: None,
+    }));
     Report { results, data }
 }
 
@@ -202,6 +239,7 @@ struct Executor<'a> {
     access: &'a Access<'a>,
     provider: Provider,
     accepted: &'a [Acknowledgement],
+    warnings: &'a [String],
     cache: Cache,
 }
 
@@ -213,8 +251,15 @@ impl Executor<'_> {
                 let delete = |command: &Vec<String>| command.get(2).is_some_and(|c| c == "delete");
                 if commands.iter().all(delete) {
                     self.delete_with_codex(operation, commands)
+                } else if let (Some(archived), [command]) =
+                    (archives(&operation.method), commands.as_slice())
+                {
+                    self.archive(operation, command, archived)
                 } else {
-                    Done::untouched(Status::Unsupported, "only deleting is supported")
+                    Done::untouched(
+                        Status::Unsupported,
+                        "only deleting and archiving are supported",
+                    )
                 }
             }
             Method::Purge { command, .. } => self.purge(operation, command),
@@ -245,6 +290,10 @@ impl Executor<'_> {
         let mut needed = fresh.acknowledgements.iter();
         if !needed.all(|needed| self.accepted.contains(needed)) {
             return Err("the program's version has changed since the preview".into());
+        }
+        let mut warnings = fresh.warnings.iter();
+        if let Some(new) = warnings.find(|warning| !self.warnings.contains(warning)) {
+            return Err(format!("this is new since the preview: {new}"));
         }
         let operation = fresh.operations.first().cloned();
         Ok((data, operation.ok_or("there is nothing to delete")?))
@@ -277,6 +326,13 @@ impl Executor<'_> {
                 .and_then(|program| Ok((self.recheck(&program, operation, at)?, program)));
             let program = match checked {
                 Ok((data, program)) => {
+                    // Without readable databases, the result could not be checked.
+                    if before.is_none()
+                        && let Err(reason) = scan(operation, &data.roots)
+                    {
+                        failure = Some((Status::Failed, reason));
+                        break;
+                    }
                     before.get_or_insert(data);
                     program
                 }
@@ -306,6 +362,36 @@ impl Executor<'_> {
         verify_codex(operation, &before, &reported, failure)
     }
 
+    /// Moves one session into the archive, or back if `archived` is false.
+    fn archive(&mut self, operation: &Operation, command: &[String], archived: bool) -> Done {
+        let id = [operation.sessions[0].id.clone()];
+        let request = if archived {
+            Request::Archive(&id)
+        } else {
+            Request::Unarchive(&id)
+        };
+        let checked = self
+            .find()
+            .and_then(|program| Ok((self.plan_again(&program, &request)?, program)));
+        let (before, program) = match checked {
+            Ok(((data, fresh), program)) if is_rest(operation, &fresh, 0) => (data, program),
+            Ok(_) => {
+                return Done::untouched(Status::Skipped, "it has changed since the preview");
+            }
+            Err(reason) => return Done::untouched(Status::Skipped, reason),
+        };
+        let access = self.access;
+        let output = run::run(
+            &program.path,
+            &command[1..],
+            access.folder,
+            access.timeout,
+            OUTPUT_LIMIT,
+        );
+        let after = self.collect();
+        verify_archive(operation, &before, &after, archived, problem(&output))
+    }
+
     fn delete_files(&mut self, operation: &Operation) -> Done {
         let checked = self
             .find()
@@ -318,7 +404,8 @@ impl Executor<'_> {
             .map(|reason| (Status::Failed, reason));
         let left = remaining(operation);
         let total = operation.files.len() + operation.folders.len();
-        judge(total - left.len(), total, failure, left, Vec::new())
+        let gone = total - left.len();
+        checked_roots(operation, judge(gone, total, failure, left, Vec::new()))
     }
 
     fn purge(&mut self, operation: &Operation, command: &[String]) -> Done {
@@ -346,6 +433,11 @@ impl Executor<'_> {
             Ok(_) => return skipped("the project's data has changed since the preview".into()),
             Err(reason) => return skipped(reason),
         };
+        let memory = || -> Vec<_> {
+            let memory = purged_memory(operation).filter(|path| !is_gone(path));
+            memory.map(|path| (size(&path).ok(), path)).collect()
+        };
+        let memory_before = memory();
         let output = run::run(
             &program.path,
             &command[1..],
@@ -353,19 +445,99 @@ impl Executor<'_> {
             access.timeout,
             OUTPUT_LIMIT,
         );
+        let memory_after = memory();
         let left = remaining(operation);
         let total = operation.files.len() + operation.folders.len();
         let gone = total - left.len();
-        let memory = purged_memory(operation).filter(|path| !is_gone(path));
-        let left: Vec<_> = left.into_iter().chain(memory.map(shown)).collect();
-        judge(
-            gone,
-            total,
-            problem(&output),
-            left,
-            lost(operation, &before),
-        )
+        let memory_left = memory_after.iter().map(|(_, path)| shown(path.clone()));
+        let left: Vec<_> = left.into_iter().chain(memory_left).collect();
+        let failure = problem(&output);
+        let mut done = judge(gone, total, failure, left, lost(operation, &before));
+
+        let again = || dry_run(&program, project, access.folder, access.timeout);
+        if done.status == Status::Failed && !matches!(output.outcome, Outcome::NotStarted(_)) {
+            // The purge can have removed only what the inventory does not list.
+            let same = matches!((&operation.method, again()),
+                (Method::Purge { dry_run, .. }, Ok(now)) if *dry_run == now);
+            if !same || memory_before != memory_after {
+                done.status = Status::Partial;
+                done.reason += "; some of the project's other data is gone or cannot be checked";
+            }
+        } else if done.status == Status::Deleted {
+            match again() {
+                Ok(now) => {
+                    let still: Vec<_> = now
+                        .shared()
+                        .map(|item| format!("{item} still has data of the project"))
+                        .collect();
+                    if !still.is_empty() {
+                        done.status = Status::Partial;
+                        done.surprise = true;
+                        done.reason = "not everything was removed from the shared files".into();
+                        done.leftovers.extend(still);
+                    }
+                }
+                Err(_) => done
+                    .leftovers
+                    .push("the prompts and the settings entry were not checked".into()),
+            }
+        }
+        checked_roots(operation, done)
     }
+}
+
+/// Whether the operation archives (`true`) or unarchives (`false`) a session.
+fn archives(method: &Method) -> Option<bool> {
+    let Method::Run(commands) = method else {
+        return None;
+    };
+    match commands.first()?.get(2)?.as_str() {
+        "archive" => Some(true),
+        "unarchive" => Some(false),
+        _ => None,
+    }
+}
+
+/// The length of what is there now, without following links. Something that is gone has none.
+fn size(path: &Path) -> io::Result<u64> {
+    let metadata = match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        metadata => metadata?,
+    };
+    if !metadata.is_dir() {
+        return Ok(metadata.len());
+    }
+    fs::read_dir(path)?.map(|entry| size(&entry?.path())).sum()
+}
+
+fn space(operation: &Operation) -> Option<u64> {
+    check_roots(operation).ok()?;
+    let files = operation
+        .files
+        .iter()
+        .map(|planned| size(&planned.file.path));
+    let purge = matches!(operation.method, Method::Purge { .. });
+    let memory = purged_memory(operation).filter(|_| purge);
+    let memory = memory.map(|path| size(&path));
+    files.chain(memory).sum::<io::Result<u64>>().ok()
+}
+
+/// What carries the ID of a deleted session but is not proven to be only its own, such as a copy of
+/// the transcript that Claude Code set aside.
+fn kept_copies(operation: &Operation) -> Option<String> {
+    let kept = operation.kept.iter().map(|kept| &kept.path);
+    let copies: Vec<_> = kept
+        .filter(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let mut sessions = operation.sessions.iter();
+            sessions.any(|session| name.starts_with(&session.id)) && !is_gone(path)
+        })
+        .map(|path| path.display().to_string())
+        .collect();
+    (!copies.is_empty()).then(|| {
+        let copies = copies.join(", ");
+        format!("kept, and can hold the whole conversation: {copies}")
+    })
 }
 
 /// Whether `fresh` is what is left of the plan after the first `done` commands.
@@ -404,6 +576,32 @@ fn remove(files: &[PlannedFile], folders: &[PlannedFolder]) -> Result<(), String
             .map_err(|error| format!("{}: {error}", folder.path.display()))?;
     }
     Ok(())
+}
+
+/// A path below a root that is gone or cannot be read, such as a drive that was disconnected, is
+/// not a deleted one.
+fn check_roots(operation: &Operation) -> Result<(), String> {
+    let files = operation.files.iter().map(|planned| &planned.root);
+    let folders = operation.folders.iter().map(|planned| &planned.root);
+    let roots: BTreeSet<_> = files.chain(folders).collect();
+    roots.into_iter().try_for_each(|root| {
+        fs::read_dir(root)
+            .map(drop)
+            .map_err(|error| format!("{} cannot be read: {error}", root.display()))
+    })
+}
+
+/// Call it after everything else was checked.
+fn checked_roots(operation: &Operation, done: Done) -> Done {
+    match check_roots(operation) {
+        Ok(()) => done,
+        Err(reason) => Done {
+            status: Status::Unknown,
+            reason: format!("the result cannot be checked: {reason}"),
+            leftovers: Vec::new(),
+            surprise: true,
+        },
+    }
 }
 
 /// Only a clear answer counts: a path that cannot be checked is still there.
@@ -494,6 +692,90 @@ fn judge(
     }
 }
 
+/// Compares the session in both inventories. Both the files and the database must have moved it.
+fn verify_archive(
+    operation: &Operation,
+    before: &ProviderData,
+    after: &ProviderData,
+    archived: bool,
+    failure: Option<(Status, String)>,
+) -> Done {
+    let id = operation.sessions[0].id.as_str();
+    // Only this session in the list, in one place, with the planned files.
+    let place = |data: &ProviderData| {
+        let sessions = data.projects.iter().flat_map(|project| &project.sessions);
+        let sessions: Vec<_> = sessions.filter(|session| session.id == id).collect();
+        let threads: Vec<_> = data
+            .codex_state
+            .threads
+            .iter()
+            .filter(|t| t.id == id)
+            .collect();
+        let ([session], [thread]) = (sessions.as_slice(), threads.as_slice()) else {
+            return None;
+        };
+        let named = |a: &Path, b: &Path| {
+            Path::new(&unpacked(a)).file_name() == Path::new(&unpacked(b)).file_name()
+        };
+        let same = session.files.len() == operation.files.len()
+            && session.files.iter().all(|file| {
+                operation.files.iter().any(|planned| {
+                    let planned = &planned.file;
+                    // Codex can compress a file at any time. The size says nothing then.
+                    let packed = planned.path.extension() != file.path.extension();
+                    named(&planned.path, &file.path) && (packed || planned.size == file.size)
+                })
+            });
+        let path = unpacked(&thread.rollout_path);
+        let linked = session
+            .files
+            .iter()
+            .any(|file| unpacked(&file.path) == path);
+        (same && linked && session.archived == thread.archived).then_some(session.archived)
+    };
+    let place = place(after);
+    let (moved, stayed) = (place == Some(archived), place == Some(!archived));
+
+    let listed = |data: &ProviderData| -> BTreeSet<(String, bool)> {
+        let sessions = data.projects.iter().flat_map(|project| &project.sessions);
+        let others = sessions.filter(|session| session.id != id);
+        others.map(|s| (s.id.clone(), s.archived)).collect()
+    };
+    let now = listed(after);
+    let mut reasons: Vec<_> = failure.iter().map(|(_, reason)| reason.clone()).collect();
+    if !moved && !stayed {
+        reasons.push("the session files and Codex's database do not show one clear place".into());
+    } else if stayed && failure.is_none() {
+        reasons.push("the program ended without an error, but the session did not move".into());
+    }
+    // An incomplete inventory proves nothing.
+    let unseen = after.notes.iter().find(|note| !before.notes.contains(note));
+    reasons.extend(unseen.map(|note| format!("the result cannot be checked: {note}")));
+    let changed: Vec<_> = listed(before).difference(&now).cloned().collect();
+    reasons.extend(
+        changed.iter().map(|(other, _)| {
+            format!("{other} is gone or has moved too, which the plan did not say")
+        }),
+    );
+
+    let unknown = unseen.is_some() || matches!(failure, Some((Status::Unknown, _)));
+    let status = match (unknown, moved, stayed) {
+        (true, ..) => Status::Unknown,
+        (_, true, _) if archived => Status::Archived,
+        (_, true, _) => Status::Unarchived,
+        (_, _, true) => Status::Failed,
+        _ => Status::Partial,
+    };
+    // Only a clean move and a clean refusal were predicted.
+    let predicted = moved && failure.is_none() || stayed && failure.is_some();
+    Done {
+        status,
+        reason: reasons.join("; "),
+        leftovers: Vec::new(),
+        surprise: unknown || !changed.is_empty() || !predicted,
+    }
+}
+
 /// Codex's databases and the versions that MASKL was tested with. `true` if rows can stay.
 const DATABASES: [(&str, u32, bool); 7] = [
     ("state", 5, false),
@@ -506,18 +788,55 @@ const DATABASES: [(&str, u32, bool); 7] = [
     ("logs", 2, false),
 ];
 
-/// Whether these rows are a known leftover and not a sign that the session is still there.
-fn can_stay(rows: &codex::Rows) -> bool {
-    let name = rows.database.file_stem().and_then(OsStr::to_str);
-    let Some((kind, version)) = name.and_then(|name| name.rsplit_once('_')) else {
-        return false;
+/// Whether the rows of one session in one table can stay. A file that is not one of `DATABASES`,
+/// such as the desktop app's, never decides whether the session is deleted.
+fn can_stay(database: &Path, count: usize) -> bool {
+    let Some((kind, version, tested, stays)) = known_database(database) else {
+        return true;
     };
-    let known = DATABASES.iter().find(|(name, ..)| *name == kind);
-    known.is_some_and(|(_, tested, stays)| {
-        // Codex does not clean the databases of its older versions.
-        *stays
-            || version.parse().is_ok_and(|version: u32| version < *tested)
-            || kind == "logs" && rows.count == 1
+    // Codex does not clean the databases of its older versions.
+    stays || version < tested || kind == "logs" && count == 1
+}
+
+/// Kind, version, tested version and whether rows can stay.
+fn known_database(path: &Path) -> Option<(&str, u32, u32, bool)> {
+    let (kind, version) = path.file_stem()?.to_str()?.rsplit_once('_')?;
+    let (_, tested, stays) = DATABASES.iter().find(|(name, ..)| *name == kind)?;
+    Some((kind, version.parse().ok()?, *tested, *stays))
+}
+
+/// What the databases still have of an operation.
+struct Found {
+    /// The ID and the description of rows that say the session is still there.
+    unexpected: Vec<(String, String)>,
+    leftovers: Vec<String>,
+}
+
+fn scan(operation: &Operation, roots: &[Root]) -> Result<Found, String> {
+    let ids: Vec<_> = operation.sessions.iter().map(|s| s.id.as_str()).collect();
+    let (mut unexpected, mut leftovers) = (Vec::new(), Vec::new());
+    for database in codex::rows(roots, &ids)? {
+        let rows = match database.rows {
+            Ok(rows) => rows,
+            Err(reason) if known_database(&database.path).is_none() => {
+                leftovers.push(reason);
+                continue;
+            }
+            Err(reason) => return Err(reason),
+        };
+        for codex::Rows { id, table, count } in rows {
+            let file = database.path.display();
+            let line = format!("{count} row(s) of {id} in {file}, table {table}");
+            if can_stay(&database.path, count) {
+                leftovers.push(line);
+            } else {
+                unexpected.push((id, line));
+            }
+        }
+    }
+    Ok(Found {
+        unexpected,
+        leftovers,
     })
 }
 
@@ -545,15 +864,17 @@ fn verify_codex(
     };
     let known: HashSet<_> = state.threads.iter().map(|t| t.id.as_str()).collect();
 
+    let Found {
+        unexpected,
+        leftovers,
+    } = match scan(operation, &before.roots) {
+        Ok(found) => found,
+        Err(reason) => return uncertain(reason),
+    };
     let (mut gone, mut torn, mut denied) = (0, false, false);
     let mut left = Vec::new();
-    let mut expected = Vec::new();
     for session in &operation.sessions {
         let id = session.id.as_str();
-        let rows = match codex::rows(&before.roots, id) {
-            Ok(rows) => rows,
-            Err(reason) => return uncertain(reason),
-        };
         let own = |path: &Path| {
             let name = path.file_name().and_then(OsStr::to_str);
             name.and_then(codex::thread_id) == Some(id)
@@ -562,8 +883,8 @@ fn verify_codex(
         let (missing, present): (Vec<_>, Vec<_>) = files
             .filter(|path| own(path))
             .partition(|path| is_gone(path));
-        let (stays, unexpected): (Vec<_>, Vec<_>) = rows.into_iter().partition(can_stay);
-        if present.is_empty() && unexpected.is_empty() {
+        let rows: Vec<_> = unexpected.iter().filter(|(of, _)| of == id).collect();
+        if present.is_empty() && rows.is_empty() {
             gone += 1;
         } else {
             // It was refused as a whole, or something of it is gone.
@@ -571,16 +892,7 @@ fn verify_codex(
             denied |= reported.contains(&id);
         }
         left.extend(present.into_iter().map(|path| shown(path.clone())));
-        let line = |rows: &codex::Rows| {
-            format!(
-                "{} row(s) of {id} in {}, table {}",
-                rows.count,
-                rows.database.display(),
-                rows.table
-            )
-        };
-        left.extend(unexpected.iter().map(line));
-        expected.extend(stays.iter().map(line));
+        left.extend(rows.into_iter().map(|(_, line)| line.clone()));
     }
 
     let mut lost = lost(operation, before);
@@ -596,8 +908,8 @@ fn verify_codex(
         done.status = Status::Partial;
     }
     done.surprise |= torn || denied;
-    done.leftovers.extend(expected);
-    done
+    done.leftovers.extend(leftovers);
+    checked_roots(operation, done)
 }
 
 #[cfg(test)]
@@ -618,12 +930,13 @@ mod tests {
         time::{Instant, SystemTime},
     };
 
-    /// Does what the file with the name of its last argument says, line by line.
+    /// Does what the file with the name of its last argument says, line by line. The file is in the
+    /// folder in which the program runs.
     const FAKE: &str = r#"
 use std::{env, fs, io::Write, process::exit, thread::sleep, time::Duration};
 
 fn main() {
-    let folder = env::current_exe().unwrap().parent().unwrap().to_path_buf();
+    let folder = env::current_dir().unwrap();
     let args: Vec<String> = env::args().skip(1).collect();
     let mut log = fs::File::options().append(true).create(true).open(folder.join("log")).unwrap();
     writeln!(log, "{}", args.join(" ")).unwrap();
@@ -634,6 +947,7 @@ fn main() {
             "show" => print!("{}", fs::read_to_string(parts[1]).unwrap()),
             "remove" => fs::remove_file(parts[1]).unwrap(),
             "remove folder" => fs::remove_dir_all(parts[1]).unwrap(),
+            "rename" => fs::rename(parts[1], parts[2]).unwrap(),
             "copy" => drop(fs::copy(parts[1], parts[2]).unwrap()),
             "" => {}
             "sleep" => sleep(Duration::from_secs(60)),
@@ -660,15 +974,8 @@ fn main() {
 
     impl Lab {
         fn new() -> Self {
-            static PROGRAM: OnceLock<Vec<u8>> = OnceLock::new();
-            let program = PROGRAM.get_or_init(|| {
-                let temp = tempfile::tempdir().unwrap();
-                fs::read(build(temp.path(), FAKE)).unwrap()
-            });
             let fixture = Fixture::new();
             fs::create_dir(fixture.path("bin")).unwrap();
-            fs::create_dir(fixture.path("work")).unwrap();
-            fs::write(fixture.path("bin/fake.exe"), program).unwrap();
             Self {
                 fixture,
                 processes: Cell::new(none),
@@ -727,14 +1034,23 @@ fn main() {
         }
 
         fn program(&self) -> Program {
+            // One for all: Windows checks each new program file, and all other starts wait.
+            static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+            let program = PROGRAM.get_or_init(|| {
+                let folder = std::env::current_exe().unwrap().with_file_name("fake");
+                fs::create_dir_all(&folder).unwrap();
+                build(&folder, FAKE)
+            });
             Program {
-                path: self.fixture.path("bin/fake.exe"),
+                path: program.clone(),
                 version: Some(self.version.get()),
             }
         }
 
         fn execute(&self, plan: &Plan) -> Vec<ItemResult> {
-            let plan = plan.confirm(&[Acknowledgement::ProjectPurge]).unwrap();
+            let plan = plan
+                .confirm(&[Acknowledgement::ProjectPurge, Acknowledgement::NewerVersion])
+                .unwrap();
             let calls = Cell::new(0);
             let find = || {
                 (self.on_find)(&self.fixture, calls.replace(calls.get() + 1));
@@ -744,7 +1060,7 @@ fn main() {
                 env: &self.fixture.env(),
                 processes: &|| (self.processes.get())(),
                 find: &find,
-                folder: &self.fixture.path("work"),
+                folder: &self.fixture.path("bin"),
                 timeout: self.timeout,
             };
             execute(plan, &access).results
@@ -766,7 +1082,7 @@ fn main() {
 
         fn dry_run(&self) -> Result<DryRun, String> {
             let project = self.fixture.path("my app");
-            let folder = self.fixture.path("work");
+            let folder = self.fixture.path("bin");
             dry_run(&self.program(), &project, &folder, self.timeout)
         }
 
@@ -994,12 +1310,170 @@ fn main() {
         assert_reason(&results[0], "it is open");
     }
 
+    /// What Codex does to move this session: its file, its row, or both.
+    fn moves(lab: &Lab, id: &str, archived: bool, file: bool, row: bool) {
+        let active = lab.fixture.rollout(id);
+        let folder = lab.fixture.path("codex č 東/archived_sessions");
+        fs::create_dir_all(&folder).unwrap();
+        let stored = folder.join(active.file_name().unwrap());
+        let (from, to) = if archived {
+            (active, stored)
+        } else {
+            (stored, active)
+        };
+        let state = lab.fixture.path("databases/state_5.sqlite");
+        let after = lab.fixture.path(&format!("bin/{id}.sqlite"));
+        fs::copy(&state, &after).unwrap();
+        let database = rusqlite::Connection::open(&after).unwrap();
+        let sql = "UPDATE threads SET archived = ?2, rollout_path = ?3 WHERE id = ?1";
+        let values = (id, archived, to.to_str());
+        database.execute(sql, values).unwrap();
+        drop(database);
+        let mut lines = Vec::new();
+        if file {
+            lines.push(format!("copy|{}|{}", from.display(), to.display()));
+            lines.push(format!("remove|{}", from.display()));
+        }
+        if row {
+            lines.push(format!("copy|{}|{}", after.display(), state.display()));
+        }
+        lab.script(id, &lines);
+    }
+
     #[test]
-    fn archiving_is_not_supported_yet() {
-        let lab = Lab::codex(&[A]);
+    fn a_session_moves_to_the_archive_and_back() {
+        let lab = Lab::codex(&[A, B]);
+        let content = fs::read(lab.fixture.rollout(A)).unwrap();
+        for (archived, status) in [(true, Archived), (false, Unarchived)] {
+            moves(&lab, A, archived, true, true);
+            let id = ids(&[A]);
+            let plan = lab.plan(if archived {
+                Request::Archive(&id)
+            } else {
+                Request::Unarchive(&id)
+            });
+            let results = lab.execute(&plan);
+            assert_eq!(statuses(&results), [status], "{results:?}");
+            assert_eq!(results[0].reason, "");
+            // Nothing is freed, and it stays in the list.
+            assert_eq!(results[0].before, Some(content.len() as u64));
+            assert_eq!(results[0].reclaimed(), Some(0));
+            assert_eq!(lab.fixture.rollout(A).exists(), !archived);
+        }
+        assert_eq!(fs::read(lab.fixture.rollout(A)).unwrap(), content);
+        assert_eq!(
+            lab.log(),
+            ["archive", "unarchive"].map(|command| format!("--no-daemon {command} {A}"))
+        );
+    }
+
+    #[test]
+    fn only_a_complete_move_is_archived() {
+        type Prepare = fn(&Lab);
+        let cases: [(Status, Status, &str, Prepare); 6] = [
+            // A refusal is a normal result, so the batch goes on.
+            (Failed, Archived, "refused", |lab| {
+                lab.script(A, &["fail".into()])
+            }),
+            (Failed, Skipped, "did not move", |lab| lab.script(A, &[])),
+            (Partial, Skipped, "one clear place", |lab| {
+                moves(lab, A, true, true, false)
+            }),
+            (Partial, Skipped, "one clear place", |lab| {
+                moves(lab, A, true, false, true)
+            }),
+            (Archived, Skipped, "moved too", |lab| {
+                moves(lab, A, true, true, true);
+                let script = lab.fixture.path(&format!("bin/{A}.txt"));
+                let mut text = fs::read_to_string(&script).unwrap();
+                text += &format!("remove|{}\n", lab.fixture.rollout(C).display());
+                // The other session is gone from the database too.
+                let state = lab.fixture.path(&format!("bin/{A}.sqlite"));
+                let database = rusqlite::Connection::open(state).unwrap();
+                let sql = "DELETE FROM threads WHERE id = ?1";
+                database.execute(sql, [C]).unwrap();
+                fs::write(script, text).unwrap();
+            }),
+            (Unknown, Skipped, "cannot be checked", |lab| {
+                let damaged = lab.fixture.path("bin/damaged");
+                fs::write(&damaged, "not a database, but long enough").unwrap();
+                let state = lab.fixture.path("databases/state_5.sqlite");
+                let line = format!("copy|{}|{}", damaged.display(), state.display());
+                lab.script(A, &[line]);
+            }),
+        ];
+        for (first, second, reason, prepare) in cases {
+            let lab = Lab::codex(&[A, B, C]);
+            moves(&lab, B, true, true, true);
+            prepare(&lab);
+            let results = lab.execute(&lab.plan(Request::Archive(&ids(&[A, B]))));
+            assert_eq!(statuses(&results), [first, second], "{results:?}");
+            assert_reason(&results[0], reason);
+        }
+
+        let mut lab = Lab::codex(&[A]);
+        lab.timeout = Duration::from_secs(3);
+        lab.script(A, &["sleep".into()]);
         let results = lab.execute(&lab.plan(Request::Archive(&ids(&[A]))));
-        assert_eq!(statuses(&results), [Unsupported]);
+        assert_eq!(statuses(&results), [Unknown], "{results:?}");
+
+        // It changed after the preview.
+        let lab = Lab::codex(&[A]);
+        let plan = lab.plan(Request::Archive(&ids(&[A])));
+        let path = lab.fixture.rollout(A);
+        let text = fs::read_to_string(&path).unwrap() + "{}\n";
+        fs::write(path, text).unwrap();
+        let results = lab.execute(&plan);
+        assert_eq!(statuses(&results), [Skipped], "{results:?}");
         assert_eq!(lab.log(), [""; 0]);
+    }
+
+    #[test]
+    fn a_kept_copy_is_said_next_to_deleted() {
+        let lab = claude();
+        let copy = lab
+            .fixture
+            .home(&format!("projects/p/{A}.jsonl.superseded.1"));
+        write(&copy, "the whole conversation");
+        let results = lab.delete(&[A, B]);
+        assert_eq!(statuses(&results), [Deleted, Deleted], "{results:?}");
+        assert_reason(&results[0], "can hold the whole conversation");
+        assert_reason(&results[0], copy.to_str().unwrap());
+        // Not on the other one, and the shared memory is not a copy.
+        assert_eq!(results[1].reason, "");
+        assert!(copy.exists());
+    }
+
+    #[test]
+    fn space_is_measured_and_blocked_items_are_reported() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let lab = claude();
+        let [_, data] = lab.fixture.collect();
+        let plan = tested(&data, Request::Delete(&ids(&[A, B, C])));
+        assert_eq!(plan.blocked.len(), 1);
+        let transcript = plan.operations[0].files.last().unwrap().clone();
+        let mut options = fs::File::options();
+        let held = options.read(true).share_mode(1);
+        let held = held.open(&transcript.file.path).unwrap();
+        let results = lab.execute(&plan);
+        assert_eq!(
+            statuses(&results),
+            [Partial, Deleted, Skipped],
+            "{results:?}"
+        );
+        let planned = plan.operations[0].reclaimed;
+        assert_eq!(results[0].before, Some(planned));
+        assert_eq!(results[0].after, Some(transcript.file.size));
+        assert_eq!(results[1].reclaimed(), Some(plan.operations[1].reclaimed));
+        assert_eq!(results[2].item, C);
+        assert_eq!(results[2].reclaimed(), None);
+        drop(held);
+
+        let lab = purge_lab();
+        let plan = lab.purge(lab.dry_run());
+        let results = lab.execute(&plan);
+        // With the memory.
+        assert_eq!(results[0].reclaimed(), Some(plan.reclaimed()));
     }
 
     fn claude() -> Lab {
@@ -1168,6 +1642,13 @@ fn main() {
                 folder("projects/p"),
                 folder(&format!("tasks/{A}")),
                 format!("remove|{}", debug.display()),
+                // Now the dry run has a form that MASKL does not know.
+                format!("remove|{}", lab.fixture.path("bin/plan").display()),
+                format!(
+                    "copy|{}|{}",
+                    lab.fixture.path("bin/log").display(),
+                    lab.fixture.path("bin/plan").display()
+                ),
             ],
         );
         lab
@@ -1183,8 +1664,11 @@ fn main() {
         assert_eq!(results[0].item, project);
         assert_eq!(
             lab.log(),
-            ["--dry-run", "--dry-run", "--yes"].map(|mode| format!("purge {project} {mode}"))
+            ["--dry-run", "--dry-run", "--yes", "--dry-run"]
+                .map(|mode| format!("purge {project} {mode}"))
         );
+        let unchecked = "the prompts and the settings entry were not checked";
+        assert_eq!(results[0].leftovers, [unchecked]);
         // The dry run did not list it.
         let temp = lab.fixture.path(&format!("tmp/claude/2fee/{A}/x.output"));
         assert!(temp.exists());
@@ -1196,7 +1680,7 @@ fn main() {
         type Change<'a> = (&'a str, &'a dyn Fn(&Lab));
         let changes: [Change; 9] = [
             // Only one more note.
-            ("dry run has changed", &|lab| {
+            ("new since the preview", &|lab| {
                 let text = lab.fixture.dry_run(" and memory/", &[], "Something new\n");
                 rewrite(lab, &text);
             }),
@@ -1230,6 +1714,112 @@ fn main() {
             assert_eq!(listing(&lab.fixture.home("")), before);
             assert!(!lab.log().iter().any(|line| line.ends_with("--yes")));
         }
+    }
+
+    #[test]
+    fn a_purge_must_also_clean_the_shared_files() {
+        let lab = purge_lab();
+        let plan = lab.purge(lab.dry_run());
+        // The dry run keeps listing the settings entry and the prompts.
+        let script = lab.fixture.path("bin/--yes.txt");
+        let text = fs::read_to_string(&script).unwrap();
+        let lines: Vec<_> = text.lines().take(3).map(str::to_owned).collect();
+        lab.script("--yes", &lines);
+        let results = lab.execute(&plan);
+        assert_eq!(statuses(&results), [Partial], "{results:?}");
+        assert_eq!(results[0].leftovers.len(), 2, "{results:?}");
+        assert!(results[0].leftovers[1].contains("history.jsonl"));
+    }
+
+    #[test]
+    fn a_failed_purge_that_took_the_memory_is_partial() {
+        let lab = purge_lab();
+        let memory = lab.fixture.home("projects/p/memory");
+        let remove = format!("remove folder|{}", memory.display());
+        lab.script("--yes", &[remove, "fail".into()]);
+        let results = lab.execute(&lab.purge(lab.dry_run()));
+        assert_eq!(statuses(&results), [Partial], "{results:?}");
+        assert_reason(&results[0], "other data is gone");
+    }
+
+    #[test]
+    fn a_missing_root_is_not_a_deletion() {
+        let lab = Lab::codex(&[A, B]);
+        lab.deletes(A, &[], &[A]);
+        let script = lab.fixture.path(&format!("bin/{A}.txt"));
+        let rename = |home: &Path| {
+            let away = lab.fixture.path("away");
+            format!("rename|{}|{}\n", home.display(), away.display())
+        };
+        let text = fs::read_to_string(&script).unwrap();
+        fs::write(&script, text + &rename(&lab.fixture.path("codex č 東"))).unwrap();
+        let results = lab.delete(&[A, B]);
+        assert_eq!(statuses(&results), [Unknown, Skipped], "{results:?}");
+        assert_reason(&results[0], "cannot be checked");
+        assert_eq!(results[0].reclaimed(), None);
+
+        let lab = purge_lab();
+        let plan = lab.purge(lab.dry_run());
+        let (home, away) = (lab.fixture.home(""), lab.fixture.path("away"));
+        lab.script(
+            "--yes",
+            &[format!("rename|{}|{}", home.display(), away.display())],
+        );
+        let results = lab.execute(&plan);
+        assert_eq!(statuses(&results), [Unknown], "{results:?}");
+        let [_, claude] = lab.fixture.collect();
+        assert!(claude.notes[0].contains("home is missing"));
+    }
+
+    #[test]
+    fn only_codex_databases_decide() {
+        let lab = Lab::codex(&[A]);
+        let path = lab.fixture.path("databases/.codex-global-state.sqlite");
+        let database = rusqlite::Connection::open(path).unwrap();
+        let sql = format!("CREATE TABLE t (a TEXT, b TEXT); INSERT INTO t VALUES ('{A}', '{A}')");
+        database.execute_batch(&sql).unwrap();
+        drop(database);
+        write(
+            &lab.fixture.path("databases/other_1.sqlite"),
+            "not a database, but long enough",
+        );
+        lab.deletes(A, &[A], &[A]);
+        let results = lab.delete(&[A]);
+        assert_eq!(statuses(&results), [Deleted], "{results:?}");
+        let leftovers = &results[0].leftovers;
+        assert_eq!(leftovers.len(), 2, "{results:?}");
+        assert!(leftovers.iter().any(|line| line.starts_with("1 row(s) of")));
+        assert!(
+            leftovers
+                .iter()
+                .any(|l| l.contains("other_1.sqlite cannot"))
+        );
+
+        // One that decides must be readable before the first command.
+        let lab = Lab::codex(&[A]);
+        write(
+            &lab.fixture.path("databases/goals_1.sqlite"),
+            "not a database, but long enough",
+        );
+        let results = lab.delete(&[A]);
+        assert_eq!(statuses(&results), [Skipped], "{results:?}");
+        assert_reason(&results[0], "goals_1.sqlite cannot be read");
+        assert_eq!(lab.log(), [""; 0]);
+    }
+
+    #[test]
+    fn another_newer_version_must_be_accepted_again() {
+        let lab = Lab::codex(&[A]);
+        let [data, _] = lab.fixture.collect();
+        let (seen, request) = (Version(0, 180, 0), Request::Delete(&ids(&[A])));
+        let plan = plan::plan(&data, Some(seen), &request, &check_paths);
+        lab.version.set(Version(0, 181, 0));
+        let results = lab.execute(&plan);
+        assert_eq!(statuses(&results), [Skipped], "{results:?}");
+        assert_reason(&results[0], "0.181.0 is newer");
+        lab.version.set(seen);
+        lab.deletes(A, &[A], &[A]);
+        assert_eq!(statuses(&lab.execute(&plan)), [Deleted]);
     }
 
     #[test]
