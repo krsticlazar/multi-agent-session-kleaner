@@ -1,0 +1,261 @@
+use std::path::PathBuf;
+
+use eframe::egui;
+use egui_kittest::{Harness, kittest::Queryable};
+
+use super::*;
+use crate::{
+    model::{OwnedFile, Project, Session},
+    plan::tests::{A, B, C, Fixture, write},
+    ui::view,
+};
+
+fn app(data: [ProviderData; 2]) -> App {
+    let mut app = App::default();
+    app.show(data.map(Loaded::new));
+    app
+}
+
+fn harness<'a>(app: App, width: f32) -> Harness<'a, App> {
+    Harness::builder()
+        .with_size(egui::vec2(width, 680.0))
+        // The fixture's paths have characters that the bundled fonts do not draw.
+        .allow_missing_glyphs()
+        .with_context_setup(theme::apply)
+        .build_ui_state(|ui, app: &mut App| app.draw(ui), app)
+}
+
+/// Codex: A with the subagent B, and the archived C. Claude Code: A with a subagent, and B.
+fn fixture() -> Fixture {
+    let fixture = Fixture::new();
+    fixture.codex(A, false, "", "");
+    fixture.codex(B, false, "subagent", A);
+    fixture.codex(C, true, "", "");
+    fixture.claude_project();
+    write(
+        &fixture.home(&format!("projects/p/{B}.jsonl")),
+        &format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "user", "sessionId": B, "cwd": fixture.path("my app"),
+                "timestamp": "2026-12-13T09:30:00.000Z", "aiTitle": "Fix the login page",
+                "message": {"content": "SECRET-CONVERSATION-TEXT"},
+            })
+        ),
+    );
+    fixture
+}
+
+fn set(ids: &[&str]) -> std::collections::BTreeSet<String> {
+    ids.iter().map(|id| id.to_string()).collect()
+}
+
+#[test]
+fn subagents_go_with_their_session_and_hidden_selections_are_counted() {
+    let [codex, _] = fixture().collect().map(Loaded::new);
+    let mut tab = Tab::default();
+    tab.arrange(&codex);
+    tab.selected.extend(tab.matching.clone());
+    assert_eq!(tab.selected, set(&[A, C]), "never the subagent itself");
+    let all: u64 = codex.data.projects.iter().map(|p| p.size()).sum();
+    assert_eq!(tab.selected_size(&codex), (1, all));
+
+    tab.filter.status = Status::Archived;
+    tab.arrange(&codex);
+    assert_eq!(tab.matching, [C]);
+    assert_eq!(tab.hidden, 1, "A is selected and not shown");
+
+    // A search that finds only the subagent shows its session, but does not offer to select it.
+    tab.filter = Filter {
+        text: B.into(),
+        ..Filter::default()
+    };
+    tab.arrange(&codex);
+    assert!(tab.matching.is_empty());
+    assert_eq!(tab.rows.len(), 3, "project, session, subagent");
+    assert_eq!(tab.hidden, 1);
+}
+
+#[test]
+fn selection_stays_with_its_provider_and_survives_refresh() {
+    let fixture = fixture();
+    let mut harness = harness(app(fixture.collect()), 960.0);
+    harness.get_by_label("Select all").click();
+    harness.run();
+    assert_eq!(harness.state().selection().unwrap().1, [A, C]);
+
+    harness.get_by_label_contains("Claude Code:").click();
+    harness.run();
+    assert!(harness.state().selection().unwrap().1.is_empty());
+
+    std::fs::remove_file(fixture.path(&format!(
+        "codex č 東/archived_sessions/rollout-2026-12-13T12-00-00-{C}.jsonl"
+    )))
+    .unwrap();
+    // C stays listed, because the database still has it; a removed session is dropped.
+    let [mut codex, claude] = fixture.collect();
+    harness.state_mut().show([codex, claude].map(Loaded::new));
+    assert_eq!(harness.state().tabs[0].selected, set(&[A, C]));
+    [codex, _] = fixture.collect();
+    for project in &mut codex.projects {
+        project.sessions.retain(|s| s.id != C);
+    }
+    let [_, claude] = fixture.collect();
+    harness.state_mut().show([codex, claude].map(Loaded::new));
+    assert_eq!(harness.state().tabs[0].selected, set(&[A]));
+    assert!(harness.state().tabs[1].selected.is_empty());
+}
+
+#[test]
+fn project_checkbox_expander_and_details_work_without_conversation_text() {
+    let fixture = fixture();
+    let mut app = app(fixture.collect());
+    app.current = 1;
+    let mut harness = harness(app, 680.0);
+    harness.get_by_label_contains("Select my app").click();
+    harness.run();
+    assert_eq!(harness.state().tabs[1].selected, set(&[A, B]));
+
+    harness.get_by_label("Expand my app").click();
+    harness.run();
+    harness
+        .get_by_label_contains("Select Fix the login page")
+        .click();
+    harness.run();
+    assert_eq!(harness.state().tabs[1].selected, set(&[A]), "now mixed");
+
+    harness
+        .get_by_label_contains("Details of Fix the login page")
+        .click();
+    harness.run();
+    harness.get_by_label("Close details");
+    let loaded = &harness.state().loaded.as_ref().unwrap()[1];
+    for chosen in [
+        Chosen::Session(B.into()),
+        Chosen::Session(A.into()),
+        Chosen::Project(view::project_key(&loaded.data.projects[0])),
+    ] {
+        let details = view::details(loaded, &chosen).unwrap();
+        let lines = details.sections.iter().flat_map(|(_, lines)| lines);
+        let values = details.properties.iter().chain(&details.copies);
+        let text: Vec<&str> = lines
+            .chain(values.map(|(_, v)| v))
+            .map(String::as_str)
+            .collect();
+        assert!(!text.join("\n").contains("SECRET"));
+    }
+    let details = view::details(loaded, &Chosen::Session(B.into())).unwrap();
+    assert!(
+        details
+            .properties
+            .contains(&("Created (UTC)", "2026-12-13 09:30".into()))
+    );
+    let details = view::details(loaded, &Chosen::Session(A.into())).unwrap();
+    let text = format!("{:?}", details.sections);
+    for expected in [
+        "Deleted with it",
+        "Transcripts: 1 file",
+        "Subagent transcripts: 1 file",
+        "Task lists",
+        "Debug logs",
+        "Temporary files",
+    ] {
+        assert!(text.contains(expected), "{expected} in {text}");
+    }
+    let project = view::project_key(&loaded.data.projects[0]);
+    let details = view::details(loaded, &Chosen::Project(project)).unwrap();
+    assert!(format!("{:?}", details.sections).contains("Project memory"));
+}
+
+#[test]
+fn both_widths_fit_with_zero_one_and_both_providers() {
+    let none = Fixture::new();
+    let one = Fixture::new();
+    one.codex(A, false, "", "");
+    let both = fixture();
+    for fixture in [&none, &one, &both] {
+        for width in [680.0, 1600.0] {
+            let mut data = fixture.collect();
+            if std::ptr::eq(fixture, &none) {
+                for provider in &mut data {
+                    for root in &mut provider.roots {
+                        root.state = RootState::Missing(PathBuf::from("nowhere"));
+                    }
+                }
+            }
+            let mut harness = harness(app(data), width);
+            harness.run();
+            for label in ["Refresh", "Select all", "Deselect all"] {
+                let right = harness.get_by_label(label).rect().right();
+                assert!(right <= width, "{label} at {width}: {right}");
+            }
+            let codex = harness.get_by_label_contains("Codex:").rect();
+            let claude = harness.get_by_label_contains("Claude Code:").rect();
+            assert_eq!(codex.width(), claude.width());
+            assert!(claude.right() <= width);
+        }
+    }
+}
+
+#[test]
+fn unreadable_storage_is_named() {
+    let mut data = Fixture::new().collect();
+    data[0].roots[0].state = RootState::Unreadable(PathBuf::from("locked folder"));
+    let mut harness = harness(app(data), 680.0);
+    harness.run();
+    harness.get_by_label("Cannot read locked folder");
+    harness.get_by_label("Codex storage cannot be read");
+}
+
+#[test]
+fn five_thousand_rows_draw_only_what_is_visible_and_then_rest() {
+    let [mut codex, claude] = Fixture::new().collect();
+    let sessions = (0..5000)
+        .map(|i| {
+            let mut session = Session::new(Provider::Codex, format!("session-{i:05}"));
+            session.files.push(OwnedFile {
+                path: PathBuf::from(format!("{i}")),
+                size: i,
+                modified: None,
+            });
+            session
+        })
+        .collect();
+    codex.projects = vec![Project {
+        path: None,
+        folder_missing: false,
+        sessions,
+    }];
+    let mut app = app([codex, claude]);
+    let loaded = &app.loaded.as_ref().unwrap()[0];
+    let key = view::open_key(&loaded.data.projects[0]);
+    app.tabs[0].open.insert(key);
+    app.tabs[0].arrange(loaded);
+    assert_eq!(app.tabs[0].rows.len(), 5001);
+
+    let mut harness = harness(app, 960.0);
+    // Panics if the screen keeps asking for new frames.
+    harness.run();
+    let drawn = harness.get_all_by_label_contains("Details of").count();
+    assert!(drawn < 30, "{drawn} rows drawn");
+    harness.get_by_label("Select all").click();
+    harness.run();
+    assert_eq!(harness.state().tabs[0].selected.len(), 5000);
+}
+
+#[test]
+fn sizes_and_dates_are_readable() {
+    use std::time::{Duration, UNIX_EPOCH};
+    assert_eq!(view::size_text(1023), "1023 B");
+    assert_eq!(view::size_text(1536), "1.5 KB");
+    assert_eq!(view::size_text(3 << 30), "3.0 GB");
+    let at = |secs| view::date_text(Some(UNIX_EPOCH + Duration::from_secs(secs)));
+    assert_eq!(at(0), "1970-01-01 00:00");
+    assert_eq!(at(1_709_251_199), "2024-02-29 23:59");
+    assert_eq!(at(1_797_940_800), "2026-12-22 12:00");
+    assert_eq!(
+        crate::model::record_time("2026-12-13T09:30:00.5Z").as_deref(),
+        Some("2026-12-13 09:30")
+    );
+    assert_eq!(crate::model::record_time("tell me a secret"), None);
+}

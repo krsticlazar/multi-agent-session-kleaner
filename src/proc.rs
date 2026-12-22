@@ -315,6 +315,7 @@ pub mod tests {
             id: id.into(),
             name: None,
             cwd: None,
+            created: None,
             archived: false,
             forked_from: None,
             files: Vec::new(),

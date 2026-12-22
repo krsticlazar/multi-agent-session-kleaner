@@ -113,6 +113,8 @@ pub struct Session {
     pub id: String,
     pub name: Option<String>,
     pub cwd: Option<PathBuf>,
+    /// `YYYY-MM-DD HH:MM` in UTC, from the first record that has a time. Only to show.
+    pub created: Option<String>,
     pub archived: bool,
     pub forked_from: Option<String>,
     /// Empty if only Codex's database knows the session.
@@ -132,6 +134,7 @@ impl Session {
             id,
             name: None,
             cwd: None,
+            created: None,
             archived: false,
             forked_from: None,
             files: Vec::new(),
@@ -183,6 +186,18 @@ impl Project {
     pub fn size(&self) -> u64 {
         self.sessions.iter().map(Session::size).sum()
     }
+}
+
+/// The start of a record's `2026-12-13T12:00:00.000Z`, or `None` for any other form.
+pub fn record_time(text: &str) -> Option<String> {
+    let time = text.get(..16)?;
+    let form = time.bytes().enumerate().all(|(i, byte)| match i {
+        4 | 7 => byte == b'-',
+        10 => byte == b'T',
+        13 => byte == b':',
+        _ => byte.is_ascii_digit(),
+    });
+    (form && text.ends_with('Z')).then(|| time.replace('T', " "))
 }
 
 /// A lowercase UUID as both providers write it.

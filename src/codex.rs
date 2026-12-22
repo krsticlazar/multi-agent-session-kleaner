@@ -2,7 +2,7 @@ use crate::{
     inventory::key,
     model::{
         Inventory, Kept, Origin, OwnedFile, Provider, Root, RootKind, RootState, Session,
-        SubagentLink, is_session_id,
+        SubagentLink, is_session_id, record_time,
     },
     store::{self, Env, Memo},
 };
@@ -304,6 +304,7 @@ fn read_rollouts(home: &Path, found: &mut Found, headers: &mut Memo<Header>) {
                 if conflict && !session.blocked.iter().any(|reason| reason == CONFLICT) {
                     session.blocked.push(CONFLICT.into());
                 }
+                session.created = session.created.take().or(header.created);
                 session.name = header.nickname.or(session.name.take());
                 session.cwd = header.cwd.or(session.cwd.take());
                 session.forked_from = header.forked_from.or(session.forked_from.take());
@@ -390,6 +391,7 @@ pub struct Header(Result<Fields, &'static str>);
 struct Fields {
     id: String,
     cwd: Option<PathBuf>,
+    created: Option<String>,
     nickname: Option<String>,
     parent: Option<String>,
     forked_from: Option<String>,
@@ -457,6 +459,7 @@ fn parse_header(line: &str) -> Option<Fields> {
     Some(Fields {
         id: id(&payload["id"])??,
         cwd: payload["cwd"].as_str().map(PathBuf::from),
+        created: payload["timestamp"].as_str().and_then(record_time),
         nickname: nickname.map(str::to_owned),
         parent,
         forked_from,

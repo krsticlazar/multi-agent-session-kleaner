@@ -1,0 +1,868 @@
+//! The main screen. It shows inventories and keeps the selection; it changes no data.
+
+use std::{
+    sync::mpsc::{Receiver, TryRecvError, channel},
+    thread,
+};
+
+use eframe::egui::{
+    self, Align2, Color32, FontId, Id, Rect, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2,
+    text::{LayoutJob, TextWrapping},
+    vec2,
+};
+
+use super::{
+    fonts, icons, theme,
+    view::{
+        Chosen, Details, Filter, Loaded, Row, SIZE_CHOICES, Status, Tab, count_text, date_text,
+        details, one_line, open_key, path_text, project_key, project_name, session_name, size_text,
+        state_text,
+    },
+    widgets,
+};
+use crate::{
+    inventory::{self, Cache, ProviderData},
+    model::{Provider, RootState, RunState},
+    proc::Processes,
+};
+
+/// Narrower than this, the details replace the list.
+const SPLIT_WIDTH: f32 = 900.0;
+const DETAILS_WIDTH: f32 = 380.0;
+const INDENT: f32 = 20.0;
+/// Room for the size and the status at the right of a row.
+const RIGHT: f32 = 100.0;
+/// More lines than this in one list of the details are only counted.
+const LINES: usize = 200;
+
+type Scan = (Cache, [Loaded; 2]);
+
+#[derive(Default)]
+pub struct App {
+    pub glass: bool,
+    /// Codex and Claude Code, or `None` before the first scan ends.
+    loaded: Option<[Loaded; 2]>,
+    tabs: [Tab; 2],
+    current: usize,
+    scan: Option<Receiver<Scan>>,
+    cache: Cache,
+    failed: bool,
+    chosen: Option<Chosen>,
+    details: Option<Details>,
+}
+
+fn name(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Codex => "Codex",
+        Provider::Claude => "Claude Code",
+    }
+}
+
+impl App {
+    pub fn start(glass: bool, ctx: &egui::Context) -> Self {
+        let mut app = Self {
+            glass,
+            ..Self::default()
+        };
+        app.refresh(ctx);
+        app
+    }
+
+    /// The inventory and the selected session IDs of the provider that is shown.
+    // For the confirmation step, which plans from these.
+    pub fn selection(&self) -> Option<(&ProviderData, Vec<String>)> {
+        let loaded = &self.loaded.as_ref()?[self.current];
+        let selected = &self.tabs[self.current].selected;
+        Some((&loaded.data, selected.iter().cloned().collect()))
+    }
+
+    /// Reads both providers again, away from the interface thread.
+    fn refresh(&mut self, ctx: &egui::Context) {
+        if self.scan.is_some() {
+            return;
+        }
+        let (sender, receiver) = channel();
+        let mut cache = std::mem::take(&mut self.cache);
+        let ctx = ctx.clone();
+        self.failed = false;
+        self.scan = Some(receiver);
+        thread::spawn(move || {
+            let env = |name: &str| std::env::var_os(name);
+            let data = inventory::collect_cached(&env, &mut cache, Processes::read);
+            let _ = sender.send((cache, data.map(Loaded::new)));
+            ctx.request_repaint();
+        });
+    }
+
+    fn receive(&mut self) {
+        let Some(scan) = &self.scan else { return };
+        match scan.try_recv() {
+            Ok((cache, loaded)) => {
+                self.cache = cache;
+                self.scan = None;
+                self.show(loaded);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.scan = None;
+                self.failed = true;
+            }
+        }
+    }
+
+    /// Takes a new inventory and keeps what the user chose, as far as it is still listed.
+    fn show(&mut self, loaded: [Loaded; 2]) {
+        // On the first scan, open Claude Code if there is nothing of Codex to show, not even an
+        // error.
+        if self.loaded.is_none() {
+            let [codex, claude] = [&loaded[0], &loaded[1]].map(|l| l.home().map(|r| &r.state));
+            let only_claude = matches!(codex, Some(RootState::Missing(_)))
+                && matches!(claude, Some(RootState::Ready(_)));
+            self.current = usize::from(only_claude);
+        }
+        for (tab, loaded) in self.tabs.iter_mut().zip(&loaded) {
+            tab.keep_listed(loaded);
+        }
+        self.loaded = Some(loaded);
+        self.describe();
+    }
+
+    fn describe(&mut self) {
+        self.details = self.chosen.as_ref().and_then(|chosen| {
+            let loaded = &self.loaded.as_ref()?[self.current];
+            details(loaded, chosen)
+        });
+        if self.details.is_none() {
+            self.chosen = None;
+        }
+    }
+
+    fn choose(&mut self, chosen: Option<Chosen>) {
+        self.chosen = chosen;
+        self.describe();
+    }
+
+    fn selectors(&mut self, ui: &mut Ui) {
+        let mut pick = None;
+        ui.columns(2, |columns| {
+            for (i, (ui, provider)) in columns
+                .iter_mut()
+                .zip([Provider::Codex, Provider::Claude])
+                .enumerate()
+            {
+                let loaded = self.loaded.as_ref().map(|all| &all[i]);
+                let (summary, problem) = match loaded.map(|l| (l, l.home().map(|r| &r.state))) {
+                    None => ("Scanning…".into(), false),
+                    Some((l, Some(RootState::Ready(_)))) => {
+                        let count = l.nodes.iter().filter(|n| !n.subagent).count();
+                        let size = l.data.projects.iter().map(|p| p.size()).sum();
+                        let summary =
+                            format!("{} · {}", count_text(count, "session"), size_text(size));
+                        (summary, false)
+                    }
+                    Some((_, Some(RootState::Missing(_)))) => ("Not found".into(), false),
+                    Some(_) => ("Cannot be read".into(), true),
+                };
+                if selector(ui, name(provider), &summary, problem, i == self.current) {
+                    pick = Some(i);
+                }
+            }
+        });
+        if let Some(i) = pick
+            && i != self.current
+        {
+            self.current = i;
+            self.choose(None);
+        }
+    }
+
+    fn header(&mut self, ui: &mut Ui) {
+        self.selectors(ui);
+        ui.add_space(theme::S1);
+        let mut refresh = false;
+        egui::Sides::new().shrink_left().show(
+            ui,
+            |ui| {
+                if self.scan.is_some() {
+                    ui.spinner();
+                    ui.label("Reading session data…");
+                } else if let Some(loaded) = &self.loaded {
+                    totals(ui, &loaded[self.current]);
+                }
+            },
+            |ui| {
+                ui.add_enabled_ui(self.scan.is_none(), |ui| {
+                    refresh = widgets::button(ui, Some(icons::REFRESH), "Refresh").clicked();
+                });
+            },
+        );
+        if refresh {
+            self.refresh(ui.ctx());
+        }
+        if self.failed {
+            problem(
+                ui,
+                theme::INTERRUPTED,
+                "The scan stopped unexpectedly. Press Refresh to try again.",
+            );
+        }
+        let Some(all) = &self.loaded else { return };
+        let loaded = &all[self.current];
+        problems(ui, loaded);
+
+        let tab = &mut self.tabs[self.current];
+        let before = tab.filter.clone();
+        widgets::search_field(
+            ui,
+            &mut tab.filter.text,
+            "Search project, session name or ID",
+        );
+        ui.horizontal_wrapped(|ui| {
+            filters(ui, loaded, &mut tab.filter);
+            if tab.filter.is_on()
+                && widgets::ghost_button(ui, Some(icons::FILTER_X), "Clear filters").clicked()
+            {
+                tab.filter = Filter::default();
+            }
+        });
+        if tab.filter != before {
+            tab.arrange(loaded);
+        }
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            let all_selected = tab.matching.iter().all(|id| tab.selected.contains(id));
+            ui.add_enabled_ui(!all_selected, |ui| {
+                let label = if tab.filter.is_on() {
+                    "Select all shown"
+                } else {
+                    "Select all"
+                };
+                if widgets::button(ui, Some(icons::LIST_CHECKS), label).clicked() {
+                    tab.selected.extend(tab.matching.iter().cloned());
+                    changed = true;
+                }
+            });
+            ui.add_enabled_ui(!tab.selected.is_empty(), |ui| {
+                if widgets::button(ui, None, "Deselect all").clicked() {
+                    tab.selected.clear();
+                    changed = true;
+                }
+            });
+        });
+        if changed {
+            tab.arrange(loaded);
+        }
+    }
+
+    fn footer(&self, ui: &mut Ui) {
+        let Some(loaded) = &self.loaded else { return };
+        let loaded = &loaded[self.current];
+        let tab = &self.tabs[self.current];
+        let (more, size) = tab.selected_size(loaded);
+        ui.horizontal_wrapped(|ui| {
+            let count = count_text(tab.selected.len(), "session");
+            widgets::stat(ui, None, &count, "selected");
+            if more > 0 {
+                ui.label(format!("+ {more} that go with them"));
+            }
+            widgets::stat(ui, None, &size_text(size), "estimated");
+            if tab.hidden > 0 {
+                let text = format!("{} selected hidden by the filter", tab.hidden);
+                problem(ui, theme::WAITING, &text);
+            }
+        });
+    }
+
+    fn list(&mut self, ui: &mut Ui) {
+        let Some(all) = &self.loaded else { return };
+        let loaded = &all[self.current];
+        let tab = &mut self.tabs[self.current];
+        if tab.rows.is_empty() {
+            empty(ui, loaded, tab.filter.is_on());
+            return;
+        }
+        let mut chosen = None;
+        let mut changed = false;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::vertical()
+            .id_salt(("list", self.current))
+            .auto_shrink(false)
+            .show_rows(ui, theme::ROW_HEIGHT, tab.rows.len(), |ui, range| {
+                for at in range {
+                    match tab.rows[at].clone() {
+                        Row::Project {
+                            project,
+                            matching,
+                            shown,
+                            open,
+                        } => {
+                            let found = &loaded.data.projects[project];
+                            let key = project_key(found);
+                            let total = loaded.roots[project].len();
+                            let sessions = if shown == total {
+                                count_text(total, "session")
+                            } else {
+                                format!("{shown} of {total} sessions")
+                            };
+                            let mut path = found
+                                .path
+                                .as_deref()
+                                .map_or("Project folder is not known".into(), path_text);
+                            if found.folder_missing {
+                                path = format!("Folder is missing · {path}");
+                            }
+                            let selected = matching.iter().filter(|id| tab.selected.contains(*id));
+                            let all_of_them =
+                                !matching.is_empty() && selected.count() == matching.len();
+                            let any = found.sessions.iter().any(|s| tab.selected.contains(&s.id));
+                            let row = RowText {
+                                id: Id::unique(("project", self.current, project)),
+                                depth: 0,
+                                expander: Some(open),
+                                checked: all_of_them,
+                                mixed: !all_of_them && any,
+                                enabled: !matching.is_empty(),
+                                title: &project_name(found),
+                                detail: &path,
+                                size: &size_text(found.size()),
+                                status: &sessions,
+                                color: theme::TEXT_SECONDARY,
+                                chosen: self.chosen == Some(Chosen::Project(key.clone())),
+                            };
+                            let act = row.show(ui);
+                            if act.check {
+                                tab.toggle(&matching);
+                                changed = true;
+                            }
+                            if act.expand && !tab.open.remove(&open_key(found)) {
+                                tab.open.insert(open_key(found));
+                            }
+                            changed |= act.expand;
+                            if act.open {
+                                chosen = Some(Chosen::Project(key));
+                            }
+                        }
+                        Row::Session {
+                            node,
+                            depth,
+                            open,
+                            has_children,
+                        } => {
+                            let found = &loaded.nodes[node];
+                            let session = loaded.session(node);
+                            let id = session.id.as_str();
+                            // A subagent's ID starts with its session's.
+                            let shown_id = id.rsplit('/').next().unwrap_or(id);
+                            let mut detail = Vec::new();
+                            if found.subagent {
+                                detail.push("Subagent".into());
+                            } else if session.forked_from.is_some() {
+                                let side = loaded.data.side_chats.iter().any(|s| s == id);
+                                detail.push(if side { "Side chat" } else { "Fork" }.into());
+                            }
+                            if session.archived {
+                                detail.push("Archived".into());
+                            }
+                            detail.push(one_line(shown_id));
+                            detail.push(format!("{} UTC", date_text(session.last_activity())));
+                            // A subagent is selected exactly when something that takes it is.
+                            let with_parent = found.subagent
+                                && tab.selected.iter().any(|selected| {
+                                    loaded.node(selected).is_some_and(|n| {
+                                        loaded.nodes[n].goes_with.iter().any(|g| g == id)
+                                    })
+                                });
+                            let color = match session.state {
+                                _ if !session.blocked.is_empty() => theme::WAITING,
+                                RunState::Alive => theme::RUNNING,
+                                RunState::Dead => theme::TEXT_SECONDARY,
+                                RunState::Unknown => theme::UNKNOWN,
+                            };
+                            let row = RowText {
+                                id: Id::unique(("session", self.current, node)),
+                                depth,
+                                expander: has_children.then_some(open),
+                                checked: with_parent || tab.selected.contains(id),
+                                mixed: false,
+                                enabled: !found.subagent,
+                                title: &session_name(session),
+                                detail: &detail.join(" · "),
+                                size: &size_text(found.size),
+                                status: state_text(session),
+                                color,
+                                chosen: matches!(&self.chosen, Some(Chosen::Session(c)) if c == id),
+                            };
+                            let act = row.show(ui);
+                            if act.check {
+                                tab.toggle(std::slice::from_ref(&session.id));
+                                changed = true;
+                            }
+                            if act.expand && !tab.open.remove(id) {
+                                tab.open.insert(id.to_owned());
+                            }
+                            changed |= act.expand;
+                            if act.open {
+                                chosen = Some(Chosen::Session(id.to_owned()));
+                            }
+                        }
+                    }
+                }
+            });
+        if changed {
+            tab.arrange(loaded);
+            ui.ctx().request_repaint();
+        }
+        if chosen.is_some() {
+            self.choose(chosen);
+        }
+    }
+
+    fn details_view(&mut self, ui: &mut Ui) {
+        let Some(details) = &self.details else { return };
+        let mut close = false;
+        egui::Sides::new().shrink_left().show(
+            ui,
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&details.title).font(fonts::semibold(theme::TITLE)),
+                    )
+                    .truncate(),
+                );
+            },
+            |ui| close = widgets::button(ui, Some(icons::X), "Close details").clicked(),
+        );
+        egui::ScrollArea::vertical()
+            .id_salt(("details", &self.chosen.as_ref().map(|c| format!("{c:?}"))))
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                for (label, value) in &details.copies {
+                    widgets::property_row(ui, label, |ui| {
+                        ui.add(egui::Label::new(value).wrap());
+                    });
+                    widgets::copy_button(
+                        ui,
+                        label,
+                        &format!("Copy {}", label.to_lowercase()),
+                        value,
+                    );
+                }
+                for (label, value) in &details.properties {
+                    widgets::property_row(ui, label, |ui| {
+                        ui.add(egui::Label::new(value).wrap());
+                    });
+                }
+                for (title, lines) in &details.sections {
+                    widgets::section_heading(ui, None, title);
+                    for line in lines.iter().take(LINES) {
+                        ui.add(egui::Label::new(line).wrap());
+                    }
+                    if lines.len() > LINES {
+                        ui.label(format!("and {} more", lines.len() - LINES));
+                    }
+                }
+            });
+        if close {
+            self.choose(None);
+        }
+    }
+
+    fn draw(&mut self, ui: &mut Ui) {
+        self.receive();
+        widgets::paint_backdrop(
+            &ui.ctx().layer_painter(egui::LayerId::background()),
+            ui.ctx().content_rect(),
+            self.glass,
+        );
+        let frame = egui::Frame::new().inner_margin(egui::Margin::symmetric(theme::M4, theme::M2));
+        egui::Panel::top("header")
+            .frame(frame)
+            .show(ui, |ui| self.header(ui));
+        egui::Panel::bottom("footer")
+            .frame(frame)
+            .show(ui, |ui| self.footer(ui));
+        let split = ui.available_width() >= SPLIT_WIDTH;
+        if split && self.details.is_some() {
+            egui::Panel::right("details")
+                .frame(frame)
+                .exact_size(DETAILS_WIDTH)
+                .resizable(false)
+                .show(ui, |ui| self.details_view(ui));
+        }
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            if !split && self.details.is_some() {
+                self.details_view(ui);
+            } else {
+                self.list(ui);
+            }
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.glass {
+            [0.0; 4]
+        } else {
+            theme::CANVAS.to_normalized_gamma_f32()
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+}
+
+/// One of the two provider buttons.
+fn selector(ui: &mut Ui, title: &str, summary: &str, problem: bool, selected: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
+    let label = format!("{title}: {summary}");
+    response.widget_info(|| WidgetInfo::selected(Role::Tab, true, selected, &label));
+    let painter = ui.painter();
+    let fill = if selected {
+        theme::ACCENT_SOFT
+    } else if response.hovered() {
+        theme::CONTROL_HOVER
+    } else {
+        theme::GLASS
+    };
+    let stroke = if selected {
+        theme::ACCENT
+    } else {
+        theme::GLASS_STROKE
+    };
+    painter.rect_filled(rect, theme::R_LG, fill);
+    painter.rect_stroke(
+        rect,
+        theme::R_LG,
+        Stroke::new(1.0, stroke),
+        StrokeKind::Inside,
+    );
+    if response.has_focus() {
+        widgets::focus_ring(painter, rect, theme::R_LG);
+    }
+    let left = rect.left() + theme::S4;
+    text_at(
+        ui,
+        pos2(left, rect.top() + 17.0),
+        rect.width() - 2.0 * theme::S4,
+        title,
+        fonts::semibold(theme::TITLE),
+        theme::TEXT_PRIMARY,
+    );
+    let mut x = left;
+    if problem {
+        ui.painter().text(
+            pos2(x, rect.top() + 38.0),
+            Align2::LEFT_CENTER,
+            icons::ALERT,
+            fonts::icon(theme::BODY),
+            theme::INTERRUPTED,
+        );
+        x += theme::S4 + theme::S1;
+    }
+    text_at(
+        ui,
+        pos2(x, rect.top() + 38.0),
+        rect.right() - x - theme::S3,
+        summary,
+        FontId::proportional(theme::BODY),
+        theme::TEXT_SECONDARY,
+    );
+    response.clicked()
+}
+
+/// One line, cut with an ellipsis at `width`, vertically centered on `at`.
+fn text_at(ui: &Ui, at: egui::Pos2, width: f32, text: &str, font: FontId, color: Color32) {
+    let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = TextWrapping::truncate_at_width(width.max(0.0));
+    let galley = ui.painter().layout_job(job);
+    ui.painter()
+        .galley(pos2(at.x, at.y - galley.size().y / 2.0), galley, color);
+}
+
+struct RowText<'a> {
+    id: Id,
+    depth: usize,
+    /// `Some(open)` if the row has something below it.
+    expander: Option<bool>,
+    checked: bool,
+    mixed: bool,
+    enabled: bool,
+    title: &'a str,
+    detail: &'a str,
+    size: &'a str,
+    status: &'a str,
+    color: Color32,
+    chosen: bool,
+}
+
+#[derive(Default)]
+struct Act {
+    check: bool,
+    expand: bool,
+    open: bool,
+}
+
+impl RowText<'_> {
+    fn show(&self, ui: &mut Ui) -> Act {
+        let (rect, _) = ui.allocate_exact_size(
+            vec2(ui.available_width(), theme::ROW_HEIGHT),
+            Sense::hover(),
+        );
+        let row = ui.interact(rect, self.id, Sense::click());
+        let spoken = format!(
+            "Details of {}, {}, {}, {}",
+            self.title, self.detail, self.size, self.status
+        );
+        row.widget_info(|| WidgetInfo::labeled(Role::Button, true, &spoken));
+        widgets::row_background(
+            ui,
+            rect,
+            self.id,
+            row.contains_pointer(),
+            self.chosen,
+            row.has_focus(),
+        );
+        let mut act = Act {
+            open: row.clicked(),
+            ..Act::default()
+        };
+
+        let mut x = rect.left() + theme::S2 + self.depth as f32 * INDENT;
+        let expander = Rect::from_min_size(pos2(x, rect.center().y - 12.0), vec2(20.0, 24.0));
+        if let Some(open) = self.expander {
+            let button = ui.interact(expander, self.id.with("expand"), Sense::click());
+            let verb = if open { "Collapse" } else { "Expand" };
+            let label = format!("{verb} {}", self.title);
+            button.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
+            let icon = if open {
+                icons::CHEVRON_DOWN
+            } else {
+                icons::CHEVRON_RIGHT
+            };
+            ui.painter().text(
+                expander.center(),
+                Align2::CENTER_CENTER,
+                icon,
+                fonts::icon(14.0),
+                theme::TEXT_SECONDARY,
+            );
+            if button.has_focus() {
+                widgets::focus_ring(ui.painter(), expander, theme::R_SM);
+            }
+            act.expand = button.clicked();
+        }
+        x = expander.right() + theme::S1;
+
+        let mut checked = self.checked;
+        let area = Rect::from_min_size(pos2(x, rect.center().y - 12.0), vec2(20.0, 24.0));
+        let check = ui
+            .scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(area)
+                    .scope_id(self.id.with("check")),
+                |ui| {
+                    ui.spacing_mut().interact_size = vec2(20.0, 24.0);
+                    if !self.enabled {
+                        ui.disable();
+                    }
+                    // The theme's outline is too faint for a box this small.
+                    ui.visuals_mut().widgets.inactive.bg_stroke =
+                        Stroke::new(1.0, theme::TEXT_TERTIARY);
+                    ui.add(egui::Checkbox::without_text(&mut checked).indeterminate(self.mixed))
+                },
+            )
+            .inner;
+        let label = format!("Select {}, {}", self.title, self.detail);
+        check.widget_info(|| {
+            let mut info = WidgetInfo::selected(Role::CheckBox, self.enabled, self.checked, &label);
+            if self.mixed {
+                info.selected = None;
+            }
+            info
+        });
+        act.check = check.clicked();
+
+        x = area.right() + theme::S3;
+        let right = rect.right() - theme::S2 - RIGHT;
+        let width = right - x - theme::S2;
+        let (top, bottom) = (rect.top() + 14.0, rect.top() + 31.0);
+        let small = FontId::proportional(theme::SMALL);
+        let body = FontId::proportional(theme::BODY);
+        let title_font = if self.depth == 0 {
+            fonts::semibold(theme::BODY)
+        } else {
+            body.clone()
+        };
+        text_at(
+            ui,
+            pos2(x, top),
+            width,
+            self.title,
+            title_font,
+            theme::TEXT_PRIMARY,
+        );
+        text_at(
+            ui,
+            pos2(x, bottom),
+            width,
+            self.detail,
+            small.clone(),
+            theme::TEXT_SECONDARY,
+        );
+        text_at(
+            ui,
+            pos2(right, top),
+            RIGHT,
+            self.size,
+            body,
+            theme::TEXT_PRIMARY,
+        );
+        text_at(
+            ui,
+            pos2(right, bottom),
+            RIGHT,
+            self.status,
+            small,
+            self.color,
+        );
+        act
+    }
+}
+
+fn totals(ui: &mut Ui, loaded: &Loaded) {
+    let subagents = loaded.nodes.iter().filter(|n| n.subagent).count();
+    let projects = loaded.data.projects.len();
+    let kept: u64 = loaded.data.unassigned.iter().filter_map(|k| k.size).sum();
+    let mut text = format!(
+        "{} · {}",
+        count_text(projects, "project"),
+        count_text(subagents, "subagent")
+    );
+    if kept > 0 {
+        text.push_str(&format!(" · {} outside sessions", size_text(kept)));
+    }
+    text.push_str(" · sizes are estimates");
+    ui.add(egui::Label::new(egui::RichText::new(text).color(theme::TEXT_SECONDARY)).truncate());
+}
+
+/// An icon and text, so that it is not confused with a destructive action.
+fn problem(ui: &mut Ui, color: Color32, text: &str) {
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(icons::ALERT)
+                .font(fonts::icon(theme::BODY))
+                .color(color),
+        );
+        ui.add(egui::Label::new(egui::RichText::new(text).color(color)).wrap());
+    });
+}
+
+/// Storage that cannot be read, and what the inventory could not see.
+fn problems(ui: &mut Ui, loaded: &Loaded) {
+    // A provider that is not there is not an error; the empty list says so.
+    let home = loaded.home().map(|root| &root.state);
+    if matches!(home, Some(RootState::Missing(_))) {
+        return;
+    }
+    let mut errors = Vec::new();
+    for root in &loaded.data.roots {
+        match &root.state {
+            RootState::Unreadable(path) => {
+                errors.push(format!("Cannot read {}", path_text(path)));
+            }
+            RootState::Unknown(reason) => errors.push(format!("Unknown storage: {reason}")),
+            _ => {}
+        }
+    }
+    let notes = &loaded.data.notes;
+    if errors.is_empty() && notes.is_empty() {
+        return;
+    }
+    egui::ScrollArea::vertical()
+        .id_salt("problems")
+        .max_height(52.0)
+        .show(ui, |ui| {
+            for error in &errors {
+                problem(ui, theme::INTERRUPTED, error);
+            }
+            for note in notes {
+                problem(ui, theme::WAITING, &format!("Note: {note}"));
+            }
+        });
+}
+
+fn filters(ui: &mut Ui, loaded: &Loaded, filter: &mut Filter) {
+    let projects = &loaded.data.projects;
+    let chosen = filter.project.as_ref();
+    let chosen = chosen.and_then(|key| projects.iter().find(|p| project_key(p) == *key));
+    let response = egui::ComboBox::from_id_salt("project-filter")
+        .width(180.0)
+        .truncate()
+        .selected_text(chosen.map_or("All projects".into(), project_name))
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut filter.project, None, "All projects");
+            for project in projects {
+                let path = project.path.as_deref();
+                let label = path.map_or("Unknown project".into(), path_text);
+                ui.selectable_value(&mut filter.project, Some(project_key(project)), label);
+            }
+        })
+        .response;
+    name_combo(&response, "Project filter");
+    let response = egui::ComboBox::from_id_salt("status-filter")
+        .width(130.0)
+        .selected_text(
+            Status::CHOICES
+                .iter()
+                .find(|(s, _)| *s == filter.status)
+                .map_or("", |(_, label)| label),
+        )
+        .show_ui(ui, |ui| {
+            for (status, label) in Status::CHOICES {
+                ui.selectable_value(&mut filter.status, status, label);
+            }
+        })
+        .response;
+    name_combo(&response, "Status filter");
+    let response = egui::ComboBox::from_id_salt("size-filter")
+        .width(110.0)
+        .selected_text(
+            SIZE_CHOICES
+                .iter()
+                .find(|(s, _)| *s == filter.min_size)
+                .map_or("", |(_, label)| label),
+        )
+        .show_ui(ui, |ui| {
+            for (size, label) in SIZE_CHOICES {
+                ui.selectable_value(&mut filter.min_size, size, label);
+            }
+        })
+        .response;
+    name_combo(&response, "Size filter");
+}
+
+fn name_combo(response: &egui::Response, label: &str) {
+    response.widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, label));
+}
+fn empty(ui: &mut Ui, loaded: &Loaded, filtered: bool) {
+    let provider = name(loaded.data.provider);
+    let (title, detail) = match loaded.home().map(|root| &root.state) {
+        Some(RootState::Missing(path)) => (
+            format!("No {provider} data found"),
+            Some(format!("There is no folder at {}", path_text(path))),
+        ),
+        Some(RootState::Ready(_)) if filtered => ("No session matches the filters".into(), None),
+        Some(RootState::Ready(_)) => (format!("No {provider} sessions found"), None),
+        _ => (
+            format!("{provider} storage cannot be read"),
+            Some("Check the folder and its permissions, then press Refresh.".into()),
+        ),
+    };
+    widgets::empty_state(ui, icons::INBOX, &title, detail.as_deref());
+}
+
+#[cfg(test)]
+#[path = "screen_tests.rs"]
+mod tests;

@@ -19,7 +19,8 @@ fn galley(ui: &Ui, text: &str, font: FontId) -> Arc<Galley> {
 
 /// Paints the parts side by side, centered in `rect`.
 fn paint_parts(painter: &Painter, rect: Rect, parts: &[&Arc<Galley>], gap: f32, color: Color32) {
-    let width: f32 = parts.iter().map(|g| g.size().x).sum::<f32>() + gap * (parts.len() - 1) as f32;
+    let width: f32 =
+        parts.iter().map(|g| g.size().x).sum::<f32>() + gap * parts.len().saturating_sub(1) as f32;
     let mut x = rect.center().x - width / 2.0;
     for part in parts {
         painter.galley(
@@ -392,7 +393,6 @@ pub fn section_heading(ui: &mut Ui, icon: Option<&str>, text: &str) {
     ui.add_space(theme::S1);
 }
 
-/// Space above `content` so that it sits centered in a `line` tall first line.
 /// A label and its value. Both sit in rows at least `LINE` tall with items centered, so a
 /// one-line value lines up with its label and a wrapped value keeps the label on its first row.
 pub fn property_row(ui: &mut Ui, label: &str, add_value: impl FnOnce(&mut Ui)) {
@@ -427,8 +427,8 @@ pub fn empty_state(ui: &mut Ui, icon: &str, title: &str, detail: Option<&str>) {
     });
 }
 
-pub fn copy_button(ui: &mut Ui, label: &str, value: &str) {
-    let id = ui.make_persistent_id(label);
+pub fn copy_button(ui: &mut Ui, id_salt: &str, label: &str, value: &str) {
+    let id = ui.make_persistent_id(id_salt);
     let now = ui.input(|input| input.time);
     let copied = ui
         .ctx()

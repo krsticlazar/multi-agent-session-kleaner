@@ -466,7 +466,12 @@ impl<'a> Graph<'a> {
         }
     }
 
-    fn is_subagent(&self, id: &str) -> bool {
+    /// The subagents and side chats directly below this session.
+    pub fn children_of(&self, id: &str) -> Vec<(&'a str, Role)> {
+        self.children.get(id).cloned().unwrap_or_default()
+    }
+
+    pub fn is_subagent(&self, id: &str) -> bool {
         let mut parents = self.parents.get(id).into_iter().flatten();
         parents.any(|(_, role)| *role == Role::Subagent)
     }

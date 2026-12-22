@@ -71,35 +71,7 @@ fn run(transparent: bool) -> eframe::Result {
             #[cfg(not(windows))]
             let glass = false;
             ui::theme::apply(&cc.egui_ctx);
-            Ok(Box::new(Maskl { glass }))
+            Ok(Box::new(ui::screen::App::start(glass, &cc.egui_ctx)))
         }),
     )
-}
-
-struct Maskl {
-    glass: bool,
-}
-
-impl eframe::App for Maskl {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        if self.glass {
-            [0.0; 4]
-        } else {
-            ui::theme::CANVAS.to_normalized_gamma_f32()
-        }
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx();
-        ui::widgets::paint_backdrop(
-            &ctx.layer_painter(egui::LayerId::background()),
-            ctx.content_rect(),
-            self.glass,
-        );
-        ui.vertical_centered(|ui| {
-            ui.add_space(ui::theme::S6);
-            ui.label(egui::RichText::new("MASKL").font(ui::fonts::semibold(ui::theme::DISPLAY)));
-            ui.label("In development");
-        });
-    }
 }

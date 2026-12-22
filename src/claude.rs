@@ -2,7 +2,7 @@ use crate::{
     inventory::key,
     model::{
         Inventory, Kept, Memory, Origin, OwnedFile, Provider, Root, RootKind, RootState, Session,
-        SubagentLink, is_session_id,
+        SubagentLink, is_session_id, record_time,
     },
     store::{self, Env, Memo},
 };
@@ -260,6 +260,7 @@ fn scan_project(
         );
         let mut session = Session::new(Provider::Claude, id.clone());
         session.name = transcript.name;
+        session.created = transcript.created;
         session.blocked = transcript.blocked;
         match project(&transcript.cwds, folder) {
             Ok(cwd) => session.cwd = Some(cwd),
@@ -327,6 +328,7 @@ fn take_subagents(reader: &mut Reader, session: &mut Session, folder: &Path) -> 
             child.name = transcript.name.or_else(|| description(reader.home, &meta));
             // It is listed with its session, even if it worked in another folder.
             child.cwd = session.cwd.clone();
+            child.created = transcript.created;
             child.blocked = transcript.blocked;
             child.files.push(file);
             if let Some(at) = session.files.iter().position(|file| file.path == meta) {
@@ -448,11 +450,13 @@ struct Row {
     cwd: Option<String>,
     custom_title: Option<String>,
     ai_title: Option<String>,
+    timestamp: Option<String>,
 }
 
 #[derive(Clone, Default)]
 pub struct Transcript {
     name: Option<String>,
+    created: Option<String>,
     /// Every different working folder, in order.
     cwds: Vec<PathBuf>,
     blocked: Vec<String>,
@@ -503,6 +507,9 @@ impl Transcript {
                     && !found.cwds.iter().any(|known| key(known) == key(&cwd))
                 {
                     found.cwds.push(cwd);
+                }
+                if found.created.is_none() {
+                    found.created = row.timestamp.as_deref().and_then(record_time);
                 }
                 custom_title = title(row.custom_title).or(custom_title.take());
                 ai_title = title(row.ai_title).or(ai_title.take());
