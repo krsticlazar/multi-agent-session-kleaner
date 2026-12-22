@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-const TOOLS: &str = "Read,Write,Edit,Grep,Agent,TaskCreate";
+pub(super) const TOOLS: &str = "Read,Write,Edit,Grep,Agent,TaskCreate";
 
 pub(super) fn is_session_id(id: &str) -> bool {
     id.len() == 36
@@ -102,11 +102,53 @@ fn remove_owned_refuses_other_paths() {
     assert!(result.added.is_empty() && result.changed.is_empty());
 }
 
-struct Session {
-    label: &'static str,
-    id: String,
+pub(super) struct Session {
+    pub(super) label: &'static str,
+    pub(super) id: String,
     /// `claude/projects/<project>`, relative to the sandbox.
     project: PathBuf,
+}
+
+impl Session {
+    pub(super) fn transcript(&self) -> PathBuf {
+        self.project.join(format!("{}.jsonl", self.id))
+    }
+}
+
+/// The session whose transcript is the only one that `after` adds.
+pub(super) fn new_session(
+    label: &'static str,
+    root: &Path,
+    before: &Snapshot,
+    after: &Snapshot,
+) -> Session {
+    let transcripts: Vec<_> = diff(before, after)
+        .added
+        .into_iter()
+        .filter(|path| {
+            path.starts_with("claude/projects")
+                && path.components().count() == 4
+                && path.extension().is_some_and(|ext| ext == "jsonl")
+        })
+        .collect();
+    let [transcript] = transcripts.as_slice() else {
+        panic!("expected one new transcript, found {transcripts:?}");
+    };
+    let id = transcript.file_stem().unwrap().to_str().unwrap().to_owned();
+    assert!(is_session_id(&id), "unexpected session ID {id}");
+    println!("\nsession {label}: {id}");
+    let failed = fs::read_to_string(root.join(transcript))
+        .unwrap()
+        .lines()
+        .filter(|line| line.contains(r#""is_error":true"#))
+        .map(|line| line.chars().take(1500).collect::<String>())
+        .collect::<Vec<_>>();
+    print_list(&format!("session {label}: failed tool calls"), failed);
+    Session {
+        label,
+        id,
+        project: transcript.parent().unwrap().to_owned(),
+    }
 }
 
 #[test]
@@ -175,6 +217,66 @@ fn candidates(session: &Session, files: &Snapshot) -> Vec<PathBuf> {
     paths
 }
 
+/// Every existing path in A's candidates, each checked to carry A's ID and no other session's.
+pub(super) fn owned_paths(a: &Session, others: [&Session; 2], files: &Snapshot) -> Vec<PathBuf> {
+    let list = candidates(a, files);
+    let owned: Vec<_> = files
+        .keys()
+        .filter(|path| list.iter().any(|candidate| path.starts_with(candidate)))
+        .cloned()
+        .collect();
+    print_list("delete list for A", &owned);
+    for path in &owned {
+        assert!(carries(path, &a.id), "{path:?} does not carry A's ID");
+        assert!(!others.iter().any(|other| carries(path, &other.id)));
+        assert!(!matches!(files[path], Entry::Link(_)), "{path:?} is a link");
+    }
+    owned
+}
+
+/// Deletes `owned`: files first, then the folders that this emptied, children before parents.
+/// Proves that nothing else changed.
+pub(super) fn delete_owned(
+    sandbox: &Sandbox,
+    files: &Snapshot,
+    owned: &[PathBuf],
+    id: &str,
+) -> Snapshot {
+    let (folders, plain): (Vec<_>, Vec<_>) =
+        owned.iter().partition(|path| files[*path] == Entry::Dir);
+    for path in plain.into_iter().chain(folders.into_iter().rev()) {
+        remove_owned(sandbox, path, id).unwrap_or_else(|error| panic!("{path:?}: {error}"));
+    }
+    let deleted = snapshot(sandbox.root()).unwrap();
+    print_diff("delete", files, &deleted);
+    let result = diff(files, &deleted);
+    assert_eq!(result.removed, owned);
+    assert_eq!(result.added, Vec::<PathBuf>::new());
+    assert_eq!(result.changed, Vec::<PathBuf>::new());
+    deleted
+}
+
+pub(super) fn print_candidates(sessions: &[Session], files: &Snapshot) {
+    for session in sessions {
+        println!("\n== candidates of session {}", session.label);
+        let mut paths = candidates(session, files);
+        for part in ["subagents", "tool-results"] {
+            paths.push(session.project.join(&session.id).join(part));
+        }
+        for path in paths {
+            let count = files
+                .iter()
+                .filter(|(p, state)| p.starts_with(&path) && matches!(state, Entry::File { .. }))
+                .count();
+            let state = match (files.contains_key(&path), count) {
+                (false, _) => "not produced".to_owned(),
+                (true, count) => format!("produced, {count} file(s)"),
+            };
+            println!("  {}: {state}", path.display());
+        }
+    }
+}
+
 /// Lists where `needle` appears, without printing any content.
 pub(super) fn mentions(
     root: &Path,
@@ -239,12 +341,12 @@ pub(super) fn print_diff(title: &str, before: &Snapshot, after: &Snapshot) {
     print_list(&format!("{title}: removed"), result.removed);
 }
 
-fn main_prompt(marker: &str) -> String {
+pub(super) fn main_prompt(marker: &str) -> String {
     format!("Session {marker}")
 }
 
 /// The tool calls the mock asks for: only the tools in `TOOLS`, only paths in the sandbox.
-fn script(
+pub(super) fn script(
     sandbox: &Sandbox,
     folder: &Path,
     label: &str,
@@ -296,7 +398,29 @@ fn script(
     ]
 }
 
-fn claude(
+/// Starts a mock that plays each script to the conversation with its marker, and logs all bodies.
+pub(super) fn scripted_mock(
+    scripts: [(String, Vec<(&'static str, String)>); 3],
+) -> (mock::Mock, Arc<Mutex<Vec<String>>>) {
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = Arc::clone(&bodies);
+    let mock = mock::Mock::start_with(move |body| {
+        log.lock().unwrap().push(body.to_owned());
+        // Side requests, such as titles, carry no tools. A subagent lacks the main prompt.
+        let (marker, steps) = scripts.iter().find(|(marker, _)| {
+            body.contains(&main_prompt(marker)) && body.contains(r#""name":"Write""#)
+        })?;
+        steps.iter().enumerate().find_map(|(n, (name, input))| {
+            let id = format!("toolu_{marker}_{n}");
+            (!body.contains(&format!(r#""tool_use_id":"{id}""#)))
+                .then(|| mock::tool_call(&id, name, input))
+        })
+    })
+    .unwrap();
+    (mock, bodies)
+}
+
+pub(super) fn claude(
     sandbox: &Sandbox,
     folder: &Path,
     url: &str,
@@ -381,24 +505,10 @@ fn claude_single_session_delete() {
         (label, folder, marker, steps)
     });
 
-    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
-    let log = Arc::clone(&bodies);
-    let scripts = plan
-        .each_ref()
-        .map(|(_, _, marker, steps)| (marker.clone(), steps.clone()));
-    let mock = mock::Mock::start_with(move |body| {
-        log.lock().unwrap().push(body.to_owned());
-        // Side requests, such as titles, carry no tools. A subagent lacks the main prompt.
-        let (marker, steps) = scripts.iter().find(|(marker, _)| {
-            body.contains(&main_prompt(marker)) && body.contains(r#""name":"Write""#)
-        })?;
-        steps.iter().enumerate().find_map(|(n, (name, input))| {
-            let id = format!("toolu_{marker}_{n}");
-            (!body.contains(&format!(r#""tool_use_id":"{id}""#)))
-                .then(|| mock::tool_call(&id, name, input))
-        })
-    })
-    .unwrap();
+    let (mock, bodies) = scripted_mock(
+        plan.each_ref()
+            .map(|(_, _, marker, steps)| (marker.clone(), steps.clone())),
+    );
     let url = mock.url();
 
     // 1. Create the sessions.
@@ -409,33 +519,7 @@ fn claude_single_session_delete() {
         assert_answered(&output);
         let after = snapshot(root).unwrap();
         print_diff(&format!("session {label}"), &files, &after);
-        let transcripts: Vec<_> = diff(&files, &after)
-            .added
-            .into_iter()
-            .filter(|path| {
-                path.starts_with("claude/projects")
-                    && path.components().count() == 4
-                    && path.extension().is_some_and(|ext| ext == "jsonl")
-            })
-            .collect();
-        let [transcript] = transcripts.as_slice() else {
-            panic!("expected one new transcript, found {transcripts:?}");
-        };
-        let id = transcript.file_stem().unwrap().to_str().unwrap().to_owned();
-        assert!(is_session_id(&id), "unexpected session ID {id}");
-        println!("\nsession {label}: {id}");
-        let failed = fs::read_to_string(root.join(transcript))
-            .unwrap()
-            .lines()
-            .filter(|line| line.contains(r#""is_error":true"#))
-            .map(|line| line.chars().take(1500).collect::<String>())
-            .collect::<Vec<_>>();
-        print_list(&format!("session {label}: failed tool calls"), failed);
-        sessions.push(Session {
-            label,
-            id,
-            project: transcript.parent().unwrap().to_owned(),
-        });
+        sessions.push(new_session(label, root, &files, &after));
         files = after;
     }
     println!("\nmock requests: {:?}", mock.requests());
@@ -444,7 +528,7 @@ fn claude_single_session_delete() {
         unreachable!()
     };
     let marker_a = &plan[0].2;
-    let transcript_a = a.project.join(format!("{}.jsonl", a.id));
+    let transcript_a = a.transcript();
 
     // 2. Resume A, which makes it the most recently used session.
     bodies.lock().unwrap().clear();
@@ -486,31 +570,9 @@ fn claude_single_session_delete() {
     );
 
     // 3. Report who owns what.
-    for session in &sessions {
-        println!("\n== candidates of session {}", session.label);
-        let mut paths = candidates(session, &files);
-        for part in ["subagents", "tool-results"] {
-            paths.push(session.project.join(&session.id).join(part));
-        }
-        for path in paths {
-            let count = files
-                .iter()
-                .filter(|(p, state)| p.starts_with(&path) && matches!(state, Entry::File { .. }))
-                .count();
-            let state = match (files.contains_key(&path), count) {
-                (false, _) => "not produced".to_owned(),
-                (true, count) => format!("produced, {count} file(s)"),
-            };
-            println!("  {}: {state}", path.display());
-        }
-    }
+    print_candidates(&sessions, &files);
     let list = candidates(a, &files);
-    let owned: Vec<_> = files
-        .keys()
-        .filter(|path| list.iter().any(|candidate| path.starts_with(candidate)))
-        .cloned()
-        .collect();
-    print_list("delete list for A", &owned);
+    let owned = owned_paths(a, [b, c], &files);
     print_list(
         "other paths that mention A's ID, before the delete",
         mentions(root, &files, &a.id)
@@ -536,26 +598,13 @@ fn claude_single_session_delete() {
         );
     }
     for path in &owned {
-        assert!(carries(path, &a.id), "{path:?} does not carry A's ID");
         assert!(!path.starts_with(store), "{path:?} is a shared plugin file");
-        assert!(!carries(path, &b.id) && !carries(path, &c.id));
-        assert!(!matches!(files[path], Entry::Link(_)), "{path:?} is a link");
     }
 
-    // 4. Delete A: files first, then the folders that this emptied, children before parents.
-    let (folders, plain): (Vec<_>, Vec<_>) =
-        owned.iter().partition(|path| files[*path] == Entry::Dir);
-    for path in plain.into_iter().chain(folders.into_iter().rev()) {
-        remove_owned(&sandbox, path, &a.id).unwrap_or_else(|error| panic!("{path:?}: {error}"));
-    }
+    // 4. Delete A.
+    let deleted = delete_owned(&sandbox, &files, &owned, &a.id);
 
-    // 5. Only A's paths are gone.
-    let deleted = snapshot(root).unwrap();
-    print_diff("delete", &files, &deleted);
-    let result = diff(&files, &deleted);
-    assert_eq!(result.removed, owned);
-    assert_eq!(result.added, Vec::<PathBuf>::new());
-    assert_eq!(result.changed, Vec::<PathBuf>::new());
+    // 5. What is left of A.
     print_list(
         "leftovers that mention A's ID",
         mentions(root, &deleted, &a.id),
@@ -632,7 +681,7 @@ fn claude_single_session_delete() {
             !sent.iter().any(|body| body.contains(marker_a.as_str())),
             "deleted conversation was sent"
         );
-        let transcript = session.project.join(format!("{}.jsonl", session.id));
+        let transcript = session.transcript();
         if session.id == a.id {
             assert!(!output.status.success(), "the deleted session resumed");
             assert!(!after.contains_key(&transcript), "A's transcript came back");

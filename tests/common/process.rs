@@ -2,16 +2,21 @@ use super::{Entry, FOLDERS, Sandbox, contains, home_mention, refused, resolve, s
 use std::{
     env,
     fs::{self, File},
-    io::{self, Read, Seek, SeekFrom},
-    os::windows::{io::AsRawHandle, process::CommandExt},
+    io::{self, Read, Seek, SeekFrom, Write},
+    os::windows::{
+        ffi::OsStrExt,
+        io::AsRawHandle,
+        process::{CommandExt, ExitStatusExt},
+    },
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Command, ExitStatus, Stdio},
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
-    System::{Diagnostics::ToolHelp::*, JobObjects::*, Threading::*},
+    Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    System::{Console::*, Diagnostics::ToolHelp::*, JobObjects::*, Threading::*},
 };
 
 struct Handle(HANDLE);
@@ -116,10 +121,23 @@ fn program(name: &str, dirs: &[PathBuf], forbidden: &[&Path]) -> io::Result<Path
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const LOCK_WAIT: Duration = Duration::from_secs(60);
 
-fn wait_for_exit(child: &mut Child, timeout: Duration) -> io::Result<Option<ExitStatus>> {
+fn exited(process: HANDLE) -> io::Result<Option<ExitStatus>> {
+    match unsafe { WaitForSingleObject(process, 0) } {
+        WAIT_OBJECT_0 => {}
+        WAIT_TIMEOUT => return Ok(None),
+        _ => return Err(io::Error::last_os_error()),
+    }
+    let mut code = 0;
+    if unsafe { GetExitCodeProcess(process, &mut code) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Some(ExitStatus::from_raw(code)))
+}
+
+fn wait_for_exit(process: HANDLE, timeout: Duration) -> io::Result<Option<ExitStatus>> {
     let start = Instant::now();
     loop {
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = exited(process)? {
             return Ok(Some(status));
         }
         if start.elapsed() >= timeout {
@@ -129,7 +147,7 @@ fn wait_for_exit(child: &mut Child, timeout: Duration) -> io::Result<Option<Exit
     }
 }
 
-fn stop_job(job: &Handle, child: &mut Child) -> io::Result<ExitStatus> {
+fn stop_job(job: &Handle, process: HANDLE) -> io::Result<ExitStatus> {
     // Terminate any remaining descendants, even when the original process exited normally.
     if unsafe { TerminateJobObject(job.0, 1) } == 0 {
         return Err(io::Error::last_os_error());
@@ -150,7 +168,7 @@ fn stop_job(job: &Handle, child: &mut Child) -> io::Result<ExitStatus> {
             return Err(io::Error::last_os_error());
         }
         if accounting.ActiveProcesses == 0
-            && let Some(status) = child.try_wait()?
+            && let Some(status) = exited(process)?
         {
             return Ok(status);
         }
@@ -162,6 +180,29 @@ fn stop_job(job: &Handle, child: &mut Child) -> io::Result<ExitStatus> {
         }
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Puts a suspended process in the job, then lets it run.
+fn confine(job: &Handle, process: HANDLE, pid: u32) -> io::Result<()> {
+    // Assign before any provider code can execute or spawn children.
+    if unsafe { AssignProcessToJobObject(job.0, process) } == 0 {
+        let error = io::Error::last_os_error();
+        if unsafe { TerminateProcess(process, 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if wait_for_exit(process, STOP_GRACE)?.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "suspended process did not stop",
+            ));
+        }
+        return Err(error);
+    }
+    if let Err(error) = resume(pid) {
+        stop_job(job, process)?;
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn read_capture(mut file: File) -> io::Result<Vec<u8>> {
@@ -221,6 +262,21 @@ fn unmentioned(home: &Path, root: &Path, stdout: &[u8], stderr: &[u8]) -> io::Re
     Ok(())
 }
 
+/// Applies `unmentioned` to a finished provider run. `home` is `None` for other programs.
+fn verify(home: Option<&Path>, sandbox: &Sandbox, stdout: &[u8], stderr: &[u8]) -> io::Result<()> {
+    let Some(home) = home else { return Ok(()) };
+    // Another provider run in this sandbox can hold or remove files. Wait for it to finish.
+    let start = Instant::now();
+    loop {
+        match unmentioned(home, sandbox.root(), stdout, stderr) {
+            Err(error) if error.raw_os_error().is_some() && start.elapsed() < LOCK_WAIT => {
+                thread::sleep(Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
+}
+
 pub struct RunOutput {
     pub program: PathBuf,
     pub status: ExitStatus,
@@ -249,15 +305,15 @@ pub fn run_with_env(
     run_in(sandbox, &project, name, args, timeout, extra)
 }
 
-/// Runs in `project`, which must be a folder inside the sandbox.
-pub fn run_in(
+/// Checks the sandbox and builds the isolated command, still without its standard streams.
+/// Also returns the real home when the program is a provider, for `verify`.
+fn prepare(
     sandbox: &Sandbox,
     project: &Path,
     name: &str,
     args: &[&str],
-    timeout: Duration,
     extra: &[(&str, &str)],
-) -> io::Result<RunOutput> {
+) -> io::Result<(Command, Option<PathBuf>)> {
     for (key, _) in extra {
         if ![
             "ANTHROPIC_BASE_URL",
@@ -295,18 +351,8 @@ pub fn run_in(
     let temp = resolve(&env::temp_dir())?;
     let dirs = search_path(&current, &resolve(project)?)?;
     let executable = program(name, &dirs, &[&root, &current, &temp])?;
-    // Regular temporary files avoid pipe readers hanging on inherited handles.
-    let stdout = tempfile::tempfile_in(sandbox.root().join("temp"))?;
-    let stderr = tempfile::tempfile_in(sandbox.root().join("temp"))?;
-    let mut command = Command::new(&executable);
-    command
-        .args(args)
-        .env_clear()
-        .current_dir(project)
-        .stdin(Stdio::null())
-        .stdout(stdout.try_clone()?)
-        .stderr(stderr.try_clone()?)
-        .creation_flags(CREATE_SUSPENDED);
+    let mut command = Command::new(executable);
+    command.args(args).env_clear().current_dir(project);
     for key in ["SystemRoot", "ComSpec", "PATHEXT"] {
         if let Some(value) = env::var_os(key) {
             command.env(key, value);
@@ -331,41 +377,38 @@ pub fn run_in(
         .env("HTTPS_PROXY", "http://127.0.0.1:1")
         .env("NO_PROXY", "127.0.0.1,localhost");
     command.envs(extra.iter().copied());
+    Ok((command, provider.then_some(home)))
+}
+
+/// Runs in `project`, which must be a folder inside the sandbox.
+pub fn run_in(
+    sandbox: &Sandbox,
+    project: &Path,
+    name: &str,
+    args: &[&str],
+    timeout: Duration,
+    extra: &[(&str, &str)],
+) -> io::Result<RunOutput> {
+    let (mut command, home) = prepare(sandbox, project, name, args, extra)?;
+    let executable = PathBuf::from(command.get_program());
+    // Regular temporary files avoid pipe readers hanging on inherited handles.
+    let stdout = tempfile::tempfile_in(sandbox.root().join("temp"))?;
+    let stderr = tempfile::tempfile_in(sandbox.root().join("temp"))?;
+    command
+        .stdin(Stdio::null())
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .creation_flags(CREATE_SUSPENDED);
 
     let job = job()?;
-    let mut child = command.spawn()?;
+    let child = command.spawn()?;
     drop(command);
-    // Assign before any provider code can execute or spawn children.
-    if unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) } == 0 {
-        let error = io::Error::last_os_error();
-        child.kill()?;
-        if wait_for_exit(&mut child, STOP_GRACE)?.is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "suspended process did not stop",
-            ));
-        }
-        return Err(error);
-    }
-    if let Err(error) = resume(child.id()) {
-        stop_job(&job, &mut child)?;
-        return Err(error);
-    }
-    let status = wait_for_exit(&mut child, timeout)?;
-    let exit = stop_job(&job, &mut child)?;
+    let process = child.as_raw_handle();
+    confine(&job, process, child.id())?;
+    let status = wait_for_exit(process, timeout)?;
+    let exit = stop_job(&job, process)?;
     let (stdout, stderr) = (read_capture(stdout)?, read_capture(stderr)?);
-    if provider {
-        // Another provider run in this sandbox can hold or remove files. Wait for it to finish.
-        let start = Instant::now();
-        loop {
-            match unmentioned(&home, sandbox.root(), &stdout, &stderr) {
-                Err(error) if error.raw_os_error().is_some() && start.elapsed() < LOCK_WAIT => {
-                    thread::sleep(Duration::from_millis(100));
-                }
-                result => break result?,
-            }
-        }
-    }
+    verify(home.as_deref(), sandbox, &stdout, &stderr)?;
     Ok(RunOutput {
         program: executable,
         timed_out: status.is_none(),
@@ -373,6 +416,268 @@ pub fn run_in(
         stdout,
         stderr,
     })
+}
+
+struct PseudoConsole(HPCON);
+
+impl Drop for PseudoConsole {
+    fn drop(&mut self) {
+        unsafe { ClosePseudoConsole(self.0) };
+    }
+}
+
+fn wide(text: &std::ffi::OsStr) -> Vec<u16> {
+    text.encode_wide().chain([0]).collect()
+}
+
+/// Starts `command` suspended, attached to `console`. Returns its process handle and PID.
+fn spawn_in_console(command: &Command, console: &PseudoConsole) -> io::Result<(Handle, u32)> {
+    let program = Path::new(command.get_program());
+    if program.extension().is_none_or(|ext| ext != "exe") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "only an .exe can run in the pseudo console",
+        ));
+    }
+    let mut line = format!("\"{}\"", program.display());
+    for arg in command.get_args().map(|arg| arg.to_string_lossy()) {
+        // shortcut: no escaping, add it when a test needs a quote or a trailing backslash.
+        if arg.contains('"') || arg.ends_with('\\') {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "argument needs escaping",
+            ));
+        }
+        line += &if arg.is_empty() || arg.contains([' ', '\t']) {
+            format!(" \"{arg}\"")
+        } else {
+            format!(" {arg}")
+        };
+    }
+    let mut environment = Vec::new();
+    for (key, value) in command.get_envs() {
+        environment.extend(key.encode_wide().chain(['=' as u16]));
+        environment.extend(wide(value.unwrap_or_default()));
+    }
+    environment.push(0);
+    let folder = wide(command.get_current_dir().ok_or_else(refused)?.as_os_str());
+
+    let mut size = 0;
+    // The first call only reports the size.
+    unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size) };
+    let mut buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
+    let attributes = buffer.as_mut_ptr().cast();
+    if unsafe { InitializeProcThreadAttributeList(attributes, 1, 0, &mut size) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut startup = STARTUPINFOEXW {
+        lpAttributeList: attributes,
+        ..Default::default()
+    };
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    // Without this the child would write to our own redirected streams, not to the console.
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
+    startup.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
+    startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
+    let mut process = PROCESS_INFORMATION::default();
+    // Every buffer outlives both calls. The attribute takes the console handle itself.
+    let created = unsafe {
+        UpdateProcThreadAttribute(
+            attributes,
+            0,
+            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+            console.0 as *const _,
+            size_of::<HPCON>(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        ) != 0
+            && CreateProcessW(
+                wide(program.as_os_str()).as_ptr(),
+                wide(line.as_ref()).as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+                environment.as_ptr().cast(),
+                folder.as_ptr(),
+                &startup.StartupInfo,
+                &mut process,
+            ) != 0
+    };
+    let error = io::Error::last_os_error();
+    unsafe { DeleteProcThreadAttributeList(attributes) };
+    if !created {
+        return Err(error);
+    }
+    drop(Handle(process.hThread));
+    Ok((Handle(process.hProcess), process.dwProcessId))
+}
+
+/// Terminal output without its escape sequences. Everything but colors becomes a space, because
+/// programs move the cursor instead of printing blanks.
+fn visible(output: &[u8]) -> String {
+    let text = String::from_utf8_lossy(output);
+    let mut chars = text.chars();
+    let mut plain = String::new();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            plain.push(if c.is_control() && c != '\n' { ' ' } else { c });
+            continue;
+        }
+        match chars.next() {
+            Some('[') => {
+                if chars
+                    .find(|c| ('@'..='~').contains(c))
+                    .is_some_and(|end| end != 'm')
+                {
+                    plain.push(' ');
+                }
+            }
+            // Strings, such as window titles, end with BEL or ESC \.
+            Some(']' | 'P' | 'X' | '^' | '_') => {
+                if chars.find(|c| ['\x07', '\x1b'].contains(c)) == Some('\x1b') {
+                    chars.next();
+                }
+            }
+            Some(' '..='/') => {
+                chars.next();
+            }
+            _ => {}
+        }
+    }
+    plain
+}
+
+/// Like `run_in`, but in a Windows pseudo console. `drive` is polled with all text shown so far,
+/// without whitespace, and returns the keys to type. `stdout` of the result is the shown text.
+pub fn run_terminal(
+    sandbox: &Sandbox,
+    project: &Path,
+    name: &str,
+    args: &[&str],
+    timeout: Duration,
+    extra: &[(&str, &str)],
+    mut drive: impl FnMut(&str) -> Option<String>,
+) -> io::Result<RunOutput> {
+    let (command, home) = prepare(sandbox, project, name, args, extra)?;
+    let (console_input, mut keys) = io::pipe()?;
+    let (mut screen, console_output) = io::pipe()?;
+    let mut handle = 0;
+    let result = unsafe {
+        CreatePseudoConsole(
+            COORD { X: 200, Y: 50 },
+            console_input.as_raw_handle(),
+            console_output.as_raw_handle(),
+            0,
+            &mut handle,
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::from_raw_os_error(result));
+    }
+    let console = PseudoConsole(handle);
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let shown = Arc::clone(&output);
+    let reader = thread::spawn(move || {
+        let mut buffer = [0; 8192];
+        while let Ok(count @ 1..) = screen.read(&mut buffer) {
+            shown.lock().unwrap().extend_from_slice(&buffer[..count]);
+        }
+    });
+
+    let job = job()?;
+    let (process, pid) = spawn_in_console(&command, &console)?;
+    // The console has its own copies. The reader ends only when ours are closed.
+    drop((console_input, console_output));
+    confine(&job, process.0, pid)?;
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = exited(process.0)? {
+            break Some(status);
+        }
+        if start.elapsed() >= timeout {
+            break None;
+        }
+        let mut text = visible(&output.lock().unwrap());
+        text.retain(|c| !c.is_whitespace());
+        if let Some(text) = drive(&text) {
+            keys.write_all(text.as_bytes())?;
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    let exit = stop_job(&job, process.0)?;
+    // Closing the console flushes the last output and ends the reader.
+    drop(console);
+    reader.join().unwrap();
+    let raw = std::mem::take(&mut *output.lock().unwrap());
+    let stdout = visible(&raw).into_bytes();
+    // A terminal has no stderr, so its place in the check takes the raw output.
+    verify(home.as_deref(), sandbox, &stdout, &raw)?;
+    Ok(RunOutput {
+        program: command.get_program().into(),
+        timed_out: status.is_none(),
+        status: status.unwrap_or(exit),
+        stdout,
+        stderr: Vec::new(),
+    })
+}
+
+#[test]
+fn terminal_types_and_reads() {
+    let sandbox = Sandbox::new().unwrap();
+    let project = sandbox.root().join("project");
+    let mut lines = ["echo [%CLAUDE_CONFIG_DIR%]\r", "set /a 40+2\r", "exit 7\r"].into_iter();
+    let mut prompts = 0;
+    let output = run_terminal(
+        &sandbox,
+        &project,
+        "cmd",
+        &["/d", "/k", "prompt READY$G"],
+        Duration::from_secs(20),
+        &[],
+        |screen| {
+            // One line per new prompt.
+            let seen = screen.matches("READY>").count();
+            (seen > prompts).then(|| {
+                prompts = seen;
+                lines.next().unwrap_or_default().to_owned()
+            })
+        },
+    )
+    .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(!output.timed_out, "{text}");
+    assert_eq!(output.status.code(), Some(7), "{text}");
+    let config = sandbox.root().join("claude");
+    assert!(text.contains(&format!("[{}]", config.display())), "{text}");
+    assert!(text.contains("42"), "{text}");
+}
+
+#[test]
+fn terminal_stops_at_the_timeout() {
+    let sandbox = Sandbox::new().unwrap();
+    let project = sandbox.root().join("project");
+    let run = |project: &Path, extra: &[(&str, &str)]| {
+        let timeout = Duration::from_secs(1);
+        run_terminal(&sandbox, project, "cmd", &["/d"], timeout, extra, |_| None)
+    };
+    let start = Instant::now();
+    assert!(run(&project, &[]).unwrap().timed_out);
+    assert!(start.elapsed() < Duration::from_secs(10));
+    for result in [
+        run(sandbox.root(), &[]),
+        run(&project, &[("CLAUDE_CONFIG_DIR", "invalid")]),
+    ] {
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::PermissionDenied));
+    }
+}
+
+#[test]
+fn visible_drops_escape_sequences() {
+    let raw =
+        b"\x1b]0;title\x07\x1b[1mHel\x1b[0mlo\x1b[3Cfrom\x1b(B\x1b]8;;x\x1b\\ mock\x1b[?25l\x1b[";
+    assert_eq!(visible(raw), "Hello from mock ");
 }
 
 #[test]
