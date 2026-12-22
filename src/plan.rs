@@ -167,6 +167,8 @@ pub enum Method {
 pub struct PlannedSession {
     pub id: String,
     pub role: Role,
+    /// `None` if it is unknown.
+    pub project: Option<PathBuf>,
     pub size: u64,
 }
 
@@ -250,6 +252,12 @@ pub fn check_paths(files: &[PlannedFile], folders: &[PlannedFolder]) -> Result<(
 
 /// `check_paths`, passed in so that the planner itself does not touch the disk.
 pub type PathCheck<'a> = &'a dyn Fn(&[PlannedFile], &[PlannedFolder]) -> Result<(), String>;
+
+/// The same for a session file and its compressed form. Codex keeps the first name for both.
+fn unpacked(path: &Path) -> String {
+    let key = key(path);
+    key.strip_suffix(".zst").map(str::to_owned).unwrap_or(key)
+}
 
 /// How the sessions of one inventory depend on each other.
 pub struct Graph<'a> {
@@ -388,16 +396,23 @@ impl<'a> Graph<'a> {
             }
             if self.provider == Provider::Codex {
                 match self.threads.get(member).map(Vec::as_slice) {
-                    Some([thread]) if thread.archived == session.archived => {}
-                    Some([_]) => add(
-                        "the session files and Codex's database disagree on whether it is archived"
-                            .into(),
-                    ),
+                    Some([thread]) => {
+                        if thread.archived != session.archived {
+                            add("the session files and Codex's database disagree on whether it is archived".into());
+                        }
+                        let expected = unpacked(&thread.rollout_path);
+                        let mut files = session.files.iter();
+                        if !session.files.is_empty()
+                            && !files.any(|file| unpacked(&file.path) == expected)
+                        {
+                            add("Codex's database names another session file".into());
+                        }
+                    }
                     Some(_) => add("Codex's databases list it more than once".into()),
                     None => add("Codex's database does not list it".into()),
                 }
                 // Without a file, only a session on its own is proven to be deleted.
-                if session.files.is_empty() && role != Role::Session {
+                if session.files.is_empty() && queue.len() > 1 {
                     add("its session file is missing".into());
                 }
             }
@@ -520,6 +535,11 @@ pub fn plan(
             match result {
                 Ok(operation) => {
                     plan.warnings.push(operation.memory.clone());
+                    if let Method::Purge { dry_run, .. } = &operation.method {
+                        let notes = dry_run.notes.iter();
+                        plan.warnings
+                            .extend(notes.map(|note| format!("Claude Code says: {note}")));
+                    }
                     plan.acknowledgements.push(Acknowledgement::ProjectPurge);
                     plan.operations.push(operation);
                 }
@@ -554,7 +574,22 @@ pub fn plan(
                 session_operation(data, action, &members, check_paths).map_err(|e| vec![e])
             });
         match result {
-            Ok(operation) => plan.operations.push(operation),
+            Ok(operation) => {
+                let project = |s: &PlannedSession| s.project.as_deref().map(key);
+                let main = &operation.sessions[0];
+                for other in &operation.sessions[1..] {
+                    if project(other) != project(main) {
+                        let shown = other.project.as_deref().map(Path::display);
+                        plan.warnings.push(format!(
+                            "{} goes with {}, but belongs to another project: {}",
+                            other.id,
+                            main.id,
+                            shown.map_or("unknown".into(), |path| path.to_string())
+                        ));
+                    }
+                }
+                plan.operations.push(operation);
+            }
             Err(reasons) => {
                 failed.insert(id);
                 block(id.into(), reasons);
@@ -678,6 +713,7 @@ fn planned(members: &[Member]) -> Vec<PlannedSession> {
     let session = |member: &Member| PlannedSession {
         id: member.session.id.clone(),
         role: member.role,
+        project: member.session.cwd.clone(),
         size: member.session.size(),
     };
     members.iter().map(session).collect()
@@ -714,6 +750,7 @@ fn session_operation(
         .flat_map(|member| member.session.kept.iter().cloned())
         .collect();
     let (method, memory, leftovers);
+    let mut shared_changes = Vec::new();
     match data.provider {
         Provider::Claude => {
             let (path, folder) = transcript(main).ok_or("its transcript was not found")?;
@@ -735,6 +772,9 @@ fn session_operation(
                             .into(),
                     );
                 }
+                Action::Archive | Action::Unarchive if main.files.is_empty() => {
+                    return Err("its session file is missing".into());
+                }
                 _ => {}
             }
             let command = |member: &Member| {
@@ -754,6 +794,10 @@ fn session_operation(
             if action == Action::Delete {
                 memory = "Codex may keep memories that it made from this session.".into();
                 leftovers = codex_leftovers(data, members);
+                shared_changes.push(
+                    "Codex may also remove unused lock files of other sessions in thread-writer-locks"
+                        .into(),
+                );
             } else {
                 memory = "Memory does not change.".into();
                 leftovers = Vec::new();
@@ -772,7 +816,7 @@ fn session_operation(
         files,
         folders,
         memory,
-        shared_changes: Vec::new(),
+        shared_changes,
         kept,
         leftovers,
     })
@@ -838,6 +882,8 @@ pub struct DryRun {
     items: Vec<Item>,
     /// Projects that share the transcript folder. Their sessions stay.
     similar: Vec<PathBuf>,
+    /// Lines below the items whose content the plan does not show in another way.
+    notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -875,8 +921,9 @@ impl Item {
 }
 
 impl DryRun {
-    /// Reads the standard output. A line that is not understood makes the whole plan unknown.
-    pub fn parse(output: &str) -> Result<Self, String> {
+    /// Reads the standard output and the standard error. An item that is not understood makes the
+    /// whole plan unknown, and a note is kept for the user.
+    pub fn parse(output: &str, errors: &str) -> Result<Self, String> {
         const UNKNOWN: &str = "the dry run of the purge has an unknown form";
         let mut lines = output.lines().skip_while(|line| line.is_empty());
         let project = lines
@@ -898,6 +945,7 @@ impl DryRun {
             }
         }
         let mut similar = Vec::new();
+        let mut notes = Vec::new();
         let mut count = None;
         for line in lines {
             if count.is_some() || Item::parse(line).is_some() {
@@ -915,7 +963,15 @@ impl DryRun {
                         .and_then(|n| n.parse::<usize>().ok())
                         .ok_or(UNKNOWN)?,
                 );
+            } else {
+                notes.extend(unexplained(line));
             }
+        }
+        for line in errors.lines() {
+            if Item::parse(line).is_some() {
+                return Err(UNKNOWN.into());
+            }
+            notes.extend(unexplained(line));
         }
         if items.is_empty() || count != Some(items.len()) {
             return Err(UNKNOWN.into());
@@ -924,8 +980,28 @@ impl DryRun {
             project: project.into(),
             items,
             similar,
+            notes,
         })
     }
+}
+
+/// A line that says more than the plan itself does. Better one too many than one too few.
+fn unexplained(line: &str) -> Option<String> {
+    const EXPLAINED: [&str; 8] = [
+        "Purging deletes data only on this computer",
+        "Sessions stay for a folder with a similar name: ",
+        "If that's this project's old path, run `claude purge <path>`",
+        "These stay, because they may belong to ",
+        "If no other project needs them, delete them by hand.",
+        "Git's worktree list can be wrong or miss some worktrees",
+        "Check that each path belongs to this project, then run `claude purge <path>`",
+        "backups/ may still contain this project entry in old .claude.json snapshots",
+    ];
+    let line = line.trim();
+    // A path on its own is listed as kept. Only the memory folder is known to the plan.
+    let memory = Path::new(line).is_absolute() && Path::new(line).ends_with("memory");
+    let explained = line.is_empty() || memory || EXPLAINED.iter().any(|e| line.starts_with(e));
+    (!explained).then(|| line.replace(char::is_control, "\u{fffd}"))
 }
 
 /// The scope comes from the dry run. The inventory is only used to check and describe it.
@@ -1240,7 +1316,13 @@ mod tests {
             database
                 .execute(
                     "INSERT INTO threads VALUES (?1, ?2, ?3, ?4, ?5)",
-                    (id, &name, cwd.to_str(), archived, attached),
+                    (
+                        id,
+                        self.path(&name).to_str(),
+                        cwd.to_str(),
+                        archived,
+                        attached,
+                    ),
                 )
                 .unwrap();
             if relation == "subagent" {
@@ -1248,6 +1330,12 @@ mod tests {
                     .execute("INSERT INTO thread_spawn_edges VALUES (?1, ?2)", [of, id])
                     .unwrap();
             }
+        }
+
+        /// The file of a session that is not archived.
+        fn rollout(&self, id: &str) -> PathBuf {
+            let name = format!("rollout-2026-12-13T12-00-00-{id}.jsonl");
+            self.path("codex č 東/sessions/2026/12/13").join(name)
         }
 
         fn claude(&self, project: &str, id: &str) {
@@ -1421,6 +1509,7 @@ mod tests {
         assert_eq!(plan.blocked, []);
         let sessions = data.projects[0].sessions.iter().filter(|s| s.id != C);
         assert_eq!(plan.reclaimed(), sessions.map(Session::size).sum::<u64>());
+        assert!(plan.operations[0].shared_changes[0].contains("lock files"));
         let leftovers = plan.operations[0].leftovers.join("\n");
         for expected in [
             "history.jsonl",
@@ -1597,17 +1686,85 @@ mod tests {
         for id in [A, B] {
             fixture.codex(id, false, "", "");
         }
-        let file = |id| {
-            let name = format!("rollout-2026-12-13T12-00-00-{id}.jsonl");
-            fixture.path("codex č 東/sessions/2026/12/13").join(name)
-        };
-        fs::remove_file(file(A)).unwrap();
-        fs::write(file(B), "not json\n").unwrap();
+        fs::remove_file(fixture.rollout(A)).unwrap();
+        fs::write(fixture.rollout(B), "not json\n").unwrap();
         let [data, _] = fixture.collect();
         let plan = tested(&data, Request::Delete(&ids(&[A, B])));
         assert_eq!(targets(&plan), [A]);
         assert_eq!(plan.reclaimed(), 0);
         assert_blocked(&plan, B, "cannot be read");
+        let plan = tested(&data, Request::Archive(&ids(&[A])));
+        assert_blocked(&plan, A, "file is missing");
+        let [mut data, _] = fixture.collect();
+        change(&mut data, A, |session| session.archived = true);
+        data.codex_state
+            .threads
+            .iter_mut()
+            .for_each(|t| t.archived = true);
+        let plan = tested(&data, Request::Unarchive(&ids(&[A])));
+        assert_blocked(&plan, A, "file is missing");
+
+        // With a subagent or a side chat, even deleting is not proven.
+        for relation in ["subagent", "side chat"] {
+            let fixture = Fixture::new();
+            fixture.codex(A, false, "", "");
+            fixture.codex(B, false, relation, A);
+            fs::remove_file(fixture.rollout(A)).unwrap();
+            let [data, _] = fixture.collect();
+            let plan = tested(&data, Request::Delete(&ids(&[A])));
+            assert_blocked(&plan, A, "file is missing");
+        }
+    }
+
+    #[test]
+    fn the_database_must_name_one_of_the_session_files() {
+        let fixture = Fixture::new();
+        fixture.codex(A, false, "", "");
+        let file = fixture.rollout(A);
+        let blocked = |rollout_path: PathBuf| {
+            let [mut data, _] = fixture.collect();
+            data.codex_state.threads[0].rollout_path = rollout_path;
+            let plan = tested(&data, Request::Delete(&ids(&[A])));
+            if !plan.blocked.is_empty() {
+                assert_blocked(&plan, A, "another session file");
+            }
+            !plan.blocked.is_empty()
+        };
+        assert!(!blocked(file.clone()));
+        assert!(blocked(fixture.path("other.jsonl")));
+        assert!(blocked(file.file_name().unwrap().into()));
+        #[cfg(windows)]
+        assert!(!blocked(format!(r"\\?\{}", file.display()).into()));
+
+        // Codex keeps the first name after it compresses the file.
+        let row = fs::read(&file).unwrap();
+        let mut packed = file.clone().into_os_string();
+        packed.push(".zst");
+        fs::write(packed, zstd::encode_all(&row[..], 1).unwrap()).unwrap();
+        fs::remove_file(&file).unwrap();
+        assert!(!blocked(file));
+    }
+
+    #[test]
+    fn a_relative_in_another_project_is_shown() {
+        let fixture = Fixture::new();
+        fixture.codex(A, false, "", "");
+        fixture.codex(B, false, "subagent", A);
+        let [mut data, _] = fixture.collect();
+        let selected = ids(&[A]);
+        assert!(
+            tested(&data, Request::Delete(&selected))
+                .warnings
+                .is_empty()
+        );
+        let other = fixture.path("other");
+        change(&mut data, B, |session| session.cwd = Some(other.clone()));
+        let plan = tested(&data, Request::Delete(&selected));
+        assert_eq!(plan.operations[0].sessions[1].project, Some(other.clone()));
+        assert_eq!(plan.warnings.len(), 1);
+        assert!(
+            plan.warnings[0].contains(B) && plan.warnings[0].ends_with(other.to_str().unwrap())
+        );
     }
 
     #[test]
@@ -1766,7 +1923,7 @@ mod tests {
         let purge = |data: &ProviderData, version, text: &str| {
             let request = Request::Purge {
                 project: &project,
-                dry_run: DryRun::parse(text),
+                dry_run: DryRun::parse(text, ""),
             };
             plan(data, Some(version), &request, &check_paths)
         };
@@ -1854,13 +2011,17 @@ mod tests {
         let [_, data] = fixture.collect();
         let project = fixture.path("my app");
         let purge = |text: &str| {
-            let dry_run = DryRun::parse(text);
+            let dry_run = DryRun::parse(
+                text,
+                "backups/ may still contain this project entry in old .claude.json snapshots (x)\n\
+                 Memory stays in D:\\main\\memory\n",
+            );
             let project = &project;
             tested(&data, Request::Purge { project, dry_run })
         };
         let memory = fixture.home("projects/p/memory");
         let note = format!(
-            "Sessions stay for a folder with a similar name: {0}\n  If that's this project's old path, run `claude purge <path>` for it too.\nThese stay, because they may belong to {0}:\n  {1}\n  If no other project needs them, delete them by hand.\n",
+            "Sessions stay for a folder with a similar name: {0}\n  If that's this project's old path, run `claude purge <path>` for it too.\nThese stay, because they may belong to {0}:\n  {1}\n  If no other project needs them, delete them by hand.\nSomething new\n",
             fixture.path("my-app").display(),
             memory.display()
         );
@@ -1871,6 +2032,14 @@ mod tests {
         let other = fixture.home(&format!("projects/p/{C}.jsonl"));
         assert!(operation.files.iter().all(|f| f.file.path != other));
         assert!(operation.memory.contains("keeps"));
+        // Only what the plan does not say itself, from both outputs.
+        assert_eq!(
+            plan.warnings[1..],
+            [
+                "Claude Code says: Something new",
+                "Claude Code says: Memory stays in D:\\main\\memory"
+            ]
+        );
         assert!(operation.kept.iter().any(|kept| kept.path == memory));
 
         let item = project.to_str().unwrap();
