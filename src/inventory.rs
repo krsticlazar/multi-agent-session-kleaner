@@ -2,15 +2,22 @@
 
 use crate::{
     claude, codex,
-    model::{Inventory, Kept, Project, Provider, Root, RootKind, Session, SubagentLink},
+    model::{Inventory, Kept, Memory, Project, Provider, Root, RootKind, Session, SubagentLink},
     proc::{self, LiveRecord, Processes},
     store::{Env, Memo},
 };
-use std::{collections::BTreeMap, fs, io, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 pub struct ProviderData {
     pub provider: Provider,
     pub roots: Vec<Root>,
+    /// Where each of `roots` really is, because a root may be a link. `None` if it is not ready or
+    /// that cannot be found out.
+    pub targets: Vec<Option<PathBuf>>,
     pub projects: Vec<Project>,
     pub links: Vec<SubagentLink>,
     /// Codex sessions that must be deleted before the session in their `forked_from`.
@@ -18,6 +25,7 @@ pub struct ProviderData {
     /// What Codex's database says, to compare with the session files. Empty for Claude Code.
     pub codex_state: codex::State,
     pub unassigned: Vec<Kept>,
+    pub memories: Vec<Memory>,
     pub notes: Vec<&'static str>,
 }
 
@@ -116,14 +124,17 @@ impl Found {
                 .notes
                 .push("the list of running programs cannot be read");
         }
+        let target = |root: &Root| fs::canonicalize(root.ready()?).ok();
         ProviderData {
             provider,
+            targets: roots.iter().map(target).collect(),
             roots,
             projects: group(inventory.sessions),
             links: inventory.links,
             side_chats,
             codex_state: state,
             unassigned: inventory.unassigned,
+            memories: inventory.memories,
             notes: inventory.notes,
         }
     }

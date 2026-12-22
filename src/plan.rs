@@ -5,7 +5,7 @@ use crate::{
     codex,
     inventory::{ProviderData, key},
     model::{
-        Kept, OwnedFile, Project, Provider, RootKind, RunState, Session, SubagentLink,
+        Kept, OwnedFile, Project, Provider, Root, RootKind, RunState, Session, SubagentLink,
         is_session_id,
     },
     store,
@@ -78,6 +78,9 @@ pub struct Plan(Contents);
 #[derive(Debug, Clone, PartialEq)]
 pub struct Contents {
     pub provider: Provider,
+    /// The storage that the plan was made for, and where each root really is. See `ProviderData`.
+    pub roots: Vec<Root>,
+    pub targets: Vec<Option<PathBuf>>,
     pub operations: Vec<Operation>,
     /// Every selected item that no operation covers.
     pub blocked: Vec<Blocked>,
@@ -133,7 +136,8 @@ pub struct Operation {
     /// The selected session first. For a purge, every session of the project.
     pub sessions: Vec<PlannedSession>,
     pub method: Method,
-    /// In the order of deletion, the main transcript last.
+    /// In the order of deletion, the main transcript last. A purge has its own order, and its memory
+    /// files are here too.
     pub files: Vec<PlannedFile>,
     /// Each before its parent. A folder may go only once it is empty.
     pub folders: Vec<PlannedFolder>,
@@ -192,8 +196,28 @@ pub struct PlannedFolder {
     pub path: PathBuf,
 }
 
-/// The names below the root, if each is an ordinary name.
+/// The names below the root, if each is an ordinary name and none can be the user's own file.
 fn names<'a>(root: &Path, path: &'a Path) -> Result<Vec<&'a str>, String> {
+    let names = ordinary_names(root, path)?;
+    let own = names.iter().any(|name| {
+        let lower = name.to_lowercase();
+        matches!(
+            lower.as_str(),
+            "claude.md" | "claude.local.md" | "agents.md" | ".env"
+        ) || lower.starts_with(".env.")
+            || lower.ends_with(".pem")
+            || store::is_secret(Path::new(name))
+    });
+    if own {
+        return Err(format!(
+            "{} can be your own file; move it somewhere else first",
+            path.display()
+        ));
+    }
+    Ok(names)
+}
+
+fn ordinary_names<'a>(root: &Path, path: &'a Path) -> Result<Vec<&'a str>, String> {
     let refused = || {
         format!(
             "{} is outside its folder or has an unexpected name",
@@ -220,6 +244,8 @@ fn names<'a>(root: &Path, path: &'a Path) -> Result<Vec<&'a str>, String> {
 /// Compares the disk with the plan: every file is unchanged, nothing is a link or junction, and
 /// the folders hold nothing else. The executor calls it again right before it acts, with what is
 /// left of the operation.
+// shortcut: a file is known by its path, length and time, so another file with all three the same
+// is not noticed; compare Windows file IDs if a provider or a restore tool is found to do that.
 pub fn check_paths(files: &[PlannedFile], folders: &[PlannedFolder]) -> Result<(), String> {
     let mut known: HashSet<&Path> = HashSet::new();
     known.extend(files.iter().map(|planned| planned.file.path.as_path()));
@@ -425,6 +451,14 @@ impl<'a> Graph<'a> {
             }
             members.push(Member { session, role });
         }
+        for &(member, _) in &queue[1..] {
+            for (parent, _) in self.parents.get(member).into_iter().flatten() {
+                let reason = format!("{member}: its relation to {parent} is unclear");
+                if !queue.iter().any(|(known, _)| known == parent) && !reasons.contains(&reason) {
+                    reasons.push(reason);
+                }
+            }
+        }
         if reasons.is_empty() {
             Ok(members)
         } else {
@@ -486,6 +520,8 @@ pub fn plan(
 ) -> Plan {
     let mut plan = Contents {
         provider: data.provider,
+        roots: data.roots.clone(),
+        targets: data.targets.clone(),
         operations: Vec::new(),
         blocked: Vec::new(),
         warnings: Vec::new(),
@@ -668,12 +704,12 @@ fn is_proven(kind: RootKind, names: &[&str], id: &str, folder: bool) -> bool {
     }
 }
 
-/// The root that the path is proven to belong to.
+/// The root that the path is proven to belong to. `check_paths` refuses the user's own files.
 fn locate(data: &ProviderData, path: &Path, id: &str, folder: bool) -> Result<PathBuf, String> {
     let mut roots = data.roots.iter().filter_map(|r| Some((r.kind, r.ready()?)));
     roots
         .find(|(kind, root)| {
-            names(root, path).is_ok_and(|names| is_proven(*kind, &names, id, folder))
+            ordinary_names(root, path).is_ok_and(|names| is_proven(*kind, &names, id, folder))
         })
         .map(|(_, root)| root.to_path_buf())
         .ok_or_else(|| {
@@ -1054,7 +1090,7 @@ fn purge(
     }
     let home = root(data, RootKind::ClaudeHome)
         .ok_or_else(|| one("the Claude home cannot be read".into()))?;
-    let (files, folders) = owned(data, &members).map_err(one)?;
+    let (mut files, mut folders) = owned(data, &members).map_err(one)?;
 
     let is = |a: &Path, b: &Path| key(a) == key(b);
     // The listed places, and the transcript folders among them with "memory goes" or "stays".
@@ -1125,7 +1161,7 @@ fn purge(
         }
     }
     let mut memory_goes = false;
-    let mut memory_size = 0;
+
     let mut others: BTreeSet<String> = BTreeSet::new();
     for &(folder, goes) in &transcripts {
         memory_goes |= goes;
@@ -1145,10 +1181,25 @@ fn purge(
         let unproven = listed_sessions.flat_map(|session| &session.kept);
         for entry in unproven.chain(&data.unassigned) {
             if entry.path == folder.join("memory") {
-                if goes {
-                    memory_size += entry.size.unwrap_or(0);
-                } else {
+                if !goes {
                     kept.push(entry.clone());
+                    continue;
+                }
+                match data.memories.iter().find(|m| m.path == entry.path) {
+                    Some(memory) if memory.complete => {
+                        files.extend(memory.files.iter().map(|file| PlannedFile {
+                            root: home.into(),
+                            file: file.clone(),
+                        }));
+                        folders.extend(memory.folders.iter().rev().map(|path| PlannedFolder {
+                            root: home.into(),
+                            path: path.clone(),
+                        }));
+                    }
+                    _ => reasons.push(format!(
+                        "{} is a link or has something in it that cannot be checked",
+                        entry.path.display()
+                    )),
                 }
             } else if entry.path.starts_with(folder) {
                 reasons.push(format!(
@@ -1228,7 +1279,7 @@ fn purge(
                 .into(),
             dry_run: dry_run.clone(),
         },
-        reclaimed: total(&files) + memory_size,
+        reclaimed: total(&files),
         files,
         folders: purged_folders,
         memory: memory.into(),
@@ -1703,6 +1754,19 @@ pub mod tests {
         let plan = tested(&data, Request::Delete(&ids(&[C, A, B, D])));
         assert_eq!((plan.operations.len(), plan.blocked.len()), (1, 3));
         assert_blocked(&plan, C, "goes with");
+        // C is a side chat of A and also a subagent of D, in both sources.
+        let [mut data, _] = fixture.collect();
+        let link = SubagentLink {
+            parent_id: D.into(),
+            child_id: C.into(),
+        };
+        data.links.push(link.clone());
+        data.codex_state.links.push(link);
+        let plan = tested(&data, Request::Delete(&ids(&[A, D])));
+        assert!(plan.operations.is_empty());
+        for (id, other) in [(A, D), (D, A)] {
+            assert_blocked(&plan, id, &format!("{C}: its relation to {other}"));
+        }
         // Archiving was tested only for a session on its own.
         let [data, _] = fixture.collect();
         let plan = tested(&data, Request::Archive(&ids(&[A, D])));
@@ -1983,11 +2047,12 @@ pub mod tests {
         assert_eq!(commands(&plan), [ids(&["claude", "purge", path, "--yes"])]);
         let operation = &plan.operations[0];
         assert_eq!(operation.sessions.len(), 3);
-        assert_eq!(operation.files.len(), 5);
+        // With the memory.
+        assert_eq!(operation.files.len(), 6);
         assert_eq!(operation.shared_changes.len(), 2);
         assert!(operation.memory.contains("is deleted") && operation.memory.contains("worktrees"));
         let files: u64 = operation.files.iter().map(|f| f.file.size).sum();
-        assert_eq!(plan.reclaimed(), files + 5);
+        assert_eq!(plan.reclaimed(), files);
         // The dry run does not mention these two.
         for stays in ["x.output", "session-env"] {
             assert!(
@@ -2051,6 +2116,130 @@ pub mod tests {
         write(&fixture.home("projects/p/notes.txt"), "x");
         let [_, data] = fixture.collect();
         assert_blocked(&purge(&data, TESTED_CLAUDE, &good), path, "not known");
+    }
+
+    #[test]
+    fn a_purge_plan_has_the_files_of_the_memory() {
+        let fixture = Fixture::new();
+        fixture.claude_project();
+        let memory = fixture.home("projects/p/memory");
+        write(&memory.join("topics/a.md"), "x");
+        let project = fixture.path("my app");
+        let purge = || {
+            let [_, data] = fixture.collect();
+            let dry_run = DryRun::parse(&fixture.dry_run(" and memory/", &[], ""), "");
+            let project = &project;
+            tested(&data, Request::Purge { project, dry_run })
+        };
+        let before = purge();
+        let operation = &before.operations[0];
+        for name in ["MEMORY.md", "topics/a.md"] {
+            let path = fixture.home(&format!("projects/p/memory/{name}"));
+            assert!(operation.files.iter().any(|f| f.file.path == path));
+        }
+        let folders = operation.folders.iter().map(|f| &f.path);
+        let folders: Vec<_> = folders.filter(|path| path.starts_with(&memory)).collect();
+        assert_eq!(folders, [&memory.join("topics"), &memory]);
+
+        // Another file of the same size.
+        let file = memory.join("MEMORY.md");
+        write(&file, "54321");
+        let changed = fs::File::options().write(true).open(&file).unwrap();
+        let time = std::time::SystemTime::UNIX_EPOCH;
+        changed.set_modified(time).unwrap();
+        drop(changed);
+        assert!(check_paths(&operation.files, &operation.folders).is_err());
+        assert_ne!(purge().operations, before.operations);
+
+        #[cfg(windows)]
+        {
+            use crate::store::tests::junction;
+            let item = project.to_str().unwrap();
+            fs::create_dir(fixture.path("outside")).unwrap();
+            junction(&memory.join("link"), &fixture.path("outside"));
+            assert_blocked(&purge(), item, "is a link or has");
+            fs::remove_dir(memory.join("link")).unwrap();
+            assert_eq!(purge().blocked, []);
+            // The memory folder itself.
+            fs::rename(&memory, fixture.path("moved")).unwrap();
+            junction(&memory, &fixture.path("moved"));
+            assert_blocked(&purge(), item, "is a link or has");
+        }
+    }
+
+    #[test]
+    fn the_users_own_files_block_a_deletion_and_a_purge() {
+        const OWN: &str = "can be your own file; move it somewhere else first";
+        for name in [
+            "CLAUDE.md",
+            "claude.LOCAL.md",
+            "Agents.md",
+            ".env",
+            ".ENV.local",
+            "server.PEM",
+            "auth.json",
+            ".credentials.json",
+            "a.key",
+            "secrets/a.txt",
+        ] {
+            for place in [
+                format!("home č 東/tasks/{A}"),
+                format!("tmp/claude/2fee/{A}"),
+            ] {
+                let fixture = Fixture::new();
+                fixture.claude_project();
+                write(&fixture.path(&format!("{place}/{name}")), "x");
+                let [_, data] = fixture.collect();
+                let plan = tested(&data, Request::Delete(&ids(&[A, B])));
+                assert_eq!(plan.operations.len(), 1, "{name}");
+                assert_blocked(&plan, A, OWN);
+                let project = &fixture.path("my app");
+                let dry_run = DryRun::parse(&fixture.dry_run(" and memory/", &[], ""), "");
+                let plan = tested(&data, Request::Purge { project, dry_run });
+                assert!(plan.operations.is_empty(), "{name}");
+                assert_blocked(&plan, project.to_str().unwrap(), OWN);
+            }
+        }
+        // Similar names are ordinary.
+        let fixture = Fixture::new();
+        fixture.claude_project();
+        for name in ["my-CLAUDE.md", ".environment", "pem", "keys.txt"] {
+            write(&fixture.home(&format!("tasks/{A}/{name}")), "x");
+        }
+        let [_, data] = fixture.collect();
+        assert_eq!(tested(&data, Request::Delete(&ids(&[A]))).blocked, []);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_plan_knows_where_its_roots_really_are() {
+        use crate::store::tests::junction;
+        let fixture = Fixture::new();
+        fixture.claude_project();
+        let home = fixture.home("");
+        let copies = ["first", "second"].map(|name| fixture.path(name));
+        let plan = || {
+            let [_, data] = fixture.collect();
+            tested(&data, Request::Delete(&ids(&[A])))
+        };
+        fs::rename(&home, &copies[0]).unwrap();
+        junction(&home, &copies[0]);
+        let before = plan();
+        // The same files, with the same times, in another folder.
+        fs::remove_dir(&home).unwrap();
+        fs::rename(&copies[0], &copies[1]).unwrap();
+        junction(&home, &copies[1]);
+        let after = plan();
+        assert_eq!(before.operations.len(), 1);
+        assert_eq!(after.operations, before.operations);
+        assert_eq!(after.roots, before.roots);
+        assert_ne!(after.targets, before.targets);
+        assert_eq!(
+            after.targets[0],
+            Some(fs::canonicalize(&copies[1]).unwrap())
+        );
+        fs::remove_dir(&home).unwrap();
+        assert_eq!(plan().targets[0], None);
     }
 
     #[test]

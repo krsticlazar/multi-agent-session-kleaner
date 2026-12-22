@@ -145,6 +145,16 @@ impl Processes {
             })
     }
 
+    /// Why Claude Code may be running, with any session open.
+    pub fn claude_running(&self) -> Option<&'static str> {
+        if !self.readable() {
+            return Some("the list of running programs cannot be read");
+        }
+        let running = self.0.iter().flatten().any(Process::is_claude);
+        self.desktop_app(Provider::Claude)
+            .or(running.then_some("Claude Code is running; close every window of it"))
+    }
+
     /// `records` must be older than this process list, so that a new session is not missed.
     pub fn set_claude_states(&self, records: &[LiveRecord], inventory: &mut Inventory) {
         let claude: Vec<_> = self.0.iter().flatten().filter(|p| p.is_claude()).collect();
@@ -162,7 +172,7 @@ impl Processes {
         for session in &mut inventory.sessions {
             session.state = if alive.contains(&session.id) {
                 RunState::Alive
-            } else if self.readable() && claude.is_empty() {
+            } else if self.claude_running().is_none() {
                 RunState::Dead
             } else {
                 // Not every Claude process has a live record, so any of them can have it open.
@@ -418,6 +428,19 @@ pub mod tests {
         }
         record("");
         assert_eq!(read(&running([claude])), [Unknown; 3]);
+    }
+
+    #[test]
+    fn any_claude_process_counts_as_running() {
+        let reason = |processes: Processes| processes.claude_running().unwrap_or_default();
+        assert_eq!(none().claude_running(), None);
+        let other = process(r"C:\tools\node.exe", &["node", "server.js"]);
+        assert_eq!(running([other]).claude_running(), None);
+        assert!(reason(Processes(None)).contains("cannot be read"));
+        assert!(reason(claude_app()).contains("quit the app"));
+        assert!(reason(claude_terminal()).contains("Claude Code is running"));
+        let hidden = process(r"C:\tools\node.exe", &[]);
+        assert!(reason(running([hidden])).contains("Claude Code is running"));
     }
 
     #[test]

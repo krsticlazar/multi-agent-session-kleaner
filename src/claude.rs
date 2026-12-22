@@ -1,7 +1,7 @@
 use crate::{
     inventory::key,
     model::{
-        Inventory, Kept, Origin, OwnedFile, Provider, Root, RootKind, RootState, Session,
+        Inventory, Kept, Memory, Origin, OwnedFile, Provider, Root, RootKind, RootState, Session,
         SubagentLink, is_session_id,
     },
     store::{self, Env, Memo},
@@ -194,6 +194,7 @@ pub fn inventory(env: Env, roots: &[Root], transcripts: &mut Memo<Transcript>) -
             Some(&index) => out.sessions[index].kept.push(entry.kept(NOT_PROVEN)),
             None if entry.name == "memory" => {
                 out.unassigned.push(entry.kept("project memory is shared"));
+                out.memories.push(memory(entry));
             }
             None => out
                 .unassigned
@@ -580,6 +581,19 @@ fn own(session: &mut Session, entry: &Entry, folder: bool) {
         return;
     }
     add(session, entry);
+}
+
+/// The same walk and the same checks as for a session's own folder.
+fn memory(entry: Entry) -> Memory {
+    let mut found = Session::new(Provider::Claude, String::new());
+    own(&mut found, &entry, true);
+    found.check_file_times();
+    Memory {
+        path: entry.path,
+        files: found.files,
+        folders: found.folders,
+        complete: found.blocked.is_empty(),
+    }
 }
 
 fn add(session: &mut Session, entry: &Entry) {

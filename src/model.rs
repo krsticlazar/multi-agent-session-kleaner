@@ -71,6 +71,17 @@ pub struct Kept {
     pub reason: &'static str,
 }
 
+/// The contents of a project's `memory` folder, which only a purge may delete.
+#[derive(Debug, Clone)]
+pub struct Memory {
+    pub path: PathBuf,
+    pub files: Vec<OwnedFile>,
+    /// Each after its parent, the memory folder first.
+    pub folders: Vec<PathBuf>,
+    /// False if something in it is a link or cannot be read.
+    pub complete: bool,
+}
+
 /// Whether a provider program has the session open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunState {
@@ -88,6 +99,7 @@ pub struct Inventory {
     pub links: Vec<SubagentLink>,
     /// Data that belongs to no listed session.
     pub unassigned: Vec<Kept>,
+    pub memories: Vec<Memory>,
     /// What the inventory could not see.
     pub notes: Vec<&'static str>,
 }

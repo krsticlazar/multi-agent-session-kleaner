@@ -82,7 +82,7 @@ pub fn open(root: &Path, path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
-fn is_secret(relative: &Path) -> bool {
+pub fn is_secret(relative: &Path) -> bool {
     relative.components().any(|component| {
         let name = component.as_os_str().to_string_lossy().to_lowercase();
         matches!(name.as_str(), "auth.json" | "secrets" | ".credentials.json")
