@@ -8,7 +8,7 @@ use super::{
     Snapshot,
     claude_delete::*,
     diff,
-    executor::{self, Mode},
+    executor::{self, Driver, Mode},
     mock::Mock,
     process, snapshot,
 };
@@ -32,7 +32,7 @@ const TOMBSTONES: &str = "claude/state/deleted-transcripts";
 const NONE: [&str; 0] = [];
 
 /// Forward slashes only, so that native, JSON-escaped and `.claude.json` spellings are equal.
-fn slashes(text: &str) -> String {
+pub(super) fn slashes(text: &str) -> String {
     let mut text = text.replace('\\', "/");
     while text.contains("//") {
         text = text.replace("//", "/");
@@ -695,6 +695,16 @@ fn similar(names: [&str; 3]) {
 #[test]
 #[ignore]
 fn claude_executor_purges_a_project() {
+    purges_a_project(Driver::Executor);
+}
+
+#[test]
+#[ignore]
+fn claude_gui_purges_a_project() {
+    purges_a_project(Driver::Window);
+}
+
+fn purges_a_project(driver: Driver) {
     let case = setup(["first", "second", "third"], false);
     let [target, others @ ..] = &case.projects;
     let root = case.sandbox.root();
@@ -704,7 +714,14 @@ fn claude_executor_purges_a_project() {
     let mut env = crate::claude_env(&url);
     // Purge must see auto memory as it would for a user.
     env.retain(|(key, _)| *key != "CLAUDE_CODE_DISABLE_AUTO_MEMORY");
-    let answer = executor::run(&case.sandbox, "claude", &[&path], Mode::Execute, &env);
+    let answer = executor::run(
+        &case.sandbox,
+        driver,
+        "claude",
+        &[&path],
+        Mode::Execute,
+        &env,
+    );
     let after = settled(root);
     print_diff("executor", &before, &after);
     answer.assert_deleted(1);

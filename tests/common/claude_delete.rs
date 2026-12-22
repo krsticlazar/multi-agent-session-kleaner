@@ -2,7 +2,7 @@
 
 use super::{
     Entry, Sandbox, Snapshot, contains, diff,
-    executor::{self, Mode},
+    executor::{self, Driver, Mode},
     link, mock, process, refused, snapshot,
 };
 use std::{
@@ -569,6 +569,16 @@ fn trio(sandbox: &Sandbox) -> Trio {
 #[test]
 #[ignore]
 fn claude_executor_deletes_one_session() {
+    deletes_one_session(Driver::Executor);
+}
+
+#[test]
+#[ignore]
+fn claude_gui_deletes_one_session() {
+    deletes_one_session(Driver::Window);
+}
+
+fn deletes_one_session(driver: Driver) {
     let sandbox = Sandbox::new().unwrap();
     let Trio {
         mock,
@@ -584,7 +594,7 @@ fn claude_executor_deletes_one_session() {
     assert_produced(a, &files, &owned);
     let url = mock.url();
     let env = crate::claude_env(&url);
-    let answer = executor::run(&sandbox, "claude", &[&a.id], Mode::Execute, &env);
+    let answer = executor::run(&sandbox, driver, "claude", &[&a.id], Mode::Execute, &env);
     let after = snapshot(sandbox.root()).unwrap();
     print_diff("executor", &files, &after);
     answer.assert_deleted(1);

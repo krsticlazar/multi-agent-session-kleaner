@@ -247,7 +247,7 @@ fn read_capture(mut file: File) -> io::Result<Vec<u8>> {
 }
 
 /// Refuses a sandbox from which a provider could walk up into the user's own settings.
-fn isolated(root: &Path, home: &Path) -> io::Result<()> {
+pub(super) fn isolated(root: &Path, home: &Path) -> io::Result<()> {
     let refuse = |what: String| {
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,

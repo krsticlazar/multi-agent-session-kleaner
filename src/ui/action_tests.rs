@@ -59,8 +59,23 @@ fn window<'a>(lab: &Lab) -> (Harness<'a, App>, Sender<()>) {
     (harness, go)
 }
 
+/// The window as `App::start` makes it, before its first scan. Only the process list is replaced,
+/// because the user's own sessions may be running. The provider tests run it with the environment
+/// of a sandbox.
+#[allow(dead_code)]
+pub fn real_window<'a>() -> Harness<'a, App> {
+    let world = World {
+        processes: none,
+        ..World::real()
+    };
+    let mut harness = harness(App::new(false, world), 680.0);
+    harness.set_size(egui::vec2(680.0, 6000.0));
+    harness.step();
+    harness
+}
+
 #[track_caller]
-fn wait_for(harness: &mut Harness<App>, label: &str) {
+pub fn wait_for(harness: &mut Harness<App>, label: &str) {
     let start = Instant::now();
     while harness.query_all_by_label_contains(label).next().is_none() {
         assert!(start.elapsed() < Duration::from_secs(60), "no {label:?}");
@@ -71,12 +86,12 @@ fn wait_for(harness: &mut Harness<App>, label: &str) {
     harness.run_steps(2);
 }
 
-fn click(harness: &mut Harness<App>, label: &str) {
+pub fn click(harness: &mut Harness<App>, label: &str) {
     harness.get_by_label(label).click();
     harness.run_steps(3);
 }
 
-fn shows(harness: &Harness<App>, label: &str) -> bool {
+pub fn shows(harness: &Harness<App>, label: &str) -> bool {
     harness.query_all_by_label_contains(label).next().is_some()
 }
 
@@ -205,7 +220,7 @@ fn stop_waits_for_the_current_item_and_skips_the_rest() {
     assert!(lab.fixture.rollout(B).exists());
 }
 
-fn click_confirm(harness: &mut Harness<App>, label: &str) {
+pub fn click_confirm(harness: &mut Harness<App>, label: &str) {
     harness.get_all_by_label(label).last().unwrap().click();
     harness.run_steps(2);
 }

@@ -36,6 +36,10 @@ mod run;
 #[allow(dead_code)]
 #[path = "../src/store.rs"]
 mod store;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../src/ui/mod.rs"]
+mod ui;
 
 use common::{Entry, Guard, Sandbox, diff, snapshot};
 use std::{env, fs, path::PathBuf};

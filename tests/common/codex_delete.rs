@@ -4,7 +4,7 @@ use super::{
     Entry, Sandbox, Snapshot,
     claude_delete::{inside, is_session_id, mentions, print_diff, print_list},
     diff,
-    executor::{self, Answer, Mode},
+    executor::{self, Answer, Driver, Mode},
     mock, process, snapshot,
 };
 use std::{
@@ -322,6 +322,7 @@ struct Lab {
     mock: mock::Mock,
     bodies: Arc<Mutex<Vec<String>>>,
     sessions: Vec<Session>,
+    driver: Driver,
 }
 
 impl Lab {
@@ -351,6 +352,7 @@ impl Lab {
             mock,
             bodies,
             sessions: Vec::new(),
+            driver: Driver::Executor,
         }
     }
 
@@ -769,7 +771,7 @@ impl Lab {
             .iter()
             .map(|&n| self.sessions[n].id.as_str())
             .collect();
-        executor::run(&self.sandbox, "codex", &ids, mode, &[])
+        executor::run(&self.sandbox, self.driver, "codex", &ids, mode, &[])
     }
 
     /// Selects `sessions` in MASKL and requires exactly `affected` to be gone.
@@ -1027,7 +1029,18 @@ fn nested() -> Lab {
 #[test]
 #[ignore]
 fn codex_executor_deletes_one_and_many() {
+    deletes_one_and_many(Driver::Executor);
+}
+
+#[test]
+#[ignore]
+fn codex_gui_deletes_one_and_many() {
+    deletes_one_and_many(Driver::Window);
+}
+
+fn deletes_one_and_many(driver: Driver) {
     let mut lab = Lab::trio(|_| String::new());
+    lab.driver = driver;
     lab.create("D", "two", &[]);
     lab.execute(&[A], &[A]);
     lab.execute(&[B, 3], &[B, 3]);
@@ -1385,7 +1398,18 @@ fn codex_interactive_session_delete() {
 #[test]
 #[ignore]
 fn codex_executor_archives_an_interactive_session() {
+    archives_an_interactive_session(Driver::Executor);
+}
+
+#[test]
+#[ignore]
+fn codex_gui_archives_an_interactive_session() {
+    archives_an_interactive_session(Driver::Window);
+}
+
+fn archives_an_interactive_session(driver: Driver) {
     let mut lab = Lab::new(trust, |_| None);
+    lab.driver = driver;
     for label in ["A", "B"] {
         lab.record(label, "one", |lab, folder, prompt| {
             lab.terminal(folder, &[prompt]);

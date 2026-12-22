@@ -1,7 +1,7 @@
 //! Runs MASKL's planner and executor on a sandbox. They work in a process of their own, because the
 //! programs they start inherit its environment, and it must hold only the sandbox's folders.
 
-use super::{Sandbox, process};
+use super::{Sandbox, gui, process};
 use crate::{
     execute::{self, Access},
     inventory::{self, Cache},
@@ -37,6 +37,14 @@ pub enum Mode {
     Wait,
 }
 
+/// What carries the request out.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Driver {
+    Executor,
+    /// The interface, as a user operates it.
+    Window,
+}
+
 #[derive(Debug)]
 pub struct Answer {
     /// The reasons of every blocked item.
@@ -63,13 +71,18 @@ impl Answer {
 /// Deletes the sessions with these IDs, or purges the project whose path is the only target.
 pub fn run(
     sandbox: &Sandbox,
+    driver: Driver,
     provider: &str,
     targets: &[&str],
     mode: Mode,
     extra: &[(&str, &str)],
 ) -> Answer {
     let file = |name: &str| sandbox.root().join(name);
+    let window = driver == Driver::Window;
+    assert!(!window || !matches!(mode, Mode::Preview | Mode::Wait));
+    let traces = window.then(|| gui::neutral_traces(sandbox));
     let request = json!({
+        "window": window,
         "provider": provider,
         "targets": targets,
         "preview": mode == Mode::Preview,
@@ -108,6 +121,9 @@ pub fn run(
         if file(name).exists() {
             fs::remove_file(file(name)).unwrap();
         }
+    }
+    if let Some(before) = traces {
+        gui::assert_no_new_traces(&before, &gui::neutral_traces(sandbox));
     }
     Answer {
         blocked: serde_json::from_value(answer["blocked"].clone()).unwrap(),
@@ -156,6 +172,13 @@ fn executor_process() {
         "claude" => Provider::Claude,
         other => panic!("unknown provider {other}"),
     };
+    if request["window"] == true {
+        let results = gui::operate(root, provider, &targets, request["archive"].as_bool());
+        // `operate` fails if anything is blocked.
+        let answer = json!({"blocked": [], "results": results});
+        fs::write(root.join(ANSWER_FILE), answer.to_string()).unwrap();
+        return;
+    }
     let lookup = |name: &str| env::var_os(name);
     let folder = root.join("project");
     let timeout = Duration::from_secs(60);

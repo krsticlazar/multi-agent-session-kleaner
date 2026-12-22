@@ -1029,7 +1029,7 @@ fn empty(ui: &mut Ui, loaded: &Loaded, filtered: bool) {
 
 #[cfg(all(test, windows))]
 #[path = "action_tests.rs"]
-mod action_tests;
+pub mod action_tests;
 #[cfg(test)]
 #[path = "screen_tests.rs"]
 mod tests;
