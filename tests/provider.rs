@@ -371,10 +371,9 @@ fn timeout_kills_live_descendant() {
     let sandbox = Sandbox::new().unwrap();
     let project = sandbox.root().join("project");
     let pid_file = project.join("descendant.pid");
-    let marker = project.join("late-marker");
     let timeout = Duration::from_secs(5);
-    // The parent waits for a child that publishes its PID before attempting a delayed write.
-    let script = "& (Join-Path $PSHOME 'powershell.exe') -NoProfile -NonInteractive -Command 'Set-Content -LiteralPath descendant.pid -Value $PID; Start-Sleep -Seconds 15; Set-Content -LiteralPath late-marker -Value late'";
+    // The parent waits for a child that publishes its PID and would outlive the test.
+    let script = "& (Join-Path $PSHOME 'powershell.exe') -NoProfile -NonInteractive -Command 'Set-Content -LiteralPath descendant.pid -Value $PID; Start-Sleep -Seconds 60'";
     thread::scope(|scope| {
         let run = scope.spawn(|| {
             common::process::run(
@@ -386,6 +385,7 @@ fn timeout_kills_live_descendant() {
         });
         let pid = loop {
             if let Ok(text) = fs::read_to_string(&pid_file)
+                && text.ends_with('\n')
                 && let Ok(pid) = text.trim().parse::<u32>()
             {
                 break pid;
@@ -406,13 +406,10 @@ fn timeout_kills_live_descendant() {
         let output = run.join().unwrap().unwrap();
         assert!(output.timed_out);
         assert!(start.elapsed() < timeout + Duration::from_secs(3));
+        // The job stops counting a killed process shortly before Windows signals its handle.
         assert_eq!(
-            unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) },
+            unsafe { WaitForSingleObject(handle.as_raw_handle(), 2000) },
             WAIT_OBJECT_0
-        );
-        assert_eq!(
-            fs::symlink_metadata(&marker).unwrap_err().kind(),
-            std::io::ErrorKind::NotFound
         );
     });
 }

@@ -7,6 +7,7 @@ use std::{
     ffi::OsStr,
     fs,
     io::{self, Read},
+    mem::offset_of,
     os::windows::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::CommandExt,
@@ -247,6 +248,8 @@ fn resume(pid: u32) -> io::Result<()> {
 
 /// Kills every process in the job. `false` if that could not be confirmed.
 fn stop(job: &OwnedHandle) -> bool {
+    // shortcut: misses a process that starts or ends right now, use a completion port if it matters.
+    let processes = processes(job);
     if unsafe { TerminateJobObject(job.as_raw_handle(), 1) } == 0 {
         return false;
     }
@@ -263,13 +266,53 @@ fn stop(job: &OwnedHandle) -> bool {
             )
         };
         if queried != 0 && accounting.ActiveProcesses == 0 {
-            return true;
+            // A process is no longer counted a little before it has closed its files.
+            return processes.iter().all(|process| {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let left = left.as_millis() as u32;
+                unsafe { WaitForSingleObject(process.as_raw_handle(), left) == WAIT_OBJECT_0 }
+            });
         }
         if queried == 0 || Instant::now() >= deadline {
             return false;
         }
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// The processes in the job that can be opened.
+fn processes(job: &OwnedHandle) -> Vec<OwnedHandle> {
+    // shortcut: about 1000 processes, the rest is killed but not waited for.
+    let mut buffer = [0usize; 1024];
+    unsafe {
+        QueryInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectBasicProcessIdList,
+            buffer.as_mut_ptr().cast(),
+            size_of_val(&buffer) as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    let list = buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+    let count = unsafe { (*list).NumberOfProcessIdsInList } as usize;
+    let first = offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList) / size_of::<usize>();
+    let open = |&pid: &usize| {
+        let access = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+        let process = unsafe { OpenProcess(access, 0, pid as u32) };
+        if process.is_null() {
+            return None;
+        }
+        let process = unsafe { OwnedHandle::from_raw_handle(process) };
+        // The PID can already belong to another program.
+        let mut inside = 0;
+        unsafe { IsProcessInJob(process.as_raw_handle(), job.as_raw_handle(), &mut inside) };
+        (inside != 0).then_some(process)
+    };
+    buffer[first..]
+        .iter()
+        .take(count)
+        .filter_map(open)
+        .collect()
 }
 
 /// The kept bytes, and whether something is missing from them.
@@ -322,7 +365,8 @@ use std::{env, fs, io::{Read, Write}, process::Command, thread::sleep, time::Dur
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let child = || {
-        Command::new(env::current_exe().unwrap()).arg("child").spawn().unwrap();
+        let child = Command::new(env::current_exe().unwrap()).arg("child").spawn().unwrap();
+        fs::write("pid", child.id().to_string()).unwrap();
         while fs::metadata("started").is_err() {
             sleep(Duration::from_millis(10));
         }
@@ -347,6 +391,8 @@ fn main() {
         }
         "leave" => child(),
         "child" => {
+            // Windows needs a while to end a process with this much memory.
+            let _memory = std::hint::black_box(vec![1u8; 200 << 20]);
             fs::write("started", "").unwrap();
             sleep(Duration::from_secs(3));
             fs::write("survived", "").unwrap();
@@ -408,6 +454,21 @@ fn main() {
             assert!(!folder.join("survived").exists(), "{mode}");
             fs::remove_file(folder.join("started")).unwrap();
         }
+
+        // After `stop` a child has ended completely, so it holds no file open.
+        let (mut hang, job) = start(&fake, &["hang"], &folder).unwrap();
+        while !folder.join("started").exists() {
+            assert!(hang.try_wait().unwrap().is_none(), "no child started");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let pid = fs::read_to_string(folder.join("pid")).unwrap();
+        let child = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid.parse().unwrap()) };
+        assert!(!child.is_null());
+        let child = unsafe { OwnedHandle::from_raw_handle(child) };
+        assert!(stop(&job));
+        let ended = unsafe { WaitForSingleObject(child.as_raw_handle(), 0) };
+        assert_eq!(ended, WAIT_OBJECT_0);
+        hang.wait().unwrap();
 
         assert_eq!(
             version(Provider::Claude, &fake, &folder),
