@@ -541,7 +541,7 @@ fn verify_codex(
     };
     let state = match codex::state(&before.roots) {
         Ok(state) => state,
-        Err(reason) => return uncertain(reason.into()),
+        Err(reason) => return uncertain(reason),
     };
     let known: HashSet<_> = state.threads.iter().map(|t| t.id.as_str()).collect();
 
@@ -885,7 +885,10 @@ fn main() {
         lab.script(A, &[line]);
         let results = lab.delete(&[A, B]);
         assert_eq!(statuses(&results), [Unknown, Skipped], "{results:?}");
-        assert_reason(&results[0], "cannot be checked");
+        assert_reason(
+            &results[0],
+            "state_5.sqlite cannot be read: file is not a database",
+        );
     }
 
     #[test]

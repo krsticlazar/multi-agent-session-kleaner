@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
-    io::{self, BufReader, Read},
+    io::{self, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -170,6 +170,8 @@ pub struct Found {
     /// Side chats that must be deleted before the session in their `forked_from`.
     pub side_chats: Vec<String>,
     pub state: State,
+    /// The first state database that cannot be read, and what the error says.
+    unreadable: Option<String>,
 }
 
 /// Lists the sessions below the given `roots`.
@@ -532,7 +534,10 @@ fn read_databases(roots: &[Root], found: &mut Found) {
                             found.state.threads.extend(state.threads);
                             found.state.links.extend(state.links);
                         }
-                        Err(reason) => notes.push(reason),
+                        Err((reason, detail)) => {
+                            notes.push(reason);
+                            found.unreadable.get_or_insert(unreadable(&path, &detail));
+                        }
                     }
                 }
                 Some(version) if version > STATE_VERSION => {
@@ -553,11 +558,11 @@ fn read_databases(roots: &[Root], found: &mut Found) {
 }
 
 /// What the databases say now, or why that is not certain.
-pub fn state(roots: &[Root]) -> Result<State, &'static str> {
+pub fn state(roots: &[Root]) -> Result<State, String> {
     let mut found = Found::default();
     read_databases(roots, &mut found);
     match found.inventory.notes.first() {
-        Some(reason) => Err(reason),
+        Some(reason) => Err(found.unreadable.unwrap_or_else(|| (*reason).into())),
         None => Ok(found.state),
     }
 }
@@ -587,7 +592,7 @@ pub fn rows(roots: &[Root], id: &str) -> Result<Vec<Rows>, String> {
                 .is_some_and(|extension| extension == "sqlite")
             {
                 let found = read_database(folder, &path, |transaction| count(transaction, id))
-                    .map_err(|_| format!("{} cannot be read", path.display()))?;
+                    .map_err(|(_, detail)| unreadable(&path, &detail))?;
                 rows.extend(found.into_iter().map(|(table, count)| Rows {
                     database: path.clone(),
                     table,
@@ -631,7 +636,14 @@ fn count(transaction: &Transaction, id: &str) -> rusqlite::Result<Vec<(String, i
     Ok(found)
 }
 
-fn read_state(folder: &Path, path: &Path) -> Result<State, &'static str> {
+/// Why a database cannot be read: for the inventory, and in detail.
+type Failure = (&'static str, String);
+
+fn unreadable(path: &Path, detail: &str) -> String {
+    format!("{} cannot be read: {detail}", path.display())
+}
+
+fn read_state(folder: &Path, path: &Path) -> Result<State, Failure> {
     read_database(folder, path, query_state)
 }
 
@@ -639,8 +651,11 @@ fn read_database<T>(
     folder: &Path,
     path: &Path,
     query: impl Fn(&Transaction) -> rusqlite::Result<T>,
-) -> Result<T, &'static str> {
-    let mut result = Err("the Codex state database is changing");
+) -> Result<T, Failure> {
+    let mut result = Err((
+        "the Codex state database is changing",
+        "it changed during each of 3 tries".into(),
+    ));
     // Codex can start or stop between the check and the read.
     for _ in 0..3 {
         let before = DatabaseFiles::check(folder, path)?;
@@ -661,26 +676,41 @@ fn read_database<T>(
 struct DatabaseFiles {
     size: u64,
     modified: Option<SystemTime>,
+    /// There is a WAL that must be read too.
     wal: bool,
 }
 
 impl DatabaseFiles {
-    fn check(folder: &Path, path: &Path) -> Result<Self, &'static str> {
-        const UNREADABLE: &str = "the files of the Codex state database cannot be read";
-        let metadata = store::file_metadata(folder, path).map_err(|_| UNREADABLE)?;
-        let exists = |suffix| {
+    fn check(folder: &Path, path: &Path) -> Result<Self, Failure> {
+        const UNFINISHED: &str = "the Codex state database has an unfinished change";
+        let failed = |error: io::Error| {
+            let reason = "the files of the Codex state database cannot be read";
+            (reason, error.to_string())
+        };
+        let metadata = store::file_metadata(folder, path).map_err(failed)?;
+        let beside = |suffix| {
             let mut path = path.as_os_str().to_owned();
             path.push(suffix);
-            match store::file_metadata(folder, Path::new(&path)) {
-                Ok(_) => Ok(true),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-                Err(_) => Err(UNREADABLE),
-            }
+            PathBuf::from(path)
         };
-        let wal = exists("-wal")?;
-        // SQLite would need to create the `-shm` file to read this WAL.
-        if exists("-journal")? || (wal && !exists("-shm")?) {
-            return Err("the Codex state database has an unfinished change");
+        let exists = |suffix| match store::file_metadata(folder, &beside(suffix)) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(failed(error)),
+        };
+        if exists("-journal")? {
+            return Err((UNFINISHED, "it has a -journal file".into()));
+        }
+        let mut wal = exists("-wal")?;
+        // SQLite would need to create the `-shm` file to read this WAL. When SQLite closes a
+        // database, it copies the WAL into it, deletes the `-shm` file and then the WAL. A Codex
+        // that exits in between leaves a WAL that adds nothing.
+        if wal && !exists("-shm")? {
+            if !is_copied(folder, path, &beside("-wal")).map_err(failed)? {
+                let detail = "its -wal file has other content and no -shm file";
+                return Err((UNFINISHED, detail.into()));
+            }
+            wal = false;
         }
         Ok(Self {
             size: metadata.len(),
@@ -688,6 +718,62 @@ impl DatabaseFiles {
             wal,
         })
     }
+}
+
+/// Whether the database already has every committed page of its WAL (sqlite.org/fileformat2.html).
+fn is_copied(folder: &Path, path: &Path, wal: &Path) -> io::Result<bool> {
+    let mut wal = match store::open(folder, wal) {
+        // SQLite has deleted it in the meantime.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        wal => wal?,
+    };
+    let length = wal.metadata()?.len();
+    if length <= 32 {
+        return Ok(true);
+    }
+    let number = |bytes: &[u8]| bytes.iter().fold(0, |n, byte| n << 8 | u64::from(*byte));
+    let mut header = [0; 32];
+    wal.read_exact(&mut header)?;
+    let size = number(&header[8..12]);
+    if !(512..=65536).contains(&size) {
+        return Ok(false);
+    }
+    // The last place of each page, up to the last commit.
+    let (mut pages, mut open, mut count) = (HashMap::new(), Vec::new(), 0);
+    for at in 0..(length - 32) / (24 + size) {
+        let start = 32 + at * (24 + size);
+        let mut frame = [0; 24];
+        wal.seek(SeekFrom::Start(start))?;
+        wal.read_exact(&mut frame)?;
+        // The rest is from an earlier use of the file.
+        if frame[8..16] != header[16..24] {
+            break;
+        }
+        open.push((number(&frame[..4]), start + 24));
+        let committed = number(&frame[4..8]);
+        if committed > 0 {
+            count = committed;
+            pages.extend(open.drain(..));
+        }
+    }
+    let mut database = store::open(folder, path)?;
+    let (mut old, mut new) = (vec![0; size as usize], vec![0; size as usize]);
+    for (page, start) in pages {
+        if page > count {
+            continue;
+        }
+        if page == 0 || page * size > database.metadata()?.len() {
+            return Ok(false);
+        }
+        database.seek(SeekFrom::Start((page - 1) * size))?;
+        database.read_exact(&mut old)?;
+        wal.seek(SeekFrom::Start(start))?;
+        wal.read_exact(&mut new)?;
+        if old != new {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Reads without changing or creating any file. A plain read-only connection is not enough: it
@@ -699,9 +785,12 @@ fn query_database<T>(
     path: &Path,
     wal: bool,
     query: impl Fn(&Transaction) -> rusqlite::Result<T>,
-) -> Result<T, &'static str> {
+) -> Result<T, Failure> {
     let mode = if wal { "readonly_shm=1" } else { "immutable=1" };
-    let uri = database_uri(path, mode).ok_or("the Codex state database has an unusual path")?;
+    let uri = database_uri(path, mode).ok_or((
+        "the Codex state database has an unusual path",
+        "its path is not Unicode".into(),
+    ))?;
     let read = || {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_URI
@@ -710,12 +799,17 @@ fn query_database<T>(
         // One transaction, so all tables come from the same moment.
         query(&connection.transaction()?)
     };
-    read().map_err(|error: rusqlite::Error| match error.sqlite_error_code() {
-        // SQLite's general error: here, a table or column that does not exist.
-        None | Some(rusqlite::ErrorCode::Unknown) => {
-            "the Codex state database has an unknown structure"
-        }
-        Some(_) => "the Codex state database cannot be read",
+    read().map_err(|error: rusqlite::Error| {
+        let reason = match error.sqlite_error_code() {
+            // SQLite's general error: here, a table or column that does not exist.
+            None | Some(rusqlite::ErrorCode::Unknown) => {
+                "the Codex state database has an unknown structure"
+            }
+            Some(_) => "the Codex state database cannot be read",
+        };
+        let code = error.sqlite_error().map(|error| error.extended_code);
+        let code = code.map_or(String::new(), |code| format!(" (SQLite code {code})"));
+        (reason, format!("{error}{code}"))
     })
 }
 
@@ -1245,12 +1339,24 @@ mod tests {
         assert!(read(2).is_err());
         fs::write(&shm, saved).unwrap();
         // Codex ended normally.
-        drop(Connection::open(&path).unwrap().query_row(
-            "SELECT count(*) FROM threads",
-            [],
-            |row| row.get::<_, i64>(0),
-        ));
+        let connection = Connection::open(&path).unwrap();
+        let checkpoint = "PRAGMA wal_checkpoint(PASSIVE)";
+        connection.query_row(checkpoint, [], |_| Ok(())).unwrap();
+        let wal = folder.join("state_5.sqlite-wal");
+        let copied = fs::read(&wal).unwrap();
+        drop(connection);
         expected(read(1).unwrap());
+        // Codex ended after SQLite deleted the `-shm` file and before it deleted the WAL.
+        assert!(copied.len() > 4096);
+        fs::write(&wal, &copied).unwrap();
+        expected(read(2).unwrap());
+        // One byte of the last page differs, so the WAL has something that the database lacks.
+        let mut other = copied;
+        *other.last_mut().unwrap() ^= 1;
+        fs::write(&wal, other).unwrap();
+        let (_, detail) = read(2).err().unwrap();
+        assert!(detail.contains("-wal"), "{detail}");
+        fs::remove_file(&wal).unwrap();
 
         fs::write(folder.join("state_5.sqlite-journal"), "x").unwrap();
         assert!(read(2).is_err());
