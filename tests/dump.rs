@@ -117,7 +117,7 @@ fn dump_shows_the_inventory_without_secrets_or_prompts() {
         format!("session {B}: "),
         "0 files, 0 bytes, no session file, only database rows, archived".into(),
         format!("session {C}: "),
-        "session a1: ".into(),
+        format!("session {C}/a1: "),
         format!("subagent of {C}"),
         format!("total: 2 sessions and subagents, 1 files, {codex} bytes"),
         format!(

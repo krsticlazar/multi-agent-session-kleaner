@@ -246,6 +246,17 @@ pub mod tests {
         assert!(status.success());
     }
 
+    #[cfg(windows)]
+    pub fn icacls(folder: &Path, args: [&str; 2]) {
+        let status = std::process::Command::new("icacls")
+            .arg(folder)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
     #[test]
     fn lines_are_bounded_and_bad_ones_are_reported() {
         let mut data = b"first\r\n".to_vec();
@@ -342,18 +353,9 @@ pub mod tests {
         let folder = temp.path().join("denied");
         fs::create_dir(&folder).unwrap();
         // S-1-1-0 is Everyone; RD denies only listing this disposable folder.
-        let icacls = |args: [&str; 2]| {
-            let status = std::process::Command::new("icacls")
-                .arg(&folder)
-                .args(args)
-                .stdout(std::process::Stdio::null())
-                .status()
-                .unwrap();
-            assert!(status.success());
-        };
-        icacls(["/deny", "*S-1-1-0:(RD)"]);
+        icacls(&folder, ["/deny", "*S-1-1-0:(RD)"]);
         let denied = root(RootKind::CodexHome, Origin::Default, folder.clone());
-        icacls(["/remove:d", "*S-1-1-0"]);
+        icacls(&folder, ["/remove:d", "*S-1-1-0"]);
         assert_eq!(denied.state, RootState::Unreadable(folder.clone()));
         let restored = root(RootKind::CodexHome, Origin::Default, folder.clone());
         assert_eq!(restored.state, RootState::Ready(folder));

@@ -6,7 +6,7 @@ use crate::{
     store::{self, Env},
 };
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::{
     collections::HashMap,
     fs::{self, Metadata},
@@ -40,20 +40,24 @@ pub fn roots(env: Env) -> Vec<Root> {
     roots
 }
 
-/// The text of the settings, empty if there are none, or `None` if they cannot be read.
-fn settings(home: &Path) -> Option<String> {
-    let text = store::read_settings(home, "settings.json").ok()?;
-    Some(text.unwrap_or_default())
+/// The names in the `env` block of the settings, or `None` if they cannot be read.
+fn settings(home: &Path) -> Option<Vec<String>> {
+    let Some(text) = store::read_settings(home, "settings.json").ok()? else {
+        return Some(Vec::new());
+    };
+    let settings: Map<String, Value> = serde_json::from_str(&text).ok()?;
+    match settings.get("env") {
+        None => Some(Vec::new()),
+        Some(env) => Some(env.as_object()?.keys().cloned().collect()),
+    }
 }
 
-/// The `env` block of the settings can move folders. Its values are not parsed: a mention, or
+/// The `env` block of the settings can move folders. Its values are not used: a mention, or
 /// settings that cannot be read, is enough to stop trusting the environment.
-fn mentions(settings: &Option<String>, names: &[&str]) -> bool {
-    settings.as_ref().is_none_or(|text| {
-        let text = text.to_uppercase();
-        names
-            .iter()
-            .any(|name| text.contains(&format!("\"{name}\"")))
+fn mentions(settings: &Option<Vec<String>>, names: &[&str]) -> bool {
+    settings.as_ref().is_none_or(|keys| {
+        keys.iter()
+            .any(|key| names.iter().any(|name| key.eq_ignore_ascii_case(name)))
     })
 }
 
@@ -106,8 +110,14 @@ pub fn inventory(env: Env, roots: &[Root]) -> Inventory {
         out.notes.push("the projects folder cannot be read");
         Vec::new()
     });
+    // Such a folder can hold a second transcript of any session.
+    const HIDDEN: &str = "a project folder cannot be read";
     for project in projects {
         if !project.is_dir() {
+            if project.metadata.is_err() {
+                out.notes.push(HIDDEN);
+                block_all.push(HIDDEN);
+            }
             rest.push(project);
             continue;
         }
@@ -122,7 +132,8 @@ pub fn inventory(env: Env, roots: &[Root]) -> Inventory {
                 &mut rest,
             ),
             Err(_) => {
-                out.notes.push("a project folder cannot be read");
+                out.notes.push(HIDDEN);
+                block_all.push(HIDDEN);
                 rest.push(project);
             }
         }
@@ -278,12 +289,14 @@ fn take_subagents(home: &Path, session: &mut Session, folder: &Path) -> Vec<Sess
         .partition(|file| agent_id(file).is_some());
     session.files = others;
 
-    transcripts
+    let mut children: Vec<_> = transcripts
         .into_iter()
         .map(|file| {
             let id = agent_id(&file).unwrap_or_default();
             let transcript = Transcript::read(home, &file.path, &session.id, Some(&id));
             let meta = file.path.with_extension("meta.json");
+            // Two sessions can have a subagent with the same `agentId`.
+            let id = format!("{}/{id}", session.id);
             let mut child = new_session(id, transcript.name.or_else(|| description(home, &meta)));
             // It is listed with its session, even if it worked in another folder.
             child.cwd = session.cwd.clone();
@@ -294,7 +307,14 @@ fn take_subagents(home: &Path, session: &mut Session, folder: &Path) -> Vec<Sess
             }
             child
         })
-        .collect()
+        .collect();
+    let ids: Vec<_> = children.iter().map(|child| child.id.clone()).collect();
+    for child in &mut children {
+        if ids.iter().filter(|id| **id == child.id).count() > 1 {
+            block(child, "two subagents of its session have the same ID");
+        }
+    }
+    children
 }
 
 fn description(home: &Path, meta: &Path) -> Option<String> {
@@ -720,6 +740,17 @@ mod tests {
         fs::write(&settings, b"\xff").unwrap();
         assert!(unknown(&roots(&custom)[1]));
 
+        for unclear in [
+            r#"{"env":{"\u0054EMP":"D:\\t"}}"#,
+            r#"{"env":{"Temp":"D:\\t"}}"#,
+            r#"{"env":["OTHER"]}"#,
+            r#"["env"]"#,
+            r#"{"env":{}"#,
+        ] {
+            fs::write(&settings, unclear).unwrap();
+            assert!(unknown(&roots(&custom)[1]), "{unclear}");
+        }
+
         fs::write(&settings, r#"{"env":{"CLAUDE_CONFIG_DIR":"D:\\c"}}"#).unwrap();
         let moved = roots(&custom);
         assert_eq!(moved.len(), 3);
@@ -970,7 +1001,7 @@ mod tests {
         assert_eq!(inventory.sessions.len(), 3);
         assert_eq!(find(&inventory, A).files.len(), 1);
         assert_eq!(find(&inventory, A).folders.len(), 3);
-        let child = find(&inventory, "a1");
+        let child = find(&inventory, &format!("{A}/a1"));
         assert_eq!(child.name.as_deref(), Some("Synthetic task"));
         assert_eq!(child.cwd, Some(fixture.project("demo")));
         assert_eq!(child.files.len(), 2);
@@ -978,13 +1009,44 @@ mod tests {
         for child in ["a1", "a2"] {
             assert!(inventory.links.contains(&SubagentLink {
                 parent_id: A.into(),
-                child_id: child.into(),
+                child_id: format!("{A}/{child}"),
             }));
         }
 
         fixture.write(&format!("{folder}/agent-a1.jsonl"), &sub(B, "a1"));
         let inventory = fixture.inventory();
         assert!(inventory.sessions.iter().all(|s| !s.blocked.is_empty()));
+    }
+
+    #[test]
+    fn equal_agent_ids_are_told_apart_or_blocked() {
+        let fixture = Fixture::new();
+        let write = |session: &str, name: &str| {
+            fixture.write(
+                &format!("{}/{session}/subagents/{name}", fixture.folder("demo")),
+                &format!("{{\"type\":\"user\",\"sessionId\":\"{session}\",\"agentId\":\"a1\"}}\n"),
+            );
+        };
+        for id in [A, B] {
+            fixture.session("demo", id);
+            write(id, "agent-a1.jsonl");
+        }
+        let inventory = fixture.inventory();
+        assert!(inventory.sessions.iter().all(|s| s.blocked.is_empty()));
+        for id in [A, B] {
+            let child = format!("{id}/a1");
+            assert_eq!(find(&inventory, &child).files.len(), 1);
+            let links = inventory.links.iter().filter(|l| l.child_id == child);
+            let parents: Vec<_> = links.map(|link| link.parent_id.as_str()).collect();
+            assert_eq!(parents, [id]);
+        }
+
+        write(A, "nested/agent-a1.jsonl");
+        let inventory = fixture.inventory();
+        assert_eq!(inventory.sessions.len(), 5);
+        for session in &inventory.sessions {
+            assert_eq!(session.blocked.is_empty(), session.id.starts_with(B));
+        }
     }
 
     #[test]
@@ -1049,6 +1111,40 @@ mod tests {
         fixture.write(&format!("{}/{A}.jsonl", fixture.folder("demo")), &rows);
         let inventory = fixture.inventory();
         assert_eq!(find(&inventory, A).name.as_deref(), Some("Renamed"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unreadable_project_folders_block_every_session() {
+        use crate::store::tests::{icacls, junction};
+        let fixture = Fixture::new();
+        fixture.session("demo", A);
+        fixture.write("home/projects/note.txt", "x");
+        assert!(fixture.inventory().sessions[0].blocked.is_empty());
+
+        let hidden = fixture.path("home/projects/hidden");
+        fs::create_dir(&hidden).unwrap();
+        let env = env(&[
+            ("CLAUDE_CONFIG_DIR", &fixture.path("home")),
+            ("TEMP", fixture.0.path()),
+        ]);
+        // S-1-1-0 is Everyone; RD denies only listing this disposable folder.
+        icacls(&hidden, ["/deny", "*S-1-1-0:(RD)"]);
+        let denied = inventory(&env, &roots(&env));
+        icacls(&hidden, ["/remove:d", "*S-1-1-0"]);
+        assert_eq!(
+            find(&denied, A).blocked,
+            ["a project folder cannot be read"]
+        );
+
+        fs::remove_dir(&hidden).unwrap();
+        fs::create_dir(fixture.path("outside")).unwrap();
+        junction(&hidden, &fixture.path("outside"));
+        let linked = fixture.inventory();
+        assert_eq!(
+            find(&linked, A).blocked,
+            ["a project folder cannot be read"]
+        );
     }
 
     #[cfg(windows)]

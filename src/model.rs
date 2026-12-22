@@ -93,7 +93,7 @@ pub struct Inventory {
 pub struct Session {
     #[allow(dead_code)] // For the planner.
     pub provider: Provider,
-    /// For a Claude subagent, this is its `agentId`.
+    /// For a Claude subagent, this is `<session id>/<agentId>`.
     pub id: String,
     pub name: Option<String>,
     pub cwd: Option<PathBuf>,

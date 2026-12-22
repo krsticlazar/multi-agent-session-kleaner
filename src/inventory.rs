@@ -96,7 +96,7 @@ fn group(sessions: Vec<Session>) -> Vec<Project> {
 }
 
 /// The same for every spelling of one path.
-fn key(path: &Path) -> String {
+pub fn key(path: &Path) -> String {
     let path = path.to_string_lossy();
     if !cfg!(windows) {
         return path.trim_end_matches('/').to_owned();

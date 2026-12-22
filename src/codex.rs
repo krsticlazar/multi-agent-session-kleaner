@@ -1,4 +1,5 @@
 use crate::{
+    inventory::key,
     model::{
         Inventory, Kept, Origin, OwnedFile, Provider, Root, RootKind, RootState, RunState, Session,
         SubagentLink,
@@ -295,6 +296,22 @@ fn read_rollouts(home: &Path, found: &mut Found) {
         session.files.push(file);
         match header {
             Ok(header) => {
+                const CONFLICT: &str =
+                    "its session files name different projects, fork sources or parents";
+                let cwds = session.cwd.as_deref().zip(header.cwd.as_deref());
+                let forks = session
+                    .forked_from
+                    .as_ref()
+                    .zip(header.forked_from.as_ref());
+                let conflict = cwds.is_some_and(|(a, b)| key(a) != key(b))
+                    || forks.is_some_and(|(a, b)| a != b)
+                    || header.parent.as_ref().is_some_and(|parent| {
+                        let mut links = inventory.links.iter();
+                        links.any(|link| link.child_id == header.id && link.parent_id != *parent)
+                    });
+                if conflict && !session.blocked.contains(&CONFLICT) {
+                    session.blocked.push(CONFLICT);
+                }
                 session.name = header.nickname.or(session.name.take());
                 session.cwd = header.cwd.or(session.cwd.take());
                 session.forked_from = header.forked_from.or(session.forked_from.take());
@@ -413,7 +430,30 @@ fn parse_header(line: &str) -> Option<Header> {
         Value::Null => Some(None),
         value => Some(Some(value.as_str().filter(|id| is_id(id))?.to_owned())),
     };
-    let spawn = &payload["source"]["subagent"]["thread_spawn"];
+    let source = &payload["source"];
+    let is_subagent = match source {
+        Value::Null | Value::String(_) => false,
+        Value::Object(kind) if kind.len() == 1 && source["custom"].is_string() => false,
+        Value::Object(kind) if kind.len() == 1 && kind.contains_key("subagent") => true,
+        _ => return None,
+    };
+    let spawn = &source["subagent"]["thread_spawn"];
+    let parent = match (
+        id(&payload["parent_thread_id"])?,
+        id(&spawn["parent_thread_id"])?,
+    ) {
+        (Some(a), Some(b)) if a != b => return None,
+        (a, b) => a.or(b),
+    };
+    let forked_from = id(&payload["forked_from_id"])?;
+    let side_chat = match &payload["attached_thread"] {
+        Value::Null => false,
+        value => value.as_bool()?,
+    };
+    // The session that it depends on must be known.
+    if is_subagent && parent.is_none() || side_chat && forked_from.is_none() {
+        return None;
+    }
     let nickname = payload["agent_nickname"]
         .as_str()
         .or(spawn["agent_nickname"].as_str());
@@ -421,9 +461,9 @@ fn parse_header(line: &str) -> Option<Header> {
         id: id(&payload["id"])??,
         cwd: payload["cwd"].as_str().map(PathBuf::from),
         nickname: nickname.map(str::to_owned),
-        parent: id(&payload["parent_thread_id"])?.or(id(&spawn["parent_thread_id"])?),
-        forked_from: id(&payload["forked_from_id"])?,
-        side_chat: payload["attached_thread"] == true,
+        parent,
+        forked_from,
+        side_chat,
     })
 }
 
@@ -566,7 +606,8 @@ impl DatabaseFiles {
 /// Reads without changing or creating any file. A plain read-only connection is not enough: it
 /// can still create and write the `-wal` and `-shm` files.
 // shortcut: if Codex closes the database right after `DatabaseFiles::check`, SQLite can leave these
-// two files behind, empty and harmless; read a copy in memory if that ever matters.
+// two files behind, empty and harmless, and no content changes; read a copy in memory if that ever
+// matters.
 fn query_state(path: &Path, wal: bool) -> Result<State, &'static str> {
     let mode = if wal { "readonly_shm=1" } else { "immutable=1" };
     let uri = database_uri(path, mode).ok_or("the Codex state database has an unusual path")?;
@@ -992,6 +1033,54 @@ mod tests {
         ] {
             assert_eq!(thread_id(&name[1..]).is_some(), valid, "{name}");
         }
+    }
+
+    #[test]
+    fn unknown_relations_in_a_header_are_refused() {
+        let read = |more: &str| parse_header(meta(A, more).trim_end());
+        for known in [
+            r#","source":"cli","attached_thread":false"#,
+            r#","source":{"custom":"x"}"#,
+            &format!(r#","source":{{"subagent":"review"}},"parent_thread_id":"{B}""#),
+        ] {
+            assert!(read(known).is_some(), "{known}");
+        }
+        for unknown in [
+            r#","source":7"#,
+            r#","source":{"agent":{}}"#,
+            r#","source":{"subagent":"review"}"#,
+            r#","source":{"subagent":{"spawned":{}}}"#,
+            r#","source":{"subagent":{"thread_spawn":{"parent":"x"}}}"#,
+            &format!(
+                r#","parent_thread_id":"{B}","source":{{"subagent":{{"thread_spawn":{{"parent_thread_id":"{C}"}}}}}}"#
+            ),
+            &format!(r#","forked_from_id":"{B}","attached_thread":"true""#),
+            r#","attached_thread":true"#,
+        ] {
+            assert!(read(unknown).is_none(), "{unknown}");
+        }
+    }
+
+    #[test]
+    fn conflicting_files_block_their_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let blocked = |key: &str, values: [&str; 2]| {
+            for (second, ids) in [(1, A.to_owned()), (2, format!("{A}_{E}"))] {
+                let payload = serde_json::json!({"id": A, key: values[usize::from(second) - 1]});
+                let row = serde_json::json!({"type": "session_meta", "payload": payload});
+                write(temp.path(), &rollout(DAY, second, &ids), format!("{row}\n"));
+            }
+            let found = checked(temp.path(), &[]);
+            assert_eq!(found.inventory.sessions.len(), 1);
+            let blocked = &found.inventory.sessions[0].blocked;
+            blocked.iter().any(|r| r.contains("different projects"))
+        };
+        for key in ["cwd", "forked_from_id", "parent_thread_id"] {
+            assert!(!blocked(key, [B, B]), "{key}");
+            assert!(blocked(key, [B, C]), "{key}");
+        }
+        #[cfg(windows)]
+        assert!(!blocked("cwd", [r"C:\p", r"\\?\c:\P\"]));
     }
 
     /// Name, time and content of every file. A live `-shm` is locked, so it has no content here.
