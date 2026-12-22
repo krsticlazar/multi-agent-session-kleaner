@@ -8,6 +8,9 @@ mod codex;
 mod dump;
 mod inventory;
 mod model;
+// The executor and the interface will use the planner.
+#[allow(dead_code)]
+mod plan;
 mod proc;
 mod store;
 // Shared design components will be used as the application grows.

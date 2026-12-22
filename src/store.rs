@@ -35,6 +35,16 @@ fn refused(reason: &'static str) -> io::Error {
 
 /// Checks every component of `path` below `root` and that it ends in a regular file.
 pub fn file_metadata(root: &Path, path: &Path) -> io::Result<Metadata> {
+    let metadata = metadata_below(root, path)?;
+    if metadata.is_file() {
+        Ok(metadata)
+    } else {
+        Err(refused("not a regular file"))
+    }
+}
+
+/// Checks that no component of `path` below `root` is a link or leaves the root.
+pub fn metadata_below(root: &Path, path: &Path) -> io::Result<Metadata> {
     let relative = path
         .strip_prefix(root)
         .map_err(|_| refused("outside the root"))?;
@@ -48,11 +58,7 @@ pub fn file_metadata(root: &Path, path: &Path) -> io::Result<Metadata> {
         checked.push(component);
         let metadata = entry_metadata(&checked)?;
         if components.peek().is_none() {
-            return if metadata.is_file() {
-                Ok(metadata)
-            } else {
-                Err(refused("not a regular file"))
-            };
+            return Ok(metadata);
         }
         if !metadata.is_dir() {
             return Err(refused("not a folder"));

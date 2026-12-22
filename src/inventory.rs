@@ -15,6 +15,8 @@ pub struct ProviderData {
     pub links: Vec<SubagentLink>,
     /// Codex sessions that must be deleted before the session in their `forked_from`.
     pub side_chats: Vec<String>,
+    /// What Codex's database says, to compare with the session files. Empty for Claude Code.
+    pub codex_state: codex::State,
     pub unassigned: Vec<Kept>,
     pub notes: Vec<&'static str>,
 }
@@ -34,10 +36,17 @@ pub fn collect(env: Env, processes: impl FnOnce() -> Processes) -> [ProviderData
             codex_roots,
             codex.inventory,
             codex.side_chats,
+            codex.state,
         ),
-        (Provider::Claude, claude_roots, claude, Vec::new()),
+        (
+            Provider::Claude,
+            claude_roots,
+            claude,
+            Vec::new(),
+            codex::State::default(),
+        ),
     ]
-    .map(|(provider, roots, mut inventory, side_chats)| {
+    .map(|(provider, roots, mut inventory, side_chats, state)| {
         match provider {
             Provider::Codex => {
                 processes.set_codex_states(home(&roots, RootKind::CodexHome), &mut inventory);
@@ -62,6 +71,7 @@ pub fn collect(env: Env, processes: impl FnOnce() -> Processes) -> [ProviderData
             projects: group(inventory.sessions),
             links: inventory.links,
             side_chats,
+            codex_state: state,
             unassigned: inventory.unassigned,
             notes: inventory.notes,
         }

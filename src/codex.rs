@@ -369,7 +369,7 @@ fn list_files(
 
 /// The session ID in `rollout-<time>-<id>.jsonl` or `.jsonl.zst`. After a revert, `_<file id>`
 /// follows the session ID.
-fn thread_id(name: &str) -> Option<&str> {
+pub fn thread_id(name: &str) -> Option<&str> {
     let name = name.strip_suffix(".zst").unwrap_or(name);
     let name = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
     let ids = name.get("2026-01-01T00-00-00".len()..)?.strip_prefix('-')?;
