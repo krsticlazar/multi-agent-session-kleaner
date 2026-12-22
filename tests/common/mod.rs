@@ -191,7 +191,7 @@ impl Drop for Sandbox {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Entry {
     Dir,
-    Link,
+    Link(PathBuf),
     File { size: u64, hash: [u8; 32] },
 }
 
@@ -201,7 +201,10 @@ pub fn snapshot(root: &Path) -> io::Result<Snapshot> {
     fn walk(root: &Path, path: &Path, entries: &mut Snapshot) -> io::Result<()> {
         let metadata = fs::symlink_metadata(path)?;
         let state = if link(&metadata) {
-            Entry::Link
+            if path == root {
+                return Err(refused());
+            }
+            Entry::Link(fs::read_link(path)?)
         } else if metadata.is_dir() {
             for entry in fs::read_dir(path)? {
                 walk(root, &entry?.path(), entries)?;
@@ -233,6 +236,69 @@ pub fn snapshot(root: &Path) -> io::Result<Snapshot> {
     let mut entries = Snapshot::new();
     walk(root, root, &mut entries)?;
     Ok(entries)
+}
+
+/// Returns the `.claude` or `.codex` folder of `home` that `content` spells out, if any.
+pub fn home_mention(home: &Path, content: &[u8]) -> Option<String> {
+    fn normal(text: &str) -> String {
+        let mut text = text.to_lowercase().replace('\\', "/");
+        while text.contains("//") {
+            text = text.replace("//", "/");
+        }
+        text
+    }
+    // Without the drive, so `C:`, `\\?\C:` and `/c/` spellings all match.
+    let home: PathBuf = home
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .collect();
+    let content = normal(&String::from_utf8_lossy(content));
+    [".claude", ".codex"]
+        .map(|folder| normal(&format!("/{}/{folder}", home.to_string_lossy())))
+        .into_iter()
+        .find(|needle| content.contains(needle))
+}
+
+/// Lists entries under `home`'s `.claude` and `.codex` whose names contain a session ID or the
+/// sandbox prefix. Reads names only: opens no file and follows no link.
+pub fn traces(home: &Path, ids: &[String]) -> io::Result<Vec<PathBuf>> {
+    fn walk(dir: &Path, needles: &[String], found: &mut Vec<PathBuf>) -> io::Result<()> {
+        // A live session may remove entries while we walk.
+        let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+        let entries = match fs::read_dir(dir) {
+            Err(error) if gone(&error) => return Ok(()),
+            entries => entries?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if needles.iter().any(|needle| name.contains(needle)) {
+                found.push(entry.path());
+            }
+            match entry.metadata() {
+                Ok(metadata) if metadata.is_dir() && !link(&metadata) => {
+                    walk(&entry.path(), needles, found)?
+                }
+                Err(error) if !gone(&error) => return Err(error),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    let mut needles: Vec<_> = ids.iter().map(|id| id.to_lowercase()).collect();
+    needles.push("maskl-provider-".into());
+    let mut found = Vec::new();
+    for folder in [".claude", ".codex"] {
+        let root = home.join(folder);
+        match fs::symlink_metadata(&root) {
+            // Skipping a linked root would pass without having looked.
+            Ok(metadata) if link(&metadata) => return Err(refused()),
+            Ok(_) => walk(&root, &needles, &mut found)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(found)
 }
 
 #[derive(Debug, PartialEq, Eq)]

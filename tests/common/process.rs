@@ -202,6 +202,7 @@ pub fn run_with_env(
             "MASKL_MOCK_API_KEY",
             "DISABLE_TELEMETRY",
             "DISABLE_AUTOUPDATER",
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
         ]
         .contains(key)

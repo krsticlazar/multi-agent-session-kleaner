@@ -30,8 +30,7 @@ fn guard_rejects_unsafe_paths() {
     assert!(guard.check(&sandbox.root().join("project")).is_ok());
 
     let real_guard = Guard::inherited().unwrap();
-    let home =
-        PathBuf::from(env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap());
+    let home = real_home();
     for path in [home.clone(), home.join(".codex"), home.join(".claude")] {
         assert!(real_guard.check(&path).is_err());
     }
@@ -125,12 +124,20 @@ fn guard_rejects_junction() {
     fs::write(protected.join("marker"), b"fake data").unwrap();
     let junction = sandbox.root().join("project").join("junction");
     create_junction(&sandbox, &junction, &protected);
+    let guard_target = protected.canonicalize().unwrap();
     let guard = Guard::new(env::temp_dir(), vec![protected]);
     assert!(guard.check(&junction).is_err());
     assert_eq!(
         snapshot(&sandbox.root().join("project")).unwrap(),
-        [(PathBuf::from("junction"), Entry::Link)].into()
+        [(
+            PathBuf::from("junction"),
+            Entry::Link(fs::read_link(&junction).unwrap())
+        )]
+        .into()
     );
+    let target = fs::read_link(&junction).unwrap().canonicalize().unwrap();
+    assert_eq!(target, guard_target);
+    assert!(snapshot(&junction).is_err(), "accepted a link as root");
     sandbox.guard().check(sandbox.root()).unwrap();
     fs::remove_dir(junction).unwrap();
 }
@@ -357,6 +364,92 @@ fn claude_version() {
     version("claude");
 }
 
+fn real_home() -> PathBuf {
+    PathBuf::from(env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap())
+}
+
+/// Fails if the sandbox names the real home's provider folders, or they name this session.
+#[cfg(windows)]
+fn assert_isolated(sandbox: &Sandbox, files: &common::Snapshot) {
+    let home = real_home();
+    let mut ids = Vec::new();
+    for (path, state) in files {
+        if !matches!(state, Entry::File { .. }) {
+            continue;
+        }
+        let content = fs::read(sandbox.root().join(path)).unwrap();
+        if let Some(found) = common::home_mention(&home, &content) {
+            panic!("{} mentions {found}", path.display());
+        }
+        if (path.starts_with("claude/projects") || path.starts_with("codex/sessions"))
+            && path.extension().is_some_and(|ext| ext == "jsonl")
+        {
+            // Codex names rollouts `rollout-<time>-<uuid>`; Claude uses the bare UUID.
+            let stem = path.file_stem().unwrap().to_string_lossy();
+            let id = match stem.strip_prefix("rollout-") {
+                Some(rest) => &rest[rest.len().saturating_sub(36)..],
+                None => &stem,
+            };
+            ids.push(id.to_owned());
+        }
+    }
+    let traces = common::traces(&home, &ids).unwrap();
+    assert!(traces.is_empty(), "found in the real home: {traces:?}");
+}
+
+#[test]
+fn home_mention_matches_every_spelling() {
+    let home = PathBuf::from(if cfg!(windows) {
+        r"C:\Users\Some One"
+    } else {
+        "/Users/Some One"
+    });
+    for text in [
+        r"C:\Users\Some One\.claude\CLAUDE.md",
+        r#"{"path":"C:\\Users\\Some One\\.codex"}"#,
+        r#""{\"path\":\"C:\\\\Users\\\\Some One\\\\.claude\"}""#,
+        "c:/users/some one/.CLAUDE/rules",
+        r"\\?\C:\USERS\SOME ONE\.codex",
+        "/c/Users/Some One/.claude",
+    ] {
+        assert!(
+            common::home_mention(&home, text.as_bytes()).is_some(),
+            "missed {text}"
+        );
+    }
+    for text in [
+        r"C:\Users\Some One\AppData\Local\Temp\x\profile\.claude",
+        r"C:\Users\Other\.claude",
+        ".claude",
+    ] {
+        assert_eq!(common::home_mention(&home, text.as_bytes()), None);
+    }
+}
+
+#[test]
+fn traces_matches_names_only() {
+    let sandbox = Sandbox::new().unwrap();
+    let home = sandbox.root().join("profile");
+    assert!(common::traces(&home, &[]).unwrap().is_empty());
+    let sessions = home.join(".codex/sessions");
+    let project = home.join(".claude/projects/C--Temp-MASKL-provider-x");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    let rollout = sessions.join("rollout-time-ABC-123.jsonl");
+    fs::write(&rollout, b"").unwrap();
+    fs::write(sessions.join("other"), b"abc-123 maskl-provider-").unwrap();
+    // A link's own name counts; what it points to does not.
+    #[cfg(windows)]
+    {
+        let outside = sandbox.root().join("project");
+        fs::write(outside.join("abc-123"), b"").unwrap();
+        create_junction(&sandbox, &home.join(".claude").join("link"), &outside);
+    }
+    let mut found = common::traces(&home, &["abc-123".to_owned()]).unwrap();
+    found.sort();
+    assert_eq!(found, [project, rollout]);
+}
+
 #[cfg(windows)]
 fn model_turn(
     sandbox: &Sandbox,
@@ -384,6 +477,7 @@ fn model_turn(
     );
     println!("mock requests: {:?}", mock.requests());
     let files = snapshot(sandbox.root()).unwrap();
+    assert_isolated(sandbox, &files);
     for (path, state) in &files {
         match state {
             Entry::File { size, .. } => println!("{} ({size} bytes)", path.display()),
@@ -407,6 +501,8 @@ fn claude_creates_session() {
         "claude",
         &[
             "-p",
+            "--setting-sources",
+            "user",
             "--model",
             "claude-sonnet-4-6",
             "--max-turns",
@@ -419,6 +515,7 @@ fn claude_creates_session() {
             ("DISABLE_TELEMETRY", "1"),
             ("DISABLE_AUTOUPDATER", "1"),
             ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+            ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
         ],
     );
     assert!(mock.requests().contains(&"POST /v1/messages".to_owned()));
