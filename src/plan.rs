@@ -370,8 +370,12 @@ impl<'a> Graph<'a> {
             for reason in self.differences.get(member).into_iter().flatten() {
                 add(reason.clone());
             }
-            for fork in self.forks.get(member).into_iter().flatten() {
-                add(format!("{fork} is a fork that uses its history"));
+            for &fork in self.forks.get(member).into_iter().flatten() {
+                // Codex deletes its own subagents too, also one that started with its history.
+                let mut children = self.children.get(member).into_iter().flatten();
+                if !children.any(|child| *child == (fork, Role::Subagent)) {
+                    add(format!("{fork} is a fork that uses its history"));
+                }
             }
             let session = match self.sessions.get(member).map(Vec::as_slice) {
                 Some([session]) => *session,
@@ -1306,6 +1310,10 @@ mod tests {
             match relation {
                 "subagent" => payload["parent_thread_id"] = of.into(),
                 "side chat" | "fork" => payload["forked_from_id"] = of.into(),
+                "forked subagent" => {
+                    payload["parent_thread_id"] = of.into();
+                    payload["forked_from_id"] = of.into();
+                }
                 _ => {}
             }
             let attached = (relation == "side chat").then_some(of);
@@ -1325,7 +1333,7 @@ mod tests {
                     ),
                 )
                 .unwrap();
-            if relation == "subagent" {
+            if relation.ends_with("subagent") {
                 database
                     .execute("INSERT INTO thread_spawn_edges VALUES (?1, ?2)", [of, id])
                     .unwrap();
@@ -1593,6 +1601,36 @@ mod tests {
         let plan = tested(&data, Request::Delete(&ids(&[A, B])));
         assert_eq!(targets(&plan), [B]);
         assert_blocked(&plan, A, B);
+    }
+
+    #[test]
+    fn a_forked_subagent_goes_with_its_parent() {
+        let fixture = Fixture::new();
+        fixture.codex(A, false, "", "");
+        fixture.codex(B, false, "forked subagent", A);
+        let delete = |id| {
+            let [data, _] = fixture.collect();
+            tested(&data, Request::Delete(&ids(&[id])))
+        };
+        let plan = delete(A);
+        assert_eq!(plan.blocked, []);
+        assert_eq!(targets(&plan), [A]);
+        assert_eq!(plan.operations[0].sessions.len(), 2);
+        assert_blocked(&delete(B), B, "subagent");
+
+        // A fork of the subagent, and one of the parent by a subagent of another session.
+        fixture.codex(C, false, "fork", B);
+        assert_blocked(&delete(A), A, &format!("{B}: {C} is a fork"));
+        let fixture = Fixture::new();
+        fixture.codex(A, false, "", "");
+        fixture.codex(D, false, "", "");
+        fixture.codex(B, false, "forked subagent", A);
+        let [mut data, _] = fixture.collect();
+        for links in [&mut data.links, &mut data.codex_state.links] {
+            links[0].parent_id = D.into();
+        }
+        let plan = tested(&data, Request::Delete(&ids(&[A])));
+        assert_blocked(&plan, A, &format!("{B} is a fork"));
     }
 
     #[test]
