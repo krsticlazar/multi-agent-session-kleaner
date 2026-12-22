@@ -1,7 +1,7 @@
-use super::{FOLDERS, Sandbox, contains, refused, resolve};
+use super::{Entry, FOLDERS, Sandbox, contains, home_mention, refused, resolve, snapshot};
 use std::{
     env,
-    fs::File,
+    fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
     os::windows::{io::AsRawHandle, process::CommandExt},
     path::{Path, PathBuf},
@@ -171,6 +171,49 @@ fn read_capture(mut file: File) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Refuses a sandbox from which a provider could walk up into the user's own settings.
+fn isolated(root: &Path, home: &Path) -> io::Result<()> {
+    let refuse = |what: String| {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{what}; set TEMP and TMP to a folder outside the user profile whose ancestors \
+                 hold no .claude, .codex or CLAUDE.md"
+            ),
+        ))
+    };
+    if contains(home, root) {
+        return refuse("sandbox is inside the user profile".into());
+    }
+    for folder in root.ancestors() {
+        for name in [".claude", ".codex", "CLAUDE.md"] {
+            let path = folder.join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(_) => return refuse(format!("found {}", path.display())),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fails if the output or a sandbox file names the real home's provider folders.
+fn unmentioned(home: &Path, root: &Path, stdout: &[u8], stderr: &[u8]) -> io::Result<()> {
+    let check = |name: &str, content: &[u8]| match home_mention(home, content) {
+        Some(found) => Err(io::Error::other(format!("{name} mentions {found}"))),
+        None => Ok(()),
+    };
+    check("stdout", stdout)?;
+    check("stderr", stderr)?;
+    for (path, state) in snapshot(root)? {
+        if matches!(state, Entry::File { .. }) {
+            check(&path.to_string_lossy(), &fs::read(root.join(&path))?)?;
+        }
+    }
+    Ok(())
+}
+
 pub struct RunOutput {
     pub program: PathBuf,
     pub status: ExitStatus,
@@ -195,6 +238,19 @@ pub fn run_with_env(
     timeout: Duration,
     extra: &[(&str, &str)],
 ) -> io::Result<RunOutput> {
+    let project = sandbox.root().join("project");
+    run_in(sandbox, &project, name, args, timeout, extra)
+}
+
+/// Runs in `project`, which must be a folder inside the sandbox.
+pub fn run_in(
+    sandbox: &Sandbox,
+    project: &Path,
+    name: &str,
+    args: &[&str],
+    timeout: Duration,
+    extra: &[(&str, &str)],
+) -> io::Result<RunOutput> {
     for (key, _) in extra {
         if ![
             "ANTHROPIC_BASE_URL",
@@ -204,6 +260,7 @@ pub fn run_with_env(
             "DISABLE_AUTOUPDATER",
             "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+            "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING",
         ]
         .contains(key)
         {
@@ -211,16 +268,25 @@ pub fn run_with_env(
         }
     }
     let root = sandbox.guard().check(sandbox.root())?;
-    for folder in FOLDERS {
-        let path = sandbox.guard().check(&sandbox.root().join(folder))?;
+    for folder in FOLDERS
+        .iter()
+        .map(|folder| sandbox.root().join(folder))
+        .chain([project.to_owned()])
+    {
+        let path = sandbox.guard().check(&folder)?;
         if !contains(&root, &path) || contains(&path, &root) || !path.is_dir() {
             return Err(refused());
         }
     }
-    let project = sandbox.root().join("project");
+    // Anything but these two is treated as a provider.
+    let provider = !["cmd", "powershell"].contains(&name);
+    let home = PathBuf::from(env::var_os("USERPROFILE").ok_or_else(refused)?);
+    if provider {
+        isolated(&root, &resolve(&home)?)?;
+    }
     let current = resolve(&env::current_dir()?)?;
     let temp = resolve(&env::temp_dir())?;
-    let dirs = search_path(&current, &resolve(&project)?)?;
+    let dirs = search_path(&current, &resolve(project)?)?;
     let executable = program(name, &dirs, &[&root, &current, &temp])?;
     // Regular temporary files avoid pipe readers hanging on inherited handles.
     let stdout = tempfile::tempfile_in(sandbox.root().join("temp"))?;
@@ -280,13 +346,84 @@ pub fn run_with_env(
     }
     let status = wait_for_exit(&mut child, timeout)?;
     let exit = stop_job(&job, &mut child)?;
+    let (stdout, stderr) = (read_capture(stdout)?, read_capture(stderr)?);
+    if provider {
+        unmentioned(&home, sandbox.root(), &stdout, &stderr)?;
+    }
     Ok(RunOutput {
         program: executable,
         timed_out: status.is_none(),
         status: status.unwrap_or(exit),
-        stdout: read_capture(stdout)?,
-        stderr: read_capture(stderr)?,
+        stdout,
+        stderr,
     })
+}
+
+#[test]
+fn providers_are_refused_near_user_settings() {
+    let sandbox = Sandbox::new().unwrap();
+    let root = resolve(sandbox.root()).unwrap();
+    let project = root.join("project");
+    let refusal = |result: io::Result<()>| {
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        error.to_string()
+    };
+    assert!(refusal(isolated(&project, &root)).contains("inside the user profile"));
+    for name in [".claude", ".codex", "CLAUDE.md"] {
+        let marker = project.join(name);
+        fs::create_dir(&marker).unwrap();
+        let message = refusal(isolated(&project, &root.join("profile")));
+        assert!(message.contains(&format!("found {}", marker.display())));
+        fs::remove_dir(marker).unwrap();
+    }
+    // The marker keeps this refused even when TEMP is outside the profile.
+    fs::write(root.join("CLAUDE.md"), b"fixture").unwrap();
+    for name in ["claude", "codex"] {
+        let result = run(&sandbox, name, &["--version"], Duration::ZERO).map(drop);
+        assert!(refusal(result).contains("set TEMP and TMP"));
+    }
+}
+
+#[test]
+fn provider_output_and_files_must_not_name_the_real_home() {
+    let sandbox = Sandbox::new().unwrap();
+    let home = Path::new(r"C:\Users\Someone");
+    let leak = br"C:\Users\Someone\.claude\CLAUDE.md";
+    let check = |stdout: &[u8], stderr: &[u8]| unmentioned(home, sandbox.root(), stdout, stderr);
+    check(b"clean", b"").unwrap();
+    assert!(
+        check(leak, b"")
+            .unwrap_err()
+            .to_string()
+            .starts_with("stdout ")
+    );
+    assert!(
+        check(b"", leak)
+            .unwrap_err()
+            .to_string()
+            .starts_with("stderr ")
+    );
+    fs::write(sandbox.root().join("claude/debug.txt"), leak).unwrap();
+    let message = check(b"", b"").unwrap_err().to_string();
+    assert_eq!(message, r"claude\debug.txt mentions /users/someone/.claude");
+}
+
+#[test]
+fn run_in_rejects_folders_outside_the_sandbox() {
+    let sandbox = Sandbox::new().unwrap();
+    let other = Sandbox::new().unwrap();
+    for folder in [
+        sandbox.root().to_owned(),
+        other.root().join("project"),
+        env::current_dir().unwrap(),
+    ] {
+        let result = run_in(&sandbox, &folder, "cmd", &[], Duration::ZERO, &[]);
+        assert!(
+            matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied),
+            "accepted {folder:?}"
+        );
+    }
 }
 
 #[test]

@@ -490,6 +490,18 @@ fn model_turn(
 }
 
 #[cfg(windows)]
+fn claude_env(url: &str) -> Vec<(&str, &str)> {
+    vec![
+        ("ANTHROPIC_BASE_URL", url),
+        ("ANTHROPIC_API_KEY", "mock-key"),
+        ("DISABLE_TELEMETRY", "1"),
+        ("DISABLE_AUTOUPDATER", "1"),
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+        ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
+    ]
+}
+
+#[cfg(windows)]
 #[test]
 #[ignore]
 fn claude_creates_session() {
@@ -500,6 +512,7 @@ fn claude_creates_session() {
         &mock,
         "claude",
         &[
+            "--debug",
             "-p",
             "--setting-sources",
             "user",
@@ -509,14 +522,7 @@ fn claude_creates_session() {
             "1",
             "Say hello.",
         ],
-        &[
-            ("ANTHROPIC_BASE_URL", &mock.url()),
-            ("ANTHROPIC_API_KEY", "mock-key"),
-            ("DISABLE_TELEMETRY", "1"),
-            ("DISABLE_AUTOUPDATER", "1"),
-            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
-            ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
-        ],
+        &claude_env(&mock.url()),
     );
     assert!(mock.requests().contains(&"POST /v1/messages".to_owned()));
     assert!(files.iter().any(|(path, state)| {

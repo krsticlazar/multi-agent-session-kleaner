@@ -1,0 +1,547 @@
+//! Deletes one Claude Code session by hand and proves that nothing else changes.
+
+use super::{Entry, Sandbox, Snapshot, contains, diff, link, mock, process, refused, snapshot};
+use std::{
+    fs,
+    hash::{BuildHasher, RandomState},
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+const TOOLS: &str = "Read,Write,Edit,Grep,Agent,TaskCreate";
+
+fn is_session_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+/// Whether a component of `path` is `id`, or `id` followed by an extension.
+fn carries(path: &Path, id: &str) -> bool {
+    path.components().any(|part| {
+        part.as_os_str()
+            .to_string_lossy()
+            .strip_prefix(id)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    })
+}
+
+/// Removes one file or one empty folder of session `id`. `path` is relative to the sandbox.
+fn remove_owned(sandbox: &Sandbox, path: &Path, id: &str) -> io::Result<()> {
+    if !is_session_id(id) || !carries(path, id) {
+        return Err(refused());
+    }
+    let full = sandbox.root().join(path);
+    let root = sandbox.guard().check(sandbox.root())?;
+    let resolved = sandbox.guard().check(&full)?;
+    let metadata = fs::symlink_metadata(&full)?;
+    // A link anywhere on the way would resolve to a different path.
+    if link(&metadata) || !contains(&root, &resolved) || resolved != root.join(path) {
+        return Err(refused());
+    }
+    if metadata.is_dir() {
+        fs::remove_dir(full)
+    } else {
+        fs::remove_file(full)
+    }
+}
+
+#[test]
+fn remove_owned_refuses_other_paths() {
+    let sandbox = Sandbox::new().unwrap();
+    let other = Sandbox::new().unwrap();
+    let id = "00000000-0000-4000-8000-00000000000a";
+    let owned = PathBuf::from("claude").join(id);
+    let folder = sandbox.root().join(&owned);
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("file"), b"data").unwrap();
+    fs::write(sandbox.root().join("project/keep"), b"data").unwrap();
+    let foreign = other.root().join("project").join(id);
+    fs::write(&foreign, b"data").unwrap();
+    let junction = Path::new("claude").join(format!("{id}.link"));
+    crate::create_junction(
+        &sandbox,
+        &sandbox.root().join(&junction),
+        &sandbox.root().join("project"),
+    );
+    let before = snapshot(sandbox.root()).unwrap();
+    for path in [
+        Path::new("project/keep"),
+        &foreign,
+        &junction,
+        &junction.join("keep"),
+    ] {
+        assert_eq!(
+            remove_owned(&sandbox, path, id).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied,
+            "accepted {path:?}"
+        );
+    }
+    assert!(remove_owned(&sandbox, &owned.join("file"), "").is_err());
+    assert!(
+        remove_owned(&sandbox, &owned, id).is_err(),
+        "removed a full folder"
+    );
+    assert_eq!(snapshot(sandbox.root()).unwrap(), before);
+    assert!(foreign.exists());
+
+    remove_owned(&sandbox, &owned.join("file"), id).unwrap();
+    remove_owned(&sandbox, &owned, id).unwrap();
+    let result = diff(&before, &snapshot(sandbox.root()).unwrap());
+    assert_eq!(result.removed, [owned.clone(), owned.join("file")]);
+    assert!(result.added.is_empty() && result.changed.is_empty());
+}
+
+struct Session {
+    label: &'static str,
+    id: String,
+    /// `claude/projects/<project>`, relative to the sandbox.
+    project: PathBuf,
+}
+
+#[test]
+fn candidates_take_only_the_exact_temp_folder() {
+    let session = Session {
+        label: "A",
+        id: "00000000-0000-4000-8000-00000000000a".to_owned(),
+        project: PathBuf::from("claude/projects/p"),
+    };
+    let id = &session.id;
+    let owned = PathBuf::from(format!("temp/claude/hash/{id}"));
+    let files: Snapshot = [
+        owned.clone(),
+        format!("temp/claude/{id}").into(),
+        format!("temp/claude/hash/{id}.other").into(),
+        format!("temp/claude/hash/deeper/{id}").into(),
+        format!("temp/other/hash/{id}").into(),
+    ]
+    .map(|path| (path, Entry::Dir))
+    .into();
+    let found: Vec<_> = candidates(&session, &files)
+        .into_iter()
+        .filter(|path| path.starts_with("temp"))
+        .collect();
+    assert_eq!(found, [owned]);
+}
+
+/// The plan's candidate paths for one session, relative to the sandbox. They may not exist.
+fn candidates(session: &Session, files: &Snapshot) -> Vec<PathBuf> {
+    let Session { id, project, .. } = session;
+    let claude = Path::new("claude");
+    let mut paths = vec![project.join(format!("{id}.jsonl")), project.join(id)];
+    paths.extend(
+        files
+            .keys()
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_string_lossy();
+                path.parent() == Some(project)
+                    && (name.starts_with(&format!("{id}.jsonl.superseded-"))
+                        || name.starts_with(&format!("{id}.orphaned-")) && name.ends_with(".jsonl"))
+            })
+            .cloned(),
+    );
+    for folder in [
+        "file-history",
+        "session-env",
+        "uploads",
+        "image-cache",
+        "dev-mods",
+        "tasks",
+    ] {
+        paths.push(claude.join(folder).join(id));
+    }
+    paths.push(claude.join("debug").join(format!("{id}.txt")));
+    // Task output lives in `temp/claude/<hash>/<id>`.
+    paths.extend(
+        files
+            .iter()
+            .filter(|(path, state)| {
+                **state == Entry::Dir
+                    && path.file_name().is_some_and(|name| name == id.as_str())
+                    && path.parent().and_then(Path::parent) == Some(Path::new("temp/claude"))
+            })
+            .map(|(path, _)| path.clone()),
+    );
+    paths
+}
+
+/// Lists where `needle` appears, without printing any content.
+fn mentions(root: &Path, files: &Snapshot, needle: &str) -> Vec<(PathBuf, &'static str)> {
+    let mut found = Vec::new();
+    for (path, state) in files {
+        if path.to_string_lossy().contains(needle) {
+            found.push((path.clone(), "name"));
+        }
+        match state {
+            Entry::Link(target) if target.to_string_lossy().contains(needle) => {
+                found.push((path.clone(), "link target"));
+            }
+            Entry::File { .. }
+                if String::from_utf8_lossy(&fs::read(root.join(path)).unwrap())
+                    .contains(needle) =>
+            {
+                found.push((path.clone(), "content"));
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+fn print_list<T: std::fmt::Debug>(title: &str, items: impl IntoIterator<Item = T>) {
+    println!("\n== {title}");
+    let mut empty = true;
+    for item in items {
+        println!("  {item:?}");
+        empty = false;
+    }
+    if empty {
+        println!("  (none)");
+    }
+}
+
+fn print_diff(title: &str, before: &Snapshot, after: &Snapshot) {
+    let result = diff(before, after);
+    print_list(&format!("{title}: added"), result.added);
+    print_list(&format!("{title}: changed"), result.changed);
+    print_list(&format!("{title}: removed"), result.removed);
+}
+
+fn main_prompt(marker: &str) -> String {
+    format!("Session {marker}")
+}
+
+/// The tool calls the mock asks for: only the tools in `TOOLS`, only paths in the sandbox.
+fn script(
+    sandbox: &Sandbox,
+    folder: &Path,
+    label: &str,
+    word: &str,
+    marker: &str,
+) -> Vec<(&'static str, String)> {
+    let folder_path = sandbox.guard().check(folder).unwrap();
+    let root = sandbox.guard().check(sandbox.root()).unwrap();
+    assert!(contains(&root, &folder_path));
+    let json = |name: &str| format!("{:?}", folder.join(name).to_str().unwrap());
+    let (created, notes, large) = (
+        json(&format!("created-{label}.txt")),
+        json("notes.txt"),
+        json("large.txt"),
+    );
+    vec![
+        (
+            "Write",
+            format!(r#"{{"file_path":{created},"content":"first\n"}}"#),
+        ),
+        (
+            "Edit",
+            format!(r#"{{"file_path":{created},"old_string":"first","new_string":"second"}}"#),
+        ),
+        ("Read", format!(r#"{{"file_path":{notes}}}"#)),
+        // The file existed before the session, so its old content needs a backup.
+        (
+            "Edit",
+            format!(
+                r#"{{"file_path":{notes},"old_string":"{word}","new_string":"{word} by {label}"}}"#
+            ),
+        ),
+        (
+            "Grep",
+            format!(
+                r#"{{"pattern":"needle","path":{large},"output_mode":"content","head_limit":0}}"#
+            ),
+        ),
+        (
+            "TaskCreate",
+            format!(r#"{{"subject":"Task of {marker}","description":"Disposable task"}}"#),
+        ),
+        (
+            "Agent",
+            format!(
+                r#"{{"description":"Disposable subagent","prompt":"Subagent of {marker}","subagent_type":"general-purpose","run_in_background":false}}"#
+            ),
+        ),
+    ]
+}
+
+fn claude(
+    sandbox: &Sandbox,
+    folder: &Path,
+    url: &str,
+    before: &[&str],
+    prompt: &str,
+) -> process::RunOutput {
+    let mut args = before.to_vec();
+    args.extend([
+        "--debug",
+        "-p",
+        "--setting-sources",
+        "user",
+        "--strict-mcp-config",
+        "--model",
+        "claude-sonnet-4-6",
+        "--permission-mode",
+        "acceptEdits",
+        "--tools",
+        TOOLS,
+        "--max-turns",
+        "20",
+        prompt,
+    ]);
+    println!("\ncommand: claude {args:?}\nin: {}", folder.display());
+    let mut env = crate::claude_env(url);
+    // Print mode keeps no file history without this.
+    env.push(("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "1"));
+    let output = process::run_in(
+        sandbox,
+        folder,
+        "claude",
+        &args,
+        Duration::from_secs(90),
+        &env,
+    )
+    .unwrap();
+    println!(
+        "exit: {} (timeout: {})\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        output.timed_out,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.timed_out);
+    output
+}
+
+fn assert_answered(output: &process::RunOutput) {
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Hello from mock."));
+}
+
+#[test]
+#[ignore]
+fn claude_single_session_delete() {
+    crate::version("claude");
+    let sandbox = Sandbox::new().unwrap();
+    let root = sandbox.root();
+    let shared = root.join("project").join("my_app");
+    let similar = root.join("project").join("my-app");
+    for folder in [&shared, &similar] {
+        fs::create_dir(folder).unwrap();
+    }
+    fs::write(shared.join("notes.txt"), "alpha\nbeta\n").unwrap();
+    let large: String = (0..600)
+        .map(|n| format!("needle {n:04} {}\n", "x".repeat(80)))
+        .collect();
+    fs::write(shared.join("large.txt"), large).unwrap();
+
+    let plan = [
+        ("A", &shared, "alpha"),
+        ("B", &shared, "beta"),
+        ("C", &similar, ""),
+    ]
+    .map(|(label, folder, word)| {
+        let marker = format!("marker-{label}-{:016x}", RandomState::new().hash_one(root));
+        let steps = if word.is_empty() {
+            Vec::new()
+        } else {
+            script(&sandbox, folder, label, word, &marker)
+        };
+        (label, folder, marker, steps)
+    });
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = Arc::clone(&bodies);
+    let scripts = plan
+        .each_ref()
+        .map(|(_, _, marker, steps)| (marker.clone(), steps.clone()));
+    let mock = mock::Mock::start_with(move |body| {
+        log.lock().unwrap().push(body.to_owned());
+        // Side requests, such as titles, carry no tools. A subagent lacks the main prompt.
+        let (marker, steps) = scripts.iter().find(|(marker, _)| {
+            body.contains(&main_prompt(marker)) && body.contains(r#""name":"Write""#)
+        })?;
+        steps.iter().enumerate().find_map(|(n, (name, input))| {
+            let id = format!("toolu_{marker}_{n}");
+            (!body.contains(&format!(r#""tool_use_id":"{id}""#)))
+                .then(|| mock::tool_call(&id, name, input))
+        })
+    })
+    .unwrap();
+    let url = mock.url();
+
+    // 1. Create the sessions.
+    let mut files = snapshot(root).unwrap();
+    let mut sessions = Vec::new();
+    for (label, folder, marker, _) in &plan {
+        let output = claude(&sandbox, folder, &url, &[], &main_prompt(marker));
+        assert_answered(&output);
+        let after = snapshot(root).unwrap();
+        print_diff(&format!("session {label}"), &files, &after);
+        let transcripts: Vec<_> = diff(&files, &after)
+            .added
+            .into_iter()
+            .filter(|path| {
+                path.starts_with("claude/projects")
+                    && path.components().count() == 4
+                    && path.extension().is_some_and(|ext| ext == "jsonl")
+            })
+            .collect();
+        let [transcript] = transcripts.as_slice() else {
+            panic!("expected one new transcript, found {transcripts:?}");
+        };
+        let id = transcript.file_stem().unwrap().to_str().unwrap().to_owned();
+        assert!(is_session_id(&id), "unexpected session ID {id}");
+        println!("\nsession {label}: {id}");
+        let failed = fs::read_to_string(root.join(transcript))
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains(r#""is_error":true"#))
+            .map(|line| line.chars().take(1500).collect::<String>())
+            .collect::<Vec<_>>();
+        print_list(&format!("session {label}: failed tool calls"), failed);
+        sessions.push(Session {
+            label,
+            id,
+            project: transcript.parent().unwrap().to_owned(),
+        });
+        files = after;
+    }
+    println!("\nmock requests: {:?}", mock.requests());
+    crate::assert_isolated(&sandbox, &files);
+    let [a, b, c] = sessions.as_slice() else {
+        unreachable!()
+    };
+    let marker_a = &plan[0].2;
+
+    // 2. Report who owns what.
+    for session in &sessions {
+        println!("\n== candidates of session {}", session.label);
+        let mut paths = candidates(session, &files);
+        for part in ["subagents", "tool-results"] {
+            paths.push(session.project.join(&session.id).join(part));
+        }
+        for path in paths {
+            let count = files
+                .iter()
+                .filter(|(p, state)| p.starts_with(&path) && matches!(state, Entry::File { .. }))
+                .count();
+            let state = match (files.contains_key(&path), count) {
+                (false, _) => "not produced".to_owned(),
+                (true, count) => format!("produced, {count} file(s)"),
+            };
+            println!("  {}: {state}", path.display());
+        }
+    }
+    let list = candidates(a, &files);
+    let owned: Vec<_> = files
+        .keys()
+        .filter(|path| list.iter().any(|candidate| path.starts_with(candidate)))
+        .cloned()
+        .collect();
+    print_list("delete list for A", &owned);
+    print_list(
+        "other paths that mention A's ID, before the delete",
+        mentions(root, &files, &a.id)
+            .into_iter()
+            .filter(|(path, _)| !owned.contains(path)),
+    );
+    assert!(owned.contains(&a.project.join(format!("{}.jsonl", a.id))));
+    for path in &owned {
+        assert!(carries(path, &a.id), "{path:?} does not carry A's ID");
+        assert!(!carries(path, &b.id) && !carries(path, &c.id));
+        assert!(!matches!(files[path], Entry::Link(_)), "{path:?} is a link");
+    }
+
+    // 3. Delete A: files first, then the folders that this emptied, children before parents.
+    let (folders, plain): (Vec<_>, Vec<_>) =
+        owned.iter().partition(|path| files[*path] == Entry::Dir);
+    for path in plain.into_iter().chain(folders.into_iter().rev()) {
+        remove_owned(&sandbox, path, &a.id).unwrap_or_else(|error| panic!("{path:?}: {error}"));
+    }
+
+    // 4. Only A's paths are gone.
+    let deleted = snapshot(root).unwrap();
+    print_diff("delete", &files, &deleted);
+    let result = diff(&files, &deleted);
+    assert_eq!(result.removed, owned);
+    assert_eq!(result.added, Vec::<PathBuf>::new());
+    assert_eq!(result.changed, Vec::<PathBuf>::new());
+    print_list(
+        "leftovers that mention A's ID",
+        mentions(root, &deleted, &a.id),
+    );
+    print_list(
+        "leftovers that contain A's marker",
+        mentions(root, &deleted, marker_a),
+    );
+    println!("\n== paths the plan keeps");
+    for name in [
+        ".claude.json",
+        "history.jsonl",
+        "paste-cache",
+        "plans",
+        "shell-snapshots",
+        "backups",
+    ] {
+        let present = deleted.contains_key(&Path::new("claude").join(name));
+        println!(
+            "  {name}: {}",
+            if present { "present" } else { "not produced" }
+        );
+    }
+
+    // 5. B and C still resume, and A does not.
+    let mut before = deleted;
+    for (session, (_, folder, marker, _)) in [(b, &plan[1]), (c, &plan[2]), (a, &plan[0])] {
+        bodies.lock().unwrap().clear();
+        let output = claude(
+            &sandbox,
+            folder,
+            &url,
+            &["--resume", &session.id],
+            "Continue.",
+        );
+        let after = snapshot(root).unwrap();
+        print_diff(&format!("resume {}", session.label), &before, &after);
+        let returned = after
+            .keys()
+            .filter(|path| carries(path, &a.id) && !before.contains_key(*path));
+        print_list(
+            &format!("A's files back after resume {}", session.label),
+            returned,
+        );
+        let sent = bodies.lock().unwrap();
+        assert!(
+            !sent.iter().any(|body| body.contains(marker_a.as_str())),
+            "deleted conversation was sent"
+        );
+        let transcript = session.project.join(format!("{}.jsonl", session.id));
+        if session.id == a.id {
+            assert!(!output.status.success(), "the deleted session resumed");
+            assert!(!after.contains_key(&transcript), "A's transcript came back");
+        } else {
+            assert_answered(&output);
+            assert!(
+                sent.iter().any(|body| body.contains(&main_prompt(marker))),
+                "the earlier conversation was not loaded"
+            );
+            assert_ne!(before[&transcript], after[&transcript]);
+        }
+        before = after;
+    }
+
+    // 6. Nothing reached the real home.
+    crate::assert_isolated(&sandbox, &before);
+    print_list(
+        "paths that mention A's ID after all resumes",
+        mentions(root, &before, &a.id),
+    );
+    print_list(
+        "paths that contain A's marker after all resumes",
+        mentions(root, &before, marker_a),
+    );
+}

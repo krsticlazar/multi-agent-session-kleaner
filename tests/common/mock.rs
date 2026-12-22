@@ -55,6 +55,31 @@ data: {"type":"response.completed","response":{"id":"resp_mock","object":"respon
 
 "#;
 
+/// The event stream for one tool call. `input` is the tool's JSON input.
+pub fn tool_call(id: &str, name: &str, input: &str) -> String {
+    format!(
+        r#"event: message_start
+data: {{"type":"message_start","message":{{"id":"msg_mock","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{{"input_tokens":10,"output_tokens":0}}}}}}
+
+event: content_block_start
+data: {{"type":"content_block_start","index":0,"content_block":{{"type":"tool_use","id":"{id}","name":"{name}","input":{{}}}}}}
+
+event: content_block_delta
+data: {{"type":"content_block_delta","index":0,"delta":{{"type":"input_json_delta","partial_json":{input:?}}}}}
+
+event: content_block_stop
+data: {{"type":"content_block_stop","index":0}}
+
+event: message_delta
+data: {{"type":"message_delta","delta":{{"stop_reason":"tool_use","stop_sequence":null}},"usage":{{"output_tokens":4}}}}
+
+event: message_stop
+data: {{"type":"message_stop"}}
+
+"#
+    )
+}
+
 pub struct Mock {
     address: SocketAddr,
     requests: Arc<Mutex<Vec<String>>>,
@@ -64,6 +89,11 @@ pub struct Mock {
 
 impl Mock {
     pub fn start() -> io::Result<Self> {
+        Self::start_with(|_| None)
+    }
+
+    /// `reply` gets each `/v1/messages` body and may answer with its own event stream.
+    pub fn start_with(reply: impl Fn(&str) -> Option<String> + Send + 'static) -> io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let address = listener.local_addr()?;
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -76,7 +106,7 @@ impl Mock {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                if let Err(error) = serve(stream, &log) {
+                if let Err(error) = serve(stream, &log, &reply) {
                     eprintln!("mock HTTP error: {error}");
                 }
             }
@@ -106,7 +136,11 @@ impl Drop for Mock {
     }
 }
 
-fn serve(mut stream: TcpStream, requests: &Mutex<Vec<String>>) -> io::Result<()> {
+fn serve(
+    mut stream: TcpStream,
+    requests: &Mutex<Vec<String>>,
+    reply: &impl Fn(&str) -> Option<String>,
+) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut reader = BufReader::new(&mut stream);
@@ -123,7 +157,11 @@ fn serve(mut stream: TcpStream, requests: &Mutex<Vec<String>>) -> io::Result<()>
         .next()
         .unwrap_or_default()
         .to_owned();
-    requests.lock().unwrap().push(format!("{method} {path}"));
+    let number = {
+        let mut requests = requests.lock().unwrap();
+        requests.push(format!("{method} {path}"));
+        requests.len()
+    };
     let mut length = 0;
     loop {
         line.clear();
@@ -136,9 +174,17 @@ fn serve(mut stream: TcpStream, requests: &Mutex<Vec<String>>) -> io::Result<()>
             length = value.trim().parse::<u64>().map_err(io::Error::other)?;
         }
     }
-    io::copy(&mut reader.take(length), &mut io::sink())?;
+    let mut request = Vec::new();
+    reader.take(length).read_to_end(&mut request)?;
+    let messages;
     let (status, content_type, body) = match (method.as_str(), path.as_str()) {
-        ("POST", "/v1/messages") => ("200 OK", "text/event-stream", ANTHROPIC),
+        ("POST", "/v1/messages") => {
+            // Claude Code merges messages that share an ID, so each reply gets its own.
+            messages = reply(&String::from_utf8_lossy(&request))
+                .unwrap_or_else(|| ANTHROPIC.to_owned())
+                .replace("msg_mock", &format!("msg_mock_{number}"));
+            ("200 OK", "text/event-stream", messages.as_str())
+        }
         ("POST", "/v1/responses") => ("200 OK", "text/event-stream", OPENAI),
         ("POST", "/v1/messages/count_tokens") => {
             ("200 OK", "application/json", r#"{"input_tokens":10}"#)
