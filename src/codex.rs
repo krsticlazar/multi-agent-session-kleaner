@@ -332,7 +332,7 @@ fn read_rollouts(home: &Path, found: &mut Found, headers: &mut Memo<Header>) {
     }
     for (id, name) in names {
         if let Some(session) = sessions.get_mut(&id) {
-            session.name = Some(name);
+            session.name = name.or(session.name.take());
         }
     }
     inventory.sessions = sessions.into_values().collect();
@@ -464,9 +464,10 @@ fn parse_header(line: &str) -> Option<Fields> {
     })
 }
 
-/// Codex only appends to this file, so the last usable name of a session wins.
-fn names(home: &Path) -> io::Result<HashMap<String, String>> {
-    let mut names = HashMap::new();
+/// Every ID in `session_index.jsonl`, also without a session or a usable name. Codex only appends
+/// to this file, so the last usable name of a session wins.
+pub fn names(home: &Path) -> io::Result<HashMap<String, Option<String>>> {
+    let mut names = HashMap::<_, Option<String>>::new();
     let file = match store::open(home, &home.join("session_index.jsonl")) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(names),
         file => file?,
@@ -475,10 +476,12 @@ fn names(home: &Path) -> io::Result<HashMap<String, String>> {
         let row: Value = line
             .and_then(|line| serde_json::from_str(line).ok())
             .unwrap_or_default();
-        if let (Some(id), Some(name)) = (row["id"].as_str(), row["thread_name"].as_str())
-            && !name.trim().is_empty()
-        {
-            names.insert(id.to_owned(), name.trim().to_owned());
+        if let Some(id) = row["id"].as_str() {
+            let known = names.entry(id.to_owned()).or_default();
+            let name = row["thread_name"].as_str().map(str::trim);
+            if let Some(name) = name.filter(|name| !name.is_empty()) {
+                *known = Some(name.to_owned());
+            }
         }
         true
     })?;
@@ -620,12 +623,13 @@ fn count(transaction: &Transaction, ids: &[&str]) -> rusqlite::Result<Vec<Rows>>
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
         &[],
     )? {
-        // SQLite knows the length without loading the text, so long texts are not read.
+        // SQLite knows the length without loading the text, so long texts are not read. In a UTF-16
+        // database an ID takes two bytes per character.
         let columns: Vec<_> = names("SELECT name FROM pragma_table_info(?1)", &[&table])?
             .iter()
             .map(|column| quoted(column))
             .map(|column| {
-                format!("CASE WHEN octet_length({column}) <= {longest} THEN {column} END")
+                format!("CASE WHEN octet_length({column}) <= 2 * {longest} THEN {column} END")
             })
             .collect();
         let sql = format!("SELECT {} FROM {}", columns.join(", "), quoted(&table));
@@ -735,6 +739,20 @@ impl DatabaseFiles {
     }
 }
 
+/// The running checksum of a WAL over more `bytes`, a multiple of 8.
+fn wal_checksum(big_endian: bool, sum: (u32, u32), bytes: &[u8]) -> (u32, u32) {
+    let word = if big_endian {
+        u32::from_be_bytes
+    } else {
+        u32::from_le_bytes
+    };
+    let words = bytes.as_chunks().0;
+    words.as_chunks().0.iter().fold(sum, |(a, b), [x, y]| {
+        let a = a.wrapping_add(word(*x)).wrapping_add(b);
+        (a, b.wrapping_add(word(*y)).wrapping_add(a))
+    })
+}
+
 /// Whether the database already has every committed page of its WAL (sqlite.org/fileformat2.html).
 fn is_copied(folder: &Path, path: &Path, wal: &Path) -> io::Result<bool> {
     let mut wal = match store::open(folder, wal) {
@@ -749,22 +767,39 @@ fn is_copied(folder: &Path, path: &Path, wal: &Path) -> io::Result<bool> {
     let number = |bytes: &[u8]| bytes.iter().fold(0, |n, byte| n << 8 | u64::from(*byte));
     let mut header = [0; 32];
     wal.read_exact(&mut header)?;
+    // The magic number gives the byte order of the checksums. Stored numbers are big-endian.
+    let big_endian = match number(&header[..4]) {
+        0x377f_0682 => false,
+        0x377f_0683 => true,
+        _ => return Ok(false),
+    };
+    let stored = |bytes: &[u8]| (number(&bytes[..4]) as u32, number(&bytes[4..]) as u32);
+    let version = number(&header[4..8]);
     let size = number(&header[8..12]);
-    if !(512..=65536).contains(&size) {
+    let mut sum = wal_checksum(big_endian, (0, 0), &header[..24]);
+    if version != 3_007_000
+        || !(512..=65536).contains(&size)
+        || !size.is_power_of_two()
+        || sum != stored(&header[24..])
+    {
         return Ok(false);
     }
+    let (mut old, mut new) = (vec![0; size as usize], vec![0; size as usize]);
     // The last place of each page, up to the last commit.
     let (mut pages, mut open, mut count) = (HashMap::new(), Vec::new(), 0);
     for at in 0..(length - 32) / (24 + size) {
         let start = 32 + at * (24 + size);
         let mut frame = [0; 24];
-        wal.seek(SeekFrom::Start(start))?;
         wal.read_exact(&mut frame)?;
-        // The rest is from an earlier use of the file.
-        if frame[8..16] != header[16..24] {
+        wal.read_exact(&mut new)?;
+        sum = wal_checksum(big_endian, sum, &frame[..8]);
+        sum = wal_checksum(big_endian, sum, &new);
+        let page = number(&frame[..4]);
+        // SQLite ends the log here too: the rest is damaged or from an earlier use of the file.
+        if page == 0 || frame[8..16] != header[16..24] || sum != stored(&frame[16..]) {
             break;
         }
-        open.push((number(&frame[..4]), start + 24));
+        open.push((page, start + 24));
         let committed = number(&frame[4..8]);
         if committed > 0 {
             count = committed;
@@ -772,12 +807,11 @@ fn is_copied(folder: &Path, path: &Path, wal: &Path) -> io::Result<bool> {
         }
     }
     let mut database = store::open(folder, path)?;
-    let (mut old, mut new) = (vec![0; size as usize], vec![0; size as usize]);
     for (page, start) in pages {
         if page > count {
             continue;
         }
-        if page == 0 || page * size > database.metadata()?.len() {
+        if page * size > database.metadata()?.len() {
             return Ok(false);
         }
         database.seek(SeekFrom::Start((page - 1) * size))?;
@@ -1351,7 +1385,9 @@ mod tests {
         let shm = folder.join("state_5.sqlite-shm");
         let saved = fs::read(&shm).unwrap();
         fs::remove_file(&shm).unwrap();
-        assert!(read(2).is_err());
+        // The WAL has something that the database lacks.
+        let (_, detail) = read(2).err().unwrap();
+        assert!(detail.contains("-wal"), "{detail}");
         fs::write(&shm, saved).unwrap();
         // Codex ended normally.
         let connection = Connection::open(&path).unwrap();
@@ -1365,16 +1401,143 @@ mod tests {
         assert!(copied.len() > 4096);
         fs::write(&wal, &copied).unwrap();
         expected(read(2).unwrap());
-        // One byte of the last page differs, so the WAL has something that the database lacks.
-        let mut other = copied;
-        *other.last_mut().unwrap() ^= 1;
-        fs::write(&wal, other).unwrap();
-        let (_, detail) = read(2).err().unwrap();
-        assert!(detail.contains("-wal"), "{detail}");
         fs::remove_file(&wal).unwrap();
 
         fs::write(folder.join("state_5.sqlite-journal"), "x").unwrap();
         assert!(read(2).is_err());
+    }
+
+    /// The WAL with the checksums that its content and magic number need.
+    fn sealed(mut wal: Vec<u8>, magic: u32) -> Vec<u8> {
+        let store = |place: &mut [u8], sum: (u32, u32)| {
+            place[..4].copy_from_slice(&sum.0.to_be_bytes());
+            place[4..].copy_from_slice(&sum.1.to_be_bytes());
+        };
+        let big_endian = magic & 1 == 1;
+        wal[..4].copy_from_slice(&magic.to_be_bytes());
+        let mut sum = wal_checksum(big_endian, (0, 0), &wal[..24]);
+        store(&mut wal[24..32], sum);
+        for frame in wal[32..].as_chunks_mut::<{ 24 + 4096 }>().0 {
+            sum = wal_checksum(big_endian, sum, &frame[..8]);
+            sum = wal_checksum(big_endian, sum, &frame[24..]);
+            store(&mut frame[16..24], sum);
+        }
+        wal
+    }
+
+    #[test]
+    fn a_wal_counts_only_as_far_as_sqlite_reads_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let live = temp.path().join("live");
+        let connection = database(&live, "state_5.sqlite");
+        let files =
+            || ["", "-wal"].map(|s| fs::read(live.join(format!("state_5.sqlite{s}"))).unwrap());
+        // What MASKL says of these two files, and how many threads SQLite finds in them.
+        let check = |database: &[u8], wal: &[u8]| {
+            let copy = tempfile::tempdir_in(temp.path()).unwrap();
+            let path = copy.path().join("state_5.sqlite");
+            let wal_path = copy.path().join("state_5.sqlite-wal");
+            fs::write(&path, database).unwrap();
+            fs::write(&wal_path, wal).unwrap();
+            let copied = is_copied(copy.path(), &path, &wal_path).unwrap();
+            let connection = Connection::open(&path).unwrap();
+            let count = "SELECT count(*) FROM threads";
+            let threads: u32 = connection.query_row(count, [], |row| row.get(0)).unwrap();
+            (copied, threads)
+        };
+
+        // The rows are only in the WAL.
+        let [old, wal] = files();
+        assert_eq!(wal[..4], 0x377f_0682_u32.to_be_bytes());
+        assert!(sealed(wal.clone(), 0x377f_0682) == wal);
+        assert_eq!(check(&old, &wal), (false, 2));
+        // Damaged commits put back each old page, with the right salts.
+        let mut damaged = wal.clone();
+        let pages = (old.len() / 4096) as u32;
+        for (page, content) in (1..).zip(old.as_chunks::<4096>().0) {
+            damaged.extend(u32::to_be_bytes(page));
+            damaged.extend(pages.to_be_bytes());
+            damaged.extend(&wal[16..24]);
+            damaged.extend([0; 8]);
+            damaged.extend(content);
+        }
+        assert_eq!(check(&old, &damaged), (false, 2));
+        // With valid checksums, the same commits do put them back.
+        assert_eq!(
+            check(&old, &sealed(damaged.clone(), 0x377f_0682)),
+            (true, 0)
+        );
+
+        connection
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
+            .unwrap();
+        let [new, wal] = files();
+        assert_eq!(check(&new, &wal), (true, 2));
+        assert_eq!(check(&new, &damaged), (true, 2));
+        let other_order = sealed(wal.clone(), 0x377f_0683);
+        assert_eq!(check(&new, &other_order), (true, 2));
+        assert_eq!(check(&old, &other_order), (false, 2));
+        let unknown_magic = sealed(wal.clone(), 0x377f_0680);
+        assert_eq!(check(&new, &unknown_magic), (false, 2));
+        // Any damage to the header leaves the content of the WAL unknown.
+        for at in [3, 7, 10, 12, 16, 24] {
+            let mut wal = wal.clone();
+            wal[at] ^= 0x10;
+            let copy = tempfile::tempdir_in(temp.path()).unwrap();
+            let [path, wal_path] = ["a", "a-wal"].map(|name| copy.path().join(name));
+            fs::write(&path, &new).unwrap();
+            fs::write(&wal_path, wal).unwrap();
+            assert!(!is_copied(copy.path(), &path, &wal_path).unwrap(), "{at}");
+        }
+
+        // SQLite starts the WAL again from its beginning. The end is from its earlier use.
+        connection
+            .execute("DELETE FROM threads WHERE archived = 1", [])
+            .unwrap();
+        let [_, reused] = files();
+        assert_eq!(reused.len(), wal.len());
+        assert_eq!(check(&new, &reused), (false, 1));
+        connection
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
+            .unwrap();
+        let [new, reused] = files();
+        assert_eq!(check(&new, &reused), (true, 1));
+    }
+
+    #[test]
+    fn rows_are_found_in_every_text_encoding() {
+        let temp = tempfile::tempdir().unwrap();
+        for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+            let folder = temp.path().join(encoding);
+            fs::create_dir(&folder).unwrap();
+            let connection = Connection::open(folder.join("x.sqlite")).unwrap();
+            connection
+                .execute_batch(&format!(
+                    "PRAGMA encoding = '{encoding}'; CREATE TABLE t (thread TEXT);
+                     INSERT INTO t VALUES ('{A}'), ('{B}'), ('{A}{A}');"
+                ))
+                .unwrap();
+            drop(connection);
+            let found = rows(&codex_roots(temp.path(), &[&folder]), &[A]).unwrap();
+            let found = found[0].rows.as_ref().unwrap();
+            assert_eq!(found.len(), 1, "{encoding}");
+            assert_eq!((found[0].id.as_str(), found[0].count), (A, 1));
+        }
+    }
+
+    #[test]
+    fn index_ids_without_a_session_or_a_name_are_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(names(temp.path()).unwrap().is_empty());
+        write(
+            temp.path(),
+            "session_index.jsonl",
+            format!(
+                "{{\"id\":\"{A}\",\"thread_name\":\"a\"}}\n{{\"id\":\"{A}\",\"thread_name\":\" \"}}\n{{\"id\":\"{B}\"}}\nbad\n"
+            ),
+        );
+        let expected = [(A.into(), Some("a".into())), (B.into(), None)];
+        assert_eq!(names(temp.path()).unwrap(), HashMap::from(expected));
     }
 
     #[test]
