@@ -224,6 +224,7 @@ fn unreadable_storage_is_named() {
     harness.run();
     harness.get_by_label("Cannot read locked folder");
     harness.get_by_label("Codex storage cannot be read");
+    harness.get_by_label("Search project, session name or ID");
 }
 
 #[test]

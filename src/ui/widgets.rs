@@ -235,6 +235,13 @@ pub fn ghost_button(ui: &mut Ui, icon: Option<&str>, text: &str) -> Response {
     control(ui, Kind::Ghost, icon, text, text, None)
 }
 
+/// A glyph beside text that already says it all: screen readers skip it.
+pub fn icon(ui: &mut Ui, glyph: &str, size: f32, color: Color32) {
+    let response = ui.label(RichText::new(glyph).font(fonts::icon(size)).color(color));
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_hidden());
+}
+
 pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str) -> Response {
     let response = ui.add(
         egui::TextEdit::singleline(text)
@@ -248,6 +255,9 @@ pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str) -> Response {
             })
             .min_size(vec2(0.0, theme::CONTROL_HEIGHT)),
     );
+    // The hint is not a name: a screen reader would find an unnamed field.
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_label(hint));
     ui.painter().text(
         pos2(response.rect.left() + 15.0, response.rect.center().y),
         egui::Align2::CENTER_CENTER,
@@ -421,12 +431,8 @@ pub fn section_heading(ui: &mut Ui, icon: Option<&str>, text: &str) {
     ui.add_space(theme::S2);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = theme::S2;
-        if let Some(icon) = icon {
-            ui.label(
-                RichText::new(icon)
-                    .font(fonts::icon(ICON_SIZE))
-                    .color(theme::TEXT_TERTIARY),
-            );
+        if let Some(glyph) = icon {
+            self::icon(ui, glyph, ICON_SIZE, theme::TEXT_TERTIARY);
         }
         ui.label(
             RichText::new(text)
@@ -456,14 +462,10 @@ pub fn property_row(ui: &mut Ui, label: &str, add_value: impl FnOnce(&mut Ui)) {
     });
 }
 
-pub fn empty_state(ui: &mut Ui, icon: &str, title: &str, detail: Option<&str>) {
+pub fn empty_state(ui: &mut Ui, glyph: &str, title: &str, detail: Option<&str>) {
     ui.vertical(|ui| {
         ui.add_space(theme::S4);
-        ui.label(
-            RichText::new(icon)
-                .font(fonts::icon(20.0))
-                .color(theme::TEXT_TERTIARY),
-        );
+        icon(ui, glyph, 20.0, theme::TEXT_TERTIARY);
         ui.label(RichText::new(title).color(theme::TEXT_PRIMARY));
         if let Some(detail) = detail {
             ui.label(RichText::new(detail).color(theme::TEXT_SECONDARY));

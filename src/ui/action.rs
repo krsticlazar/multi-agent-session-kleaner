@@ -321,11 +321,7 @@ impl Action {
         };
         let title = |ui: &mut Ui, icon: &str, color: Color32, text: &str| {
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(icon)
-                        .font(fonts::icon(theme::TITLE))
-                        .color(color),
-                );
+                widgets::icon(ui, icon, theme::TITLE, color);
                 let text = RichText::new(text).font(fonts::semibold(theme::TITLE));
                 ui.add(egui::Label::new(text.color(theme::TEXT_PRIMARY)).wrap());
             });
@@ -370,7 +366,9 @@ impl Action {
                 });
                 let done = results.len() as f32 / operations.len() as f32;
                 let bar = egui::ProgressBar::new(done).fill(theme::ACCENT);
-                ui.add(bar.desired_height(6.0));
+                let bar = ui.add(bar.desired_height(6.0));
+                ui.ctx()
+                    .accesskit_node_builder(bar.id, |node| node.set_label("Progress"));
             }
             Stage::Done(results) => {
                 if results.iter().all(is_clean) {

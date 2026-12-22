@@ -918,11 +918,7 @@ fn totals(ui: &mut Ui, loaded: &Loaded) {
 /// An icon and text, so that it is not confused with a destructive action.
 fn problem(ui: &mut Ui, color: Color32, text: &str) {
     ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(icons::ALERT)
-                .font(fonts::icon(theme::BODY))
-                .color(color),
-        );
+        widgets::icon(ui, icons::ALERT, theme::BODY, color);
         ui.add(egui::Label::new(egui::RichText::new(text).color(color)).wrap());
     });
 }

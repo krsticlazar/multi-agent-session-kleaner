@@ -5,7 +5,7 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard", "accesskit"] }
 rfd = "0.18"
 # Reads Codex's state database. Bundled, because Windows has no SQLite that apps may rely on.
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
