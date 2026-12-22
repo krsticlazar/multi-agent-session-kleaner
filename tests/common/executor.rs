@@ -209,6 +209,11 @@ fn executor_process() {
         if !request["archive"].is_null() {
             assert!(report.results.iter().all(|r| r.reclaimed() == Some(0)));
         }
+        if project.is_absolute() {
+            // The last dry run was understood.
+            let mut leftovers = report.results.iter().flat_map(|r| &r.leftovers);
+            assert!(!leftovers.any(|line| line.contains("not checked")));
+        }
         for result in report.results {
             let status = format!("{:?}", result.status);
             results.push([result.item, status, result.reason]);

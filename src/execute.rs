@@ -4,7 +4,7 @@
 use crate::{
     codex,
     inventory::{self, Cache, ProviderData},
-    model::{Provider, Root, Session},
+    model::{Provider, Root, RootKind, Session},
     plan::{
         self, Acknowledgement, ConfirmedPlan, DryRun, Method, Operation, PlannedFile,
         PlannedFolder, Request, SAFE_PURGE, check_paths, unpacked,
@@ -198,6 +198,15 @@ pub fn dry_run(
     folder: &Path,
     timeout: Duration,
 ) -> Result<DryRun, String> {
+    parse_dry_run(&run_dry_run(program, project, folder, timeout)?)
+}
+
+fn run_dry_run(
+    program: &Program,
+    project: &Path,
+    folder: &Path,
+    timeout: Duration,
+) -> Result<run::Output, String> {
     // An older version may not know `--dry-run`, and anything but a path could be an option.
     if program.version.is_none_or(|version| version < SAFE_PURGE) {
         return Err(format!("a purge needs Claude Code {SAFE_PURGE} or newer"));
@@ -206,8 +215,17 @@ pub fn dry_run(
         return Err("the project path is not absolute".into());
     }
     let arguments: [&OsStr; 3] = ["purge".as_ref(), project.as_ref(), "--dry-run".as_ref()];
-    let output = run::run(&program.path, &arguments, folder, timeout, OUTPUT_LIMIT);
-    if let Some((_, reason)) = problem(&output) {
+    Ok(run::run(
+        &program.path,
+        &arguments,
+        folder,
+        timeout,
+        OUTPUT_LIMIT,
+    ))
+}
+
+fn parse_dry_run(output: &run::Output) -> Result<DryRun, String> {
+    if let Some((_, reason)) = problem(output) {
         return Err(format!("the dry run failed: {reason}"));
     }
     match (
@@ -218,6 +236,21 @@ pub fn dry_run(
         (false, Ok(text), Ok(errors)) => DryRun::parse(text, errors),
         _ => Err("the output of the dry run cannot be read completely".into()),
     }
+}
+
+/// Whether this is exactly what the dry run of Claude Code 2.1.355 answers if it finds nothing of the
+/// project, neither its own files nor entries in the shared ones.
+fn nothing_left(output: &run::Output, project: &Path, roots: &[Root]) -> bool {
+    let home = roots.iter().find(|root| root.kind == RootKind::ClaudeHome);
+    let Some(home) = home.and_then(Root::ready) else {
+        return false;
+    };
+    let (project, home) = (project.display(), home.display());
+    let expected = format!("No Claude Code project data found for {project} under {home}.");
+    matches!(output.outcome, Outcome::Exited(1))
+        && !output.truncated
+        && output.stdout.is_empty()
+        && str::from_utf8(&output.stderr).is_ok_and(|text| text.lines().eq([expected.as_str()]))
 }
 
 /// Why the program did not end well.
@@ -464,17 +497,22 @@ impl Executor<'_> {
         let failure = problem(&output);
         let mut done = judge(gone, total, failure, left, lost(operation, &before));
 
-        let again = || dry_run(&program, project, access.folder, access.timeout);
+        let again = || run_dry_run(&program, project, access.folder, access.timeout);
         if done.status == Status::Failed && !matches!(output.outcome, Outcome::NotStarted(_)) {
             // The purge can have removed only what the inventory does not list.
-            let same = matches!((&operation.method, again()),
+            let now = again().and_then(|output| parse_dry_run(&output));
+            let same = matches!((&operation.method, now),
                 (Method::Purge { dry_run, .. }, Ok(now)) if *dry_run == now);
             if !same || memory_before != memory_after {
                 done.status = Status::Partial;
                 done.reason += "; some of the project's other data is gone or cannot be checked";
             }
         } else if done.status == Status::Deleted {
-            match again() {
+            let output = again();
+            let nothing =
+                matches!(&output, Ok(output) if nothing_left(output, project, &before.roots));
+            match output.and_then(|output| parse_dry_run(&output)) {
+                _ if nothing => {}
                 Ok(now) => {
                     let still: Vec<_> = now
                         .shared()
@@ -962,6 +1000,10 @@ fn main() {
             "copy" => drop(fs::copy(parts[1], parts[2]).unwrap()),
             "" => {}
             "sleep" => sleep(Duration::from_secs(60)),
+            "complain" => {
+                eprint!("{}", fs::read_to_string(parts[1]).unwrap());
+                exit(1);
+            }
             "fail" => {
                 eprintln!("Error: refused\n");
                 exit(1);
@@ -1683,6 +1725,57 @@ fn main() {
         // The dry run did not list it.
         let temp = lab.fixture.path(&format!("tmp/claude/2fee/{A}/x.output"));
         assert!(temp.exists());
+    }
+
+    #[test]
+    fn only_the_exact_reply_means_nothing_is_left() {
+        let lab = purge_lab();
+        let (project, home) = (lab.fixture.path("my app"), lab.fixture.home(""));
+        let sentence = |project: &Path, home: &Path| {
+            let (project, home) = (project.display(), home.display());
+            format!("No Claude Code project data found for {project} under {home}.\n")
+        };
+        let good = sentence(&project, &home);
+        let reply = lab.fixture.path("bin/reply");
+        write(&reply, &good);
+        lab.script("purged", &[format!("complain|{}", reply.display())]);
+        let script = lab.fixture.path("bin/--yes.txt");
+        let copy = format!(
+            "copy|{}|{}\n",
+            lab.fixture.path("bin/purged.txt").display(),
+            lab.fixture.path("bin/--dry-run.txt").display()
+        );
+        let text = fs::read_to_string(&script).unwrap();
+        fs::write(&script, text + &copy).unwrap();
+        let results = lab.execute(&lab.purge(lab.dry_run()));
+        assert_eq!(statuses(&results), [Deleted], "{results:?}");
+        assert_eq!(results[0].reason, "");
+        assert_eq!(results[0].leftovers, [""; 0]);
+
+        let [_, data] = lab.fixture.collect();
+        let check = |code, stdout: &str, stderr: &str, truncated| {
+            let output = run::Output {
+                outcome: Outcome::Exited(code),
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+                truncated,
+            };
+            nothing_left(&output, &project, &data.roots)
+        };
+        assert!(check(1, "", &good, false));
+        for (code, stdout, stderr, truncated) in [
+            (0, "", good.clone(), false),
+            (2, "", good.clone(), false),
+            (1, "\n", good.clone(), false),
+            (1, "", good.clone(), true),
+            (1, "", String::new(), false),
+            (1, "", format!("{good}Warning: x\n"), false),
+            (1, "", format!("Warning: x\n{good}"), false),
+            (1, "", sentence(&home, &home), false),
+            (1, "", sentence(&project, &project), false),
+        ] {
+            assert!(!check(code, stdout, &stderr, truncated), "{code} {stderr}");
+        }
     }
 
     #[test]
