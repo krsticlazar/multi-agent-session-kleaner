@@ -313,7 +313,7 @@ fn finish((captured, reader): (Captured, JoinHandle<()>), deadline: Instant) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     const FAKE: &str = r#"
@@ -356,10 +356,11 @@ fn main() {
 }
 "#;
 
-    fn build_fake(folder: &Path) -> PathBuf {
+    /// Compiles a small program and names it `claude.exe`.
+    pub fn build(folder: &Path, code: &str) -> PathBuf {
         let source = folder.join("fake.rs");
         let program = folder.join("claude.exe");
-        fs::write(&source, FAKE).unwrap();
+        fs::write(&source, code).unwrap();
         let status = Command::new(option_env!("RUSTC").unwrap_or("rustc"))
             .args(["--edition", "2024", "-o"])
             .args([&program, &source])
@@ -372,7 +373,7 @@ fn main() {
     #[test]
     fn runs_report_how_the_program_ended() {
         let temp = tempfile::tempdir().unwrap();
-        let fake = build_fake(temp.path());
+        let fake = build(temp.path(), FAKE);
         let folder = temp.path().join("work");
         fs::create_dir(&folder).unwrap();
         let go = |args: &[&str], seconds| {

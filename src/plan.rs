@@ -23,7 +23,7 @@ pub struct Version(pub u32, pub u32, pub u32);
 const TESTED_CLAUDE: Version = Version(2, 1, 354);
 const TESTED_CODEX: Version = Version(0, 179, 0);
 /// Older versions could purge the data of a project with a similar path.
-const SAFE_PURGE: Version = Version(2, 1, 353);
+pub const SAFE_PURGE: Version = Version(2, 1, 353);
 
 impl Version {
     /// Reads the output of `--version`. Anything else, such as a preview version, is unknown.
@@ -1230,26 +1230,26 @@ fn purge(
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::{inventory::collect, proc::tests::none, store::tests::env};
 
-    const A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
-    const B: &str = "bbbbbbbb-0000-4000-8000-000000000002";
-    const C: &str = "cccccccc-0000-4000-8000-000000000003";
-    const D: &str = "dddddddd-0000-4000-8000-000000000004";
+    pub const A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    pub const B: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+    pub const C: &str = "cccccccc-0000-4000-8000-000000000003";
+    pub const D: &str = "dddddddd-0000-4000-8000-000000000004";
     const E: &str = "eeeeeeee-0000-4000-8000-000000000005";
 
-    fn write(path: &Path, text: &str) {
+    pub fn write(path: &Path, text: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     }
 
     /// Both providers in one disposable folder. Every root is a custom one.
-    struct Fixture(tempfile::TempDir);
+    pub struct Fixture(tempfile::TempDir);
 
     impl Fixture {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let fixture = Self(tempfile::tempdir().unwrap());
             for folder in [
                 "codex č 東",
@@ -1270,14 +1270,14 @@ mod tests {
             fixture
         }
 
-        fn path(&self, name: &str) -> PathBuf {
+        pub fn path(&self, name: &str) -> PathBuf {
             let mut parts = name.split('/').filter(|part| !part.is_empty());
             parts
                 .by_ref()
                 .fold(self.0.path().to_path_buf(), |path, part| path.join(part))
         }
 
-        fn home(&self, name: &str) -> PathBuf {
+        pub fn home(&self, name: &str) -> PathBuf {
             self.path(&format!("home č 東/{name}"))
         }
 
@@ -1285,19 +1285,22 @@ mod tests {
             rusqlite::Connection::open(self.path("databases/state_5.sqlite")).unwrap()
         }
 
-        fn collect(&self) -> [ProviderData; 2] {
-            let env = env(&[
+        pub fn env(&self) -> impl Fn(&str) -> Option<std::ffi::OsString> + use<> {
+            env(&[
                 ("CODEX_HOME", &self.path("codex č 東")),
                 ("CODEX_SQLITE_HOME", &self.path("databases")),
                 ("CLAUDE_CONFIG_DIR", &self.home("")),
                 ("TEMP", &self.path("tmp")),
-            ]);
-            collect(&env, none)
+            ])
+        }
+
+        pub fn collect(&self) -> [ProviderData; 2] {
+            collect(&self.env(), none)
         }
 
         /// A session in the files and in the database. `relation` is empty, or what it is `of`
         /// another session.
-        fn codex(&self, id: &str, archived: bool, relation: &str, of: &str) {
+        pub fn codex(&self, id: &str, archived: bool, relation: &str, of: &str) {
             let folder = if archived {
                 "archived_sessions"
             } else {
@@ -1341,12 +1344,12 @@ mod tests {
         }
 
         /// The file of a session that is not archived.
-        fn rollout(&self, id: &str) -> PathBuf {
+        pub fn rollout(&self, id: &str) -> PathBuf {
             let name = format!("rollout-2026-12-13T12-00-00-{id}.jsonl");
             self.path("codex č 東/sessions/2026/12/13").join(name)
         }
 
-        fn claude(&self, project: &str, id: &str) {
+        pub fn claude(&self, project: &str, id: &str) {
             let row = serde_json::json!(
                 {"type": "user", "sessionId": id, "cwd": self.path(project)}
             );
@@ -1355,7 +1358,7 @@ mod tests {
         }
 
         /// A with a subagent and data in every place, and B in the same project.
-        fn claude_project(&self) {
+        pub fn claude_project(&self) {
             self.claude("my app", A);
             self.claude("my app", B);
             let agent = serde_json::json!({"type": "user", "sessionId": A, "agentId": "a1"});
@@ -1374,7 +1377,7 @@ mod tests {
         }
 
         /// What Claude Code prints for `claude_project`, with other items and notes added.
-        fn dry_run(&self, memory: &str, items: &[&str], notes: &str) -> String {
+        pub fn dry_run(&self, memory: &str, items: &[&str], notes: &str) -> String {
             let project = self.path("my app").display().to_string();
             let shown = |name: &str| self.home(name).display().to_string();
             let mut all = vec![
@@ -1408,12 +1411,12 @@ mod tests {
         }
     }
 
-    fn ids(ids: &[&str]) -> Vec<String> {
+    pub fn ids(ids: &[&str]) -> Vec<String> {
         ids.iter().map(|id| id.to_string()).collect()
     }
 
     /// A plan with the tested version and the real check of the disk.
-    fn tested(data: &ProviderData, request: Request) -> Plan {
+    pub fn tested(data: &ProviderData, request: Request) -> Plan {
         let version = match data.provider {
             Provider::Claude => TESTED_CLAUDE,
             Provider::Codex => TESTED_CODEX,

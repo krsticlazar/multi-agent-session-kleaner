@@ -1,4 +1,41 @@
 mod common;
+// MASKL has no library, so the executor's tests compile its modules again.
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../src/claude.rs"]
+mod claude;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../src/codex.rs"]
+mod codex;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../src/execute.rs"]
+mod execute;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../src/inventory.rs"]
+mod inventory;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../src/model.rs"]
+mod model;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../src/plan.rs"]
+mod plan;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../src/proc.rs"]
+mod proc;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../src/run.rs"]
+mod run;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../src/store.rs"]
+mod store;
 
 use common::{Entry, Guard, Sandbox, diff, snapshot};
 use std::{env, fs, path::PathBuf};

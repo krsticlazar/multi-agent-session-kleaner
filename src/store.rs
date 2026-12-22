@@ -2,10 +2,12 @@
 
 use crate::model::{Origin, Root, RootKind, RootState};
 use std::{
+    collections::HashMap,
     ffi::OsString,
     fs::{self, File, Metadata},
     io::{self, BufRead, Read},
     path::{Component, Path, PathBuf},
+    time::SystemTime,
 };
 
 /// `NotFound` means missing. Every other error, including one for a link, means unreadable.
@@ -147,6 +149,30 @@ pub fn read_lines(
     Ok(())
 }
 
+/// What was read from each file, with the size and time that the file had.
+pub type Memo<T> = HashMap<PathBuf, (u64, SystemTime, T)>;
+
+/// Reads a file only if its size or time is new. Without a time it is always read.
+pub fn remembered<T: Clone>(
+    memo: &mut Memo<T>,
+    path: &Path,
+    size: u64,
+    modified: Option<SystemTime>,
+    read: impl FnOnce() -> T,
+) -> T {
+    if let Some((known_size, known_time, value)) = memo.get(path)
+        && *known_size == size
+        && Some(*known_time) == modified
+    {
+        return value.clone();
+    }
+    let value = read();
+    if let Some(modified) = modified {
+        memo.insert(path.into(), (size, modified, value.clone()));
+    }
+    value
+}
+
 /// Looks up one environment variable. Passed in, so tests never see the real profile.
 pub type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 
@@ -286,6 +312,21 @@ pub mod tests {
         })
         .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn a_file_is_read_again_only_after_a_change() {
+        let mut memo = Memo::new();
+        let mut read = |size, seconds: Option<u64>, value: &str| {
+            let time = seconds.map(|s| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s));
+            remembered(&mut memo, Path::new("a"), size, time, || value.to_owned())
+        };
+        assert_eq!(read(1, Some(1), "first"), "first");
+        assert_eq!(read(1, Some(1), "unused"), "first");
+        assert_eq!(read(2, Some(1), "size"), "size");
+        assert_eq!(read(2, Some(2), "time"), "time");
+        assert_eq!(read(2, None, "no time"), "no time");
+        assert_eq!(read(2, Some(2), "unused"), "time");
     }
 
     #[test]

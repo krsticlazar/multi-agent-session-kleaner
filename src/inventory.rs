@@ -2,9 +2,9 @@
 
 use crate::{
     claude, codex,
-    model::{Kept, Project, Provider, Root, RootKind, Session, SubagentLink},
-    proc::{self, Processes},
-    store::Env,
+    model::{Inventory, Kept, Project, Provider, Root, RootKind, Session, SubagentLink},
+    proc::{self, LiveRecord, Processes},
+    store::{Env, Memo},
 };
 use std::{collections::BTreeMap, fs, io, path::Path};
 
@@ -21,38 +21,89 @@ pub struct ProviderData {
     pub notes: Vec<&'static str>,
 }
 
+/// The content of session files that do not change between two inventories. Reading them, above all
+/// whole Claude Code transcripts, is most of the work.
+#[derive(Default)]
+pub struct Cache {
+    codex: Memo<codex::Header>,
+    claude: Memo<claude::Transcript>,
+}
+
 /// `processes` is called after the live records are read, see `Processes::set_claude_states`.
 pub fn collect(env: Env, processes: impl FnOnce() -> Processes) -> [ProviderData; 2] {
-    let codex_roots = codex::roots(env);
-    let claude_roots = claude::roots(env);
-    let codex = codex::inventory(&codex_roots);
-    let claude = claude::inventory(env, &claude_roots);
-    let records = home(&claude_roots, RootKind::ClaudeHome).map(proc::live_records);
+    let mut cache = Cache::default();
+    let found = [Provider::Codex, Provider::Claude].map(|p| Found::read(env, p, &mut cache));
     let processes = processes();
+    found.map(|found| found.finish(&processes))
+}
 
-    [
-        (
-            Provider::Codex,
-            codex_roots,
-            codex.inventory,
-            codex.side_chats,
-            codex.state,
-        ),
-        (
-            Provider::Claude,
-            claude_roots,
-            claude,
-            Vec::new(),
-            codex::State::default(),
-        ),
-    ]
-    .map(|(provider, roots, mut inventory, side_chats, state)| {
+/// The same for one provider. Everything but unchanged session files is read again.
+pub fn collect_one(
+    env: Env,
+    provider: Provider,
+    cache: &mut Cache,
+    processes: impl FnOnce() -> Processes,
+) -> ProviderData {
+    let found = Found::read(env, provider, cache);
+    found.finish(&processes())
+}
+
+/// An inventory without the running state.
+struct Found {
+    provider: Provider,
+    roots: Vec<Root>,
+    inventory: Inventory,
+    side_chats: Vec<String>,
+    state: codex::State,
+    records: Vec<LiveRecord>,
+}
+
+impl Found {
+    fn read(env: Env, provider: Provider, cache: &mut Cache) -> Self {
+        match provider {
+            Provider::Codex => {
+                let roots = codex::roots(env);
+                let found = codex::inventory(&roots, &mut cache.codex);
+                Self {
+                    provider,
+                    roots,
+                    inventory: found.inventory,
+                    side_chats: found.side_chats,
+                    state: found.state,
+                    records: Vec::new(),
+                }
+            }
+            Provider::Claude => {
+                let roots = claude::roots(env);
+                let inventory = claude::inventory(env, &roots, &mut cache.claude);
+                let records = home(&roots, RootKind::ClaudeHome).map(proc::live_records);
+                Self {
+                    provider,
+                    roots,
+                    inventory,
+                    side_chats: Vec::new(),
+                    state: codex::State::default(),
+                    records: records.unwrap_or_default(),
+                }
+            }
+        }
+    }
+
+    fn finish(self, processes: &Processes) -> ProviderData {
+        let Self {
+            provider,
+            roots,
+            mut inventory,
+            side_chats,
+            state,
+            records,
+        } = self;
         match provider {
             Provider::Codex => {
                 processes.set_codex_states(home(&roots, RootKind::CodexHome), &mut inventory);
             }
             Provider::Claude => {
-                processes.set_claude_states(records.as_deref().unwrap_or_default(), &mut inventory);
+                processes.set_claude_states(&records, &mut inventory);
             }
         }
         if let Some(reason) = processes.desktop_app(provider) {
@@ -75,7 +126,7 @@ pub fn collect(env: Env, processes: impl FnOnce() -> Processes) -> [ProviderData
             unassigned: inventory.unassigned,
             notes: inventory.notes,
         }
-    })
+    }
 }
 
 fn home(roots: &[Root], kind: RootKind) -> Option<&Path> {

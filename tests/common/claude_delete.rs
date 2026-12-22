@@ -1,6 +1,10 @@
 //! Deletes one Claude Code session by hand and proves that nothing else changes.
 
-use super::{Entry, Sandbox, Snapshot, contains, diff, link, mock, process, refused, snapshot};
+use super::{
+    Entry, Sandbox, Snapshot, contains, diff,
+    executor::{self, Mode},
+    link, mock, process, refused, snapshot,
+};
 use std::{
     fs,
     hash::{BuildHasher, RandomState},
@@ -496,11 +500,18 @@ fn assert_answered(output: &process::RunOutput) {
     assert!(String::from_utf8_lossy(&output.stdout).contains("Hello from mock."));
 }
 
-#[test]
-#[ignore]
-fn claude_single_session_delete() {
+/// Sessions A and B with tool calls in one project, and C in another with a similar name.
+struct Trio {
+    mock: mock::Mock,
+    bodies: Arc<Mutex<Vec<String>>>,
+    sessions: Vec<Session>,
+    /// The project folder and the marker of each session.
+    places: [(PathBuf, String); 3],
+    files: Snapshot,
+}
+
+fn trio(sandbox: &Sandbox) -> Trio {
     crate::version("claude");
-    let sandbox = Sandbox::new().unwrap();
     let root = sandbox.root();
     let shared = root.join("project").join("my_app");
     let similar = root.join("project").join("my-app");
@@ -523,7 +534,7 @@ fn claude_single_session_delete() {
         let steps = if word.is_empty() {
             Vec::new()
         } else {
-            script(&sandbox, folder, label, word, &marker)
+            script(sandbox, folder, label, word, &marker)
         };
         (label, folder, marker, steps)
     });
@@ -534,11 +545,10 @@ fn claude_single_session_delete() {
     );
     let url = mock.url();
 
-    // 1. Create the sessions.
     let mut files = snapshot(root).unwrap();
     let mut sessions = Vec::new();
     for (label, folder, marker, _) in &plan {
-        let output = claude(&sandbox, folder, &url, &[], &main_prompt(marker));
+        let output = claude(sandbox, folder, &url, &[], &main_prompt(marker));
         assert_answered(&output);
         let after = snapshot(root).unwrap();
         print_diff(&format!("session {label}"), &files, &after);
@@ -546,16 +556,85 @@ fn claude_single_session_delete() {
         files = after;
     }
     println!("\nmock requests: {:?}", mock.requests());
-    crate::assert_isolated(&sandbox, &files, &[]);
+    crate::assert_isolated(sandbox, &files, &[]);
+    Trio {
+        mock,
+        bodies,
+        sessions,
+        places: plan.map(|(_, folder, marker, _)| (folder.clone(), marker)),
+        files,
+    }
+}
+
+#[test]
+#[ignore]
+fn claude_executor_deletes_one_session() {
+    let sandbox = Sandbox::new().unwrap();
+    let Trio {
+        mock,
+        bodies,
+        sessions,
+        places,
+        files,
+    } = trio(&sandbox);
     let [a, b, c] = sessions.as_slice() else {
         unreachable!()
     };
-    let marker_a = &plan[0].2;
+    let owned = owned_paths(a, [b, c], &files);
+    assert_produced(a, &files, &owned);
+    let url = mock.url();
+    let env = crate::claude_env(&url);
+    let answer = executor::run(&sandbox, "claude", &[&a.id], Mode::Execute, &env);
+    let after = snapshot(sandbox.root()).unwrap();
+    print_diff("executor", &files, &after);
+    answer.assert_deleted(1);
+    let result = diff(&files, &after);
+    assert_eq!(result.removed, owned);
+    assert_eq!(result.added, Vec::<PathBuf>::new());
+    assert_eq!(result.changed, Vec::<PathBuf>::new());
+
+    let marker_a = &places[0].1;
+    for (session, (folder, marker)) in [(b, &places[1]), (c, &places[2]), (a, &places[0])] {
+        bodies.lock().unwrap().clear();
+        let resume = ["--resume", session.id.as_str()];
+        let output = claude(&sandbox, folder, &url, &resume, "Continue.");
+        let sent = bodies.lock().unwrap();
+        assert!(!sent.iter().any(|body| body.contains(marker_a.as_str())));
+        if session.id == a.id {
+            assert!(!output.status.success(), "the deleted session resumed");
+        } else {
+            assert_answered(&output);
+            assert!(sent.iter().any(|body| body.contains(&main_prompt(marker))));
+        }
+    }
+    let files = snapshot(sandbox.root()).unwrap();
+    crate::assert_isolated(&sandbox, &files, &[&a.id]);
+}
+
+#[test]
+#[ignore]
+fn claude_single_session_delete() {
+    // 1. Create the sessions.
+    let sandbox = Sandbox::new().unwrap();
+    let root = sandbox.root();
+    let Trio {
+        mock,
+        bodies,
+        sessions,
+        places,
+        mut files,
+    } = trio(&sandbox);
+    let url = mock.url();
+    let shared = &places[0].0;
+    let [a, b, c] = sessions.as_slice() else {
+        unreachable!()
+    };
+    let marker_a = &places[0].1;
     let transcript_a = a.transcript();
 
     // 2. Resume A, which makes it the most recently used session.
     bodies.lock().unwrap().clear();
-    let output = claude(&sandbox, &shared, &url, &["--resume", &a.id], "Continue.");
+    let output = claude(&sandbox, shared, &url, &["--resume", &a.id], "Continue.");
     assert_answered(&output);
     assert!(
         bodies
@@ -663,7 +742,7 @@ fn claude_single_session_delete() {
 
     // 6. B and C still resume, and A does not.
     let mut before = deleted;
-    for (session, (_, folder, marker, _)) in [(b, &plan[1]), (c, &plan[2]), (a, &plan[0])] {
+    for (session, (folder, marker)) in [(b, &places[1]), (c, &places[2]), (a, &places[0])] {
         bodies.lock().unwrap().clear();
         let output = claude(
             &sandbox,

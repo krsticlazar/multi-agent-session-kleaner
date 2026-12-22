@@ -1,4 +1,6 @@
-use super::{Entry, FOLDERS, Sandbox, contains, home_mention, refused, resolve, snapshot};
+use super::{
+    Entry, FOLDERS, Sandbox, contains, executor, home_mention, refused, resolve, snapshot,
+};
 use std::{
     env,
     fs::{self, File},
@@ -378,6 +380,8 @@ fn prepare(
     // MASKL's dump can run while a provider holds files open. Its output is filtered by UUID
     // by the calling test, and isolation is checked after the provider exits.
     let dump = name == "maskl" && args == ["--dump"] && !terminal;
+    // This test binary again. It starts providers, so it is checked like one.
+    let own = name == "maskl-executor" && !terminal;
     let provider = !["cmd", "powershell"].contains(&name) && !dump;
     let home = PathBuf::from(env::var_os("USERPROFILE").ok_or_else(refused)?);
     if provider || dump {
@@ -392,6 +396,8 @@ fn prepare(
     }
     let mut executable = if dump {
         PathBuf::from(env!("CARGO_BIN_EXE_maskl"))
+    } else if own {
+        env::current_exe()?
     } else {
         program(name, &dirs, &forbidden)?
     };
@@ -424,6 +430,10 @@ fn prepare(
         .env("HTTPS_PROXY", "http://127.0.0.1:1")
         .env("NO_PROXY", "127.0.0.1,localhost");
     command.envs(extra.iter().copied());
+    if own {
+        let request = sandbox.root().join(executor::REQUEST_FILE);
+        command.env(executor::REQUEST, request);
+    }
     Ok((command, provider.then_some(home)))
 }
 

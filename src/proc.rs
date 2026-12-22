@@ -279,6 +279,10 @@ pub mod tests {
         running([process(CLAUDE_APP, &["Claude"])])
     }
 
+    pub fn claude_terminal() -> Processes {
+        running([process(CLI, &["claude"])])
+    }
+
     fn process(exe: &str, args: &[&str]) -> Process {
         let name = exe.rsplit('\\').next().unwrap().to_lowercase();
         Process {

@@ -3,7 +3,9 @@
 use super::{
     Entry, Sandbox, Snapshot,
     claude_delete::{inside, is_session_id, mentions, print_diff, print_list},
-    diff, mock, process, snapshot,
+    diff,
+    executor::{self, Answer, Mode},
+    mock, process, snapshot,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,8 +24,7 @@ use std::{
 type Row =
     unsafe extern "system" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int;
 
-// Windows ships SQLite, so the tests need no extra crate.
-#[link(name = "winsqlite3", kind = "raw-dylib")]
+// From the SQLite that MASKL's modules bring into this program. Windows' own would clash with it.
 unsafe extern "system" {
     fn sqlite3_open_v2(
         name: *const c_char,
@@ -762,6 +763,27 @@ impl Lab {
         self.follow_leftovers(affected, &after);
     }
 
+    /// Lets MASKL plan the deletion of these sessions and, depending on `mode`, carry it out.
+    fn executor(&self, mode: Mode, sessions: &[usize]) -> Answer {
+        let ids: Vec<_> = sessions
+            .iter()
+            .map(|&n| self.sessions[n].id.as_str())
+            .collect();
+        executor::run(&self.sandbox, "codex", &ids, mode, &[])
+    }
+
+    /// Selects `sessions` in MASKL and requires exactly `affected` to be gone.
+    fn execute(&self, sessions: &[usize], affected: &[usize]) {
+        let before = self.state();
+        let answer = self.executor(Mode::Execute, sessions);
+        let after = self.state();
+        self.report("delete", affected, &before, &after);
+        answer.assert_deleted(sessions.len());
+        for &n in affected {
+            self.assert_gone(n, &before, &after);
+        }
+    }
+
     fn resume(&self, n: usize, prompt: &str) -> process::RunOutput {
         let session = &self.sessions[n];
         self.bodies.lock().unwrap().clear();
@@ -965,9 +987,8 @@ fn delegate_spawns_then_waits() {
     assert!(delegate(&format!("{spawned} call_wait_Session")).is_none());
 }
 
-#[test]
-#[ignore]
-fn codex_delete_with_nested_subagents() {
+/// P with a child and a grandchild (0 to 2), then B (3), which has relatives of its own.
+fn nested() -> Lab {
     let mut lab = Lab::new(|_| "agents.max_depth = 2\n".to_owned(), delegate);
     let threads = lab.create("P", "one", &[]);
     let Session { marker, folder, .. } = &lab.sessions[0];
@@ -1000,6 +1021,100 @@ fn codex_delete_with_nested_subagents() {
         .flat_map(|(_, rows)| rows.clone())
         .collect::<Vec<_>>();
     print_list("spawn edges of P", edges);
+    lab
+}
+
+#[test]
+#[ignore]
+fn codex_executor_deletes_one_and_many() {
+    let mut lab = Lab::trio(|_| String::new());
+    lab.create("D", "two", &[]);
+    lab.execute(&[A], &[A]);
+    lab.execute(&[B, 3], &[B, 3]);
+    lab.assert_resumes(C);
+    lab.finish();
+}
+
+#[test]
+#[ignore]
+fn codex_executor_deletes_nested_subagents() {
+    let lab = nested();
+    lab.execute(&[0], &[0, 1, 2]);
+    lab.assert_resumes(3);
+    lab.finish();
+}
+
+/// The preview is blocked if the path in Codex's database does not match the session file.
+#[test]
+#[ignore]
+fn codex_executor_deletes_an_archived_session() {
+    let lab = Lab::trio(|_| String::new());
+    for command in ["archive", "unarchive", "archive"] {
+        let (output, _, _) = lab.step(command, &[A]);
+        assert!(output.status.success());
+        let answer = lab.executor(Mode::Preview, &[A]);
+        assert!(answer.blocked.is_empty(), "after {command}: {answer:?}");
+    }
+    lab.execute(&[A], &[A]);
+    lab.assert_resumes(B);
+    lab.assert_resumes(C);
+    lab.finish();
+}
+
+/// A is closed in the preview and open when its turn comes.
+#[test]
+#[ignore]
+fn codex_executor_skips_a_locked_session() {
+    let held = Arc::new(AtomicBool::new(false));
+    let holding = Arc::clone(&held);
+    let mut lab = Lab::new(
+        |_| String::new(),
+        move |body| {
+            if body.contains("Hold the session.") && !holding.swap(true, Ordering::Relaxed) {
+                thread::sleep(Duration::from_secs(40));
+            }
+            None
+        },
+    );
+    lab.create("A", "one", &[]);
+    lab.create("B", "one", &[]);
+    lab.isolated();
+    let before = lab.state();
+    let answer = thread::scope(|scope| {
+        let pause = || thread::sleep(Duration::from_millis(50));
+        let executor = scope.spawn(|| lab.executor(Mode::Wait, &[A, B]));
+        while !executor::is_planned(&lab.sandbox) {
+            assert!(!executor.is_finished(), "the executor made no plan");
+            pause();
+        }
+        let run = scope.spawn(|| lab.resume(A, "Hold the session."));
+        while !held.load(Ordering::Relaxed) {
+            assert!(!run.is_finished(), "the session never reached the mock");
+            pause();
+        }
+        executor::go(&lab.sandbox);
+        assert_answered(&run.join().unwrap());
+        executor.join().unwrap()
+    });
+    let after = lab.state();
+    lab.show("delete", &[B], &before, &after);
+    let [[_, first, reason], [_, second, _]] = answer.results.as_slice() else {
+        panic!("expected two results: {answer:?}");
+    };
+    assert_eq!([first, second], ["Skipped", "Deleted"], "{answer:?}");
+    assert!(reason.contains("it is open"), "{reason}");
+    assert!(!rollouts(&after.files, &lab.sessions[A].id).is_empty());
+    lab.assert_gone(B, &before, &after);
+    lab.assert_resumes(A);
+    // Closed again, it can go.
+    lab.execute(&[A], &[A]);
+    lab.finish();
+}
+
+#[test]
+#[ignore]
+fn codex_delete_with_nested_subagents() {
+    let lab = nested();
     lab.delete(&[0, 1, 2]);
     lab.assert_resumes(3);
     lab.finish();

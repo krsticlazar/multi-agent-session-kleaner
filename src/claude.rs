@@ -4,7 +4,7 @@ use crate::{
         Inventory, Kept, Origin, OwnedFile, Provider, Root, RootKind, RootState, Session,
         SubagentLink, is_session_id,
     },
-    store::{self, Env},
+    store::{self, Env, Memo},
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -13,6 +13,7 @@ use std::{
     fs::{self, Metadata},
     io::{self, BufReader},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 /// The Claude home first, then its temp folder.
@@ -84,7 +85,7 @@ const NOT_PROVEN: &str = "it is not proven that this belongs to the session alon
 
 /// Lists the sessions in the Claude home, their subagents and the files that they own. A file
 /// counts as owned only where tests showed that Claude Code keeps data of exactly that session.
-pub fn inventory(env: Env, roots: &[Root]) -> Inventory {
+pub fn inventory(env: Env, roots: &[Root], transcripts: &mut Memo<Transcript>) -> Inventory {
     let mut out = Inventory::default();
     let mut block_all = Vec::<String>::new();
     for root in roots
@@ -110,6 +111,7 @@ pub fn inventory(env: Env, roots: &[Root]) -> Inventory {
             .push("debug logs may be in another folder, which is not listed");
     }
 
+    let mut reader = Reader { home, transcripts };
     let mut by_id = HashMap::new();
     let mut families = Vec::new();
     // Entries outside the proven places. They are kept.
@@ -132,7 +134,7 @@ pub fn inventory(env: Env, roots: &[Root]) -> Inventory {
         }
         match list(&project.path) {
             Ok(entries) => scan_project(
-                home,
+                &mut reader,
                 &project.name,
                 entries,
                 &mut out,
@@ -231,7 +233,7 @@ pub fn inventory(env: Env, roots: &[Root]) -> Inventory {
 
 /// Adds the sessions of one folder below `projects`. Similar project paths can share it.
 fn scan_project(
-    home: &Path,
+    reader: &mut Reader,
     folder: &str,
     entries: Vec<Entry>,
     out: &mut Inventory,
@@ -245,7 +247,14 @@ fn scan_project(
     let mut here = HashMap::new();
     for entry in transcripts {
         let id = entry.transcript_id().unwrap_or_default().to_owned();
-        let transcript = Transcript::read(home, &entry.path, &id, None);
+        let metadata = entry.metadata.as_ref().ok();
+        let transcript = reader.read(
+            &entry.path,
+            metadata.map_or(0, Metadata::len),
+            metadata.and_then(|metadata| metadata.modified().ok()),
+            &id,
+            None,
+        );
         let mut session = Session::new(Provider::Claude, id.clone());
         session.name = transcript.name;
         session.blocked = transcript.blocked;
@@ -272,7 +281,7 @@ fn scan_project(
             continue;
         };
         own(&mut out.sessions[parent], &entry, true);
-        for child in take_subagents(home, &mut out.sessions[parent], &entry.path) {
+        for child in take_subagents(reader, &mut out.sessions[parent], &entry.path) {
             if !child.blocked.is_empty() {
                 block(
                     &mut out.sessions[parent],
@@ -290,7 +299,7 @@ fn scan_project(
 }
 
 /// Moves the subagents' files out of the session, so that each file is counted once.
-fn take_subagents(home: &Path, session: &mut Session, folder: &Path) -> Vec<Session> {
+fn take_subagents(reader: &mut Reader, session: &mut Session, folder: &Path) -> Vec<Session> {
     let folder = folder.join("subagents");
     let agent_id = |file: &OwnedFile| {
         let name = file.path.file_name()?.to_str()?;
@@ -306,12 +315,13 @@ fn take_subagents(home: &Path, session: &mut Session, folder: &Path) -> Vec<Sess
         .into_iter()
         .map(|file| {
             let id = agent_id(&file).unwrap_or_default();
-            let transcript = Transcript::read(home, &file.path, &session.id, Some(&id));
+            let transcript =
+                reader.read(&file.path, file.size, file.modified, &session.id, Some(&id));
             let meta = file.path.with_extension("meta.json");
             // Two sessions can have a subagent with the same `agentId`.
             let id = format!("{}/{id}", session.id);
             let mut child = Session::new(Provider::Claude, id);
-            child.name = transcript.name.or_else(|| description(home, &meta));
+            child.name = transcript.name.or_else(|| description(reader.home, &meta));
             // It is listed with its session, even if it worked in another folder.
             child.cwd = session.cwd.clone();
             child.blocked = transcript.blocked;
@@ -437,12 +447,31 @@ struct Row {
     ai_title: Option<String>,
 }
 
-#[derive(Default)]
-struct Transcript {
+#[derive(Clone, Default)]
+pub struct Transcript {
     name: Option<String>,
     /// Every different working folder, in order.
     cwds: Vec<PathBuf>,
     blocked: Vec<String>,
+}
+
+struct Reader<'a> {
+    home: &'a Path,
+    transcripts: &'a mut Memo<Transcript>,
+}
+
+impl Reader<'_> {
+    fn read(
+        &mut self,
+        path: &Path,
+        size: u64,
+        modified: Option<SystemTime>,
+        id: &str,
+        agent: Option<&str>,
+    ) -> Transcript {
+        let read = || Transcript::read(self.home, path, id, agent);
+        store::remembered(self.transcripts, path, size, modified, read)
+    }
 }
 
 impl Transcript {
@@ -797,7 +826,7 @@ mod tests {
                 ("CLAUDE_CONFIG_DIR", &self.path("home")),
                 ("TEMP", self.0.path()),
             ]);
-            let inventory = inventory(&env, &roots(&env));
+            let inventory = inventory(&env, &roots(&env), &mut Memo::new());
             let places = [
                 "claude",
                 "home/projects",
@@ -1097,7 +1126,7 @@ mod tests {
         let home = fixture.path("home");
         let notes = |vars: &[(&str, &Path)]| {
             let env = env(vars);
-            inventory(&env, &roots(&env)).notes
+            inventory(&env, &roots(&env), &mut Memo::new()).notes
         };
         let base: (&str, &Path) = ("CLAUDE_CONFIG_DIR", &home);
         let temp: (&str, &Path) = ("TEMP", fixture.0.path());
@@ -1142,7 +1171,7 @@ mod tests {
         ]);
         // S-1-1-0 is Everyone; RD denies only listing this disposable folder.
         icacls(&hidden, ["/deny", "*S-1-1-0:(RD)"]);
-        let denied = inventory(&env, &roots(&env));
+        let denied = inventory(&env, &roots(&env), &mut Memo::new());
         icacls(&hidden, ["/remove:d", "*S-1-1-0"]);
         assert_eq!(
             find(&denied, A).blocked,

@@ -4,9 +4,9 @@ use crate::{
         Inventory, Kept, Origin, OwnedFile, Provider, Root, RootKind, RootState, Session,
         SubagentLink, is_session_id,
     },
-    store::{self, Env},
+    store::{self, Env, Memo},
 };
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, Transaction, params_from_iter};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -173,14 +173,14 @@ pub struct Found {
 }
 
 /// Lists the sessions below the given `roots`.
-pub fn inventory(roots: &[Root]) -> Found {
+pub fn inventory(roots: &[Root], headers: &mut Memo<Header>) -> Found {
     let mut found = Found::default();
     match roots
         .iter()
         .find(|root| root.kind == RootKind::CodexHome)
         .and_then(Root::ready)
     {
-        Some(home) => read_rollouts(home, &mut found),
+        Some(home) => read_rollouts(home, &mut found, headers),
         None => found
             .inventory
             .notes
@@ -238,7 +238,7 @@ fn add_without_files(found: &mut Found) {
     }
 }
 
-fn read_rollouts(home: &Path, found: &mut Found) {
+fn read_rollouts(home: &Path, found: &mut Found, headers: &mut Memo<Header>) {
     let inventory = &mut found.inventory;
     let names = names(home).unwrap_or_else(|_| {
         inventory.notes.push("session_index.jsonl cannot be read");
@@ -270,7 +270,10 @@ fn read_rollouts(home: &Path, found: &mut Found) {
             });
             continue;
         };
-        let header = read_header(home, &file.path);
+        let header = store::remembered(headers, &file.path, file.size, file.modified, || {
+            Header(read_header(home, &file.path))
+        })
+        .0;
         let id = header.as_ref().map_or(name_id, |header| &header.id);
         if id != name_id {
             mismatched.extend([id.to_owned(), name_id.to_owned()]);
@@ -377,7 +380,12 @@ pub fn thread_id(name: &str) -> Option<&str> {
     (is_session_id(id) && is_session_id(file_id)).then_some(id)
 }
 
-struct Header {
+/// The first record of a session file, or why it cannot be used.
+#[derive(Clone)]
+pub struct Header(Result<Fields, &'static str>);
+
+#[derive(Clone)]
+struct Fields {
     id: String,
     cwd: Option<PathBuf>,
     nickname: Option<String>,
@@ -387,7 +395,7 @@ struct Header {
 }
 
 /// Only the first record describes the file: a fork repeats the header of its source after it.
-fn read_header(home: &Path, path: &Path) -> Result<Header, &'static str> {
+fn read_header(home: &Path, path: &Path) -> Result<Fields, &'static str> {
     const UNREADABLE: &str = "the first record of a session file cannot be read";
     let file = store::open(home, path).map_err(|_| UNREADABLE)?;
     let reader: Box<dyn Read> = if path.extension().is_some_and(|extension| extension == "zst") {
@@ -404,7 +412,7 @@ fn read_header(home: &Path, path: &Path) -> Result<Header, &'static str> {
     first.ok_or("a session file is empty")?.ok_or(UNREADABLE)
 }
 
-fn parse_header(line: &str) -> Option<Header> {
+fn parse_header(line: &str) -> Option<Fields> {
     let row: Value = serde_json::from_str(line).ok()?;
     if row["type"] != "session_meta" {
         return None;
@@ -444,7 +452,7 @@ fn parse_header(line: &str) -> Option<Header> {
     let nickname = payload["agent_nickname"]
         .as_str()
         .or(spawn["agent_nickname"].as_str());
-    Some(Header {
+    Some(Fields {
         id: id(&payload["id"])??,
         cwd: payload["cwd"].as_str().map(PathBuf::from),
         nickname: nickname.map(str::to_owned),
@@ -478,8 +486,8 @@ fn names(home: &Path) -> io::Result<HashMap<String, String>> {
 /// The version of Codex's state database that MASKL was tested with.
 const STATE_VERSION: u32 = 5;
 
-fn read_databases(roots: &[Root], found: &mut Found) {
-    let notes = &mut found.inventory.notes;
+/// The folders that can hold databases, each once. A note for every one that cannot be read.
+fn database_folders<'a>(roots: &'a [Root], notes: &mut Vec<&'static str>) -> Vec<&'a PathBuf> {
     let mut folders: Vec<&PathBuf> = Vec::new();
     for root in roots.iter().filter(|r| r.kind == RootKind::CodexSqlite) {
         match &root.state {
@@ -497,8 +505,13 @@ fn read_databases(roots: &[Root], found: &mut Found) {
             }
         }
     }
+    folders
+}
+
+fn read_databases(roots: &[Root], found: &mut Found) {
+    let notes = &mut found.inventory.notes;
     let mut any = false;
-    for folder in folders {
+    for folder in database_folders(roots, notes) {
         let Ok(entries) = fs::read_dir(folder).and_then(Iterator::collect::<io::Result<Vec<_>>>)
         else {
             notes.push("a folder with Codex databases is unknown or cannot be read");
@@ -539,12 +552,99 @@ fn read_databases(roots: &[Root], found: &mut Found) {
     }
 }
 
+/// What the databases say now, or why that is not certain.
+pub fn state(roots: &[Root]) -> Result<State, &'static str> {
+    let mut found = Found::default();
+    read_databases(roots, &mut found);
+    match found.inventory.notes.first() {
+        Some(reason) => Err(reason),
+        None => Ok(found.state),
+    }
+}
+
+/// Rows of one session in one table.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Rows {
+    pub database: PathBuf,
+    pub table: String,
+    pub count: i64,
+}
+
+/// Every row with the session's ID in any column, in all databases of all folders.
+pub fn rows(roots: &[Root], id: &str) -> Result<Vec<Rows>, String> {
+    let mut notes = Vec::new();
+    let folders = database_folders(roots, &mut notes);
+    if let Some(reason) = notes.first() {
+        return Err(reason.to_string());
+    }
+    let mut rows = Vec::new();
+    for folder in folders {
+        let entries = fs::read_dir(folder).and_then(Iterator::collect::<io::Result<Vec<_>>>);
+        for entry in entries.map_err(|error| format!("{}: {error}", folder.display()))? {
+            let path = entry.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "sqlite")
+            {
+                let found = read_database(folder, &path, |transaction| count(transaction, id))
+                    .map_err(|_| format!("{} cannot be read", path.display()))?;
+                rows.extend(found.into_iter().map(|(table, count)| Rows {
+                    database: path.clone(),
+                    table,
+                    count,
+                }));
+            }
+        }
+    }
+    Ok(rows)
+}
+
+fn count(transaction: &Transaction, id: &str) -> rusqlite::Result<Vec<(String, i64)>> {
+    let names = |sql: &str, table: &[&str]| {
+        transaction
+            .prepare(sql)?
+            .query_map(params_from_iter(table), |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()
+    };
+    let quoted = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
+    let mut found = Vec::new();
+    for table in names(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        &[],
+    )? {
+        // SQLite knows the length without loading the text, so long texts are not read.
+        let matches: Vec<_> = names("SELECT name FROM pragma_table_info(?1)", &[&table])?
+            .iter()
+            .map(|column| quoted(column))
+            .map(|column| format!("(octet_length({column}) = octet_length(?1) AND {column} = ?1)"))
+            .collect();
+        let sql = format!(
+            "SELECT count(*) FROM {} WHERE {}",
+            quoted(&table),
+            matches.join(" OR ")
+        );
+        let count = transaction.query_row(&sql, [id], |row| row.get(0))?;
+        if count > 0 {
+            found.push((table, count));
+        }
+    }
+    Ok(found)
+}
+
 fn read_state(folder: &Path, path: &Path) -> Result<State, &'static str> {
+    read_database(folder, path, query_state)
+}
+
+fn read_database<T>(
+    folder: &Path,
+    path: &Path,
+    query: impl Fn(&Transaction) -> rusqlite::Result<T>,
+) -> Result<T, &'static str> {
     let mut result = Err("the Codex state database is changing");
     // Codex can start or stop between the check and the read.
     for _ in 0..3 {
         let before = DatabaseFiles::check(folder, path)?;
-        let state = query_state(path, before.wal);
+        let state = query_database(path, before.wal, &query);
         let after = DatabaseFiles::check(folder, path)?;
         // With a WAL, SQLite itself gives one consistent view.
         if before.wal || before == after {
@@ -595,7 +695,11 @@ impl DatabaseFiles {
 // shortcut: if Codex closes the database right after `DatabaseFiles::check`, SQLite can leave these
 // two files behind, empty and harmless, and no content changes; read a copy in memory if that ever
 // matters.
-fn query_state(path: &Path, wal: bool) -> Result<State, &'static str> {
+fn query_database<T>(
+    path: &Path,
+    wal: bool,
+    query: impl Fn(&Transaction) -> rusqlite::Result<T>,
+) -> Result<T, &'static str> {
     let mode = if wal { "readonly_shm=1" } else { "immutable=1" };
     let uri = database_uri(path, mode).ok_or("the Codex state database has an unusual path")?;
     let read = || {
@@ -603,33 +707,8 @@ fn query_state(path: &Path, wal: bool) -> Result<State, &'static str> {
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let mut connection = Connection::open_with_flags(uri, flags)?;
-        // One transaction, so both tables come from the same moment.
-        let transaction = connection.transaction()?;
-        // A missing table or column is an error here.
-        let threads = transaction
-            .prepare(
-                "SELECT id, rollout_path, cwd, archived, attached_thread_parent_id FROM threads",
-            )?
-            .query_map([], |row| {
-                Ok(Thread {
-                    id: row.get(0)?,
-                    rollout_path: row.get::<_, String>(1)?.into(),
-                    cwd: row.get::<_, String>(2)?.into(),
-                    archived: row.get(3)?,
-                    attached_to: row.get(4)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        let links = transaction
-            .prepare("SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges")?
-            .query_map([], |row| {
-                Ok(SubagentLink {
-                    parent_id: row.get(0)?,
-                    child_id: row.get(1)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(State { threads, links })
+        // One transaction, so all tables come from the same moment.
+        query(&connection.transaction()?)
     };
     read().map_err(|error: rusqlite::Error| match error.sqlite_error_code() {
         // SQLite's general error: here, a table or column that does not exist.
@@ -638,6 +717,32 @@ fn query_state(path: &Path, wal: bool) -> Result<State, &'static str> {
         }
         Some(_) => "the Codex state database cannot be read",
     })
+}
+
+fn query_state(transaction: &Transaction) -> rusqlite::Result<State> {
+    // A missing table or column is an error here.
+    let threads = transaction
+        .prepare("SELECT id, rollout_path, cwd, archived, attached_thread_parent_id FROM threads")?
+        .query_map([], |row| {
+            Ok(Thread {
+                id: row.get(0)?,
+                rollout_path: row.get::<_, String>(1)?.into(),
+                cwd: row.get::<_, String>(2)?.into(),
+                archived: row.get(3)?,
+                attached_to: row.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let links = transaction
+        .prepare("SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges")?
+        .query_map([], |row| {
+            Ok(SubagentLink {
+                parent_id: row.get(0)?,
+                child_id: row.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(State { threads, links })
 }
 
 fn database_uri(path: &Path, mode: &str) -> Option<String> {
@@ -841,7 +946,7 @@ mod tests {
 
     /// Lists the sessions and checks that every file is counted, and only once.
     fn checked(home: &Path, sqlite_folders: &[&Path]) -> Found {
-        let found = inventory(&codex_roots(home, sqlite_folders));
+        let found = inventory(&codex_roots(home, sqlite_folders), &mut Memo::new());
         let mut places: Vec<_> = ["sessions", "archived_sessions"]
             .map(|name| home.join(name))
             .into();

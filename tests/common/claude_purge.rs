@@ -4,7 +4,14 @@
 //! are fixtures: auto memory is off in the sessions, and print mode writes no prompt history.
 
 use super::{Entry, Sandbox};
-use super::{Snapshot, claude_delete::*, diff, mock::Mock, process, snapshot};
+use super::{
+    Snapshot,
+    claude_delete::*,
+    diff,
+    executor::{self, Mode},
+    mock::Mock,
+    process, snapshot,
+};
 use std::{
     collections::BTreeMap,
     fs,
@@ -682,6 +689,38 @@ fn similar(names: [&str; 3]) {
     assert_eq!(purge(&case, 1, None), NONE);
     assert!(!resumes(&case, 1), "the purged session resumed");
     assert!(resumes(&case, 2), "the unrelated project lost its session");
+    assert_end(&case);
+}
+
+#[test]
+#[ignore]
+fn claude_executor_purges_a_project() {
+    let case = setup(["first", "second", "third"], false);
+    let [target, others @ ..] = &case.projects;
+    let root = case.sandbox.root();
+    let path = target_path(&case.sandbox, &target.folder);
+    let before = settled(root);
+    let url = case.mock.url();
+    let mut env = crate::claude_env(&url);
+    // Purge must see auto memory as it would for a user.
+    env.retain(|(key, _)| *key != "CLAUDE_CODE_DISABLE_AUTO_MEMORY");
+    let answer = executor::run(&case.sandbox, "claude", &[&path], Mode::Execute, &env);
+    let after = settled(root);
+    print_diff("executor", &before, &after);
+    answer.assert_deleted(1);
+    assert!(!after.contains_key(&target.data()));
+    for other in others {
+        let data = |files: &Snapshot| -> Vec<_> {
+            let entries = files.iter().filter(|(p, _)| p.starts_with(other.data()));
+            entries.map(|entry| format!("{entry:?}")).collect()
+        };
+        assert_eq!(data(&before), data(&after));
+    }
+    let state = shared(root);
+    assert!(!state.projects.contains_key(&slashes(target.path())));
+    assert!(!state.history.iter().any(|line| is_line_of(line, target)));
+    assert!(!resumes(&case, 0), "the purged session resumed");
+    assert!(resumes(&case, 1), "another project lost its session");
     assert_end(&case);
 }
 

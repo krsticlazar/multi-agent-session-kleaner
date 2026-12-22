@@ -1,0 +1,199 @@
+//! Runs MASKL's planner and executor on a sandbox. They work in a process of their own, because the
+//! programs they start inherit its environment, and it must hold only the sandbox's folders.
+
+use super::{Sandbox, process};
+use crate::{
+    execute::{self, Access},
+    inventory::{self, Cache},
+    model::Provider,
+    plan::{self, Acknowledgement, Request, check_paths},
+    proc::tests::none,
+    run,
+};
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
+
+/// Holds the path of the request file. Only the harness sets it.
+pub const REQUEST: &str = "MASKL_TEST_REQUEST";
+pub const REQUEST_FILE: &str = "temp/request.json";
+const ANSWER_FILE: &str = "temp/answer.json";
+const PLANNED_FILE: &str = "temp/planned";
+const GO_FILE: &str = "temp/go";
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mode {
+    /// Only makes the plan.
+    Preview,
+    Execute,
+    /// Waits for `go` between the plan and its execution.
+    Wait,
+}
+
+#[derive(Debug)]
+pub struct Answer {
+    /// The reasons of every blocked item.
+    pub blocked: Vec<String>,
+    /// Item, status and reason of each operation.
+    pub results: Vec<[String; 3]>,
+}
+
+impl Answer {
+    #[track_caller]
+    pub fn assert_deleted(&self, count: usize) {
+        assert!(self.blocked.is_empty(), "{self:?}");
+        assert_eq!(self.results.len(), count, "{self:?}");
+        let mut statuses = self.results.iter().map(|[_, status, _]| status);
+        assert!(statuses.all(|status| status == "Deleted"), "{self:?}");
+    }
+}
+
+/// Deletes the sessions with these IDs, or purges the project whose path is the only target.
+pub fn run(
+    sandbox: &Sandbox,
+    provider: &str,
+    targets: &[&str],
+    mode: Mode,
+    extra: &[(&str, &str)],
+) -> Answer {
+    let file = |name: &str| sandbox.root().join(name);
+    let request = json!({
+        "provider": provider,
+        "targets": targets,
+        "preview": mode == Mode::Preview,
+        "wait": mode == Mode::Wait,
+    });
+    fs::write(file(REQUEST_FILE), request.to_string()).unwrap();
+    println!("\nexecutor: {request}");
+    let output = process::run_with_env(
+        sandbox,
+        "maskl-executor",
+        &[
+            "--exact",
+            "common::executor::executor_process",
+            "--nocapture",
+        ],
+        Duration::from_secs(180),
+        extra,
+    )
+    .unwrap();
+    println!(
+        "exit: {} (timeout: {})\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        output.timed_out,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.timed_out && output.status.success());
+    let answer: Value = serde_json::from_slice(&fs::read(file(ANSWER_FILE)).unwrap()).unwrap();
+    // The tests compare the whole sandbox.
+    for name in [REQUEST_FILE, ANSWER_FILE, PLANNED_FILE, GO_FILE] {
+        if file(name).exists() {
+            fs::remove_file(file(name)).unwrap();
+        }
+    }
+    Answer {
+        blocked: serde_json::from_value(answer["blocked"].clone()).unwrap(),
+        results: serde_json::from_value(answer["results"].clone()).unwrap(),
+    }
+}
+
+/// For `Mode::Wait`: whether the plan is made.
+pub fn is_planned(sandbox: &Sandbox) -> bool {
+    sandbox.root().join(PLANNED_FILE).exists()
+}
+
+pub fn go(sandbox: &Sandbox) {
+    fs::write(sandbox.root().join(GO_FILE), "").unwrap();
+}
+
+/// Not a test by itself: `run` starts it.
+#[test]
+fn executor_process() {
+    let Some(request) = env::var_os(REQUEST).map(PathBuf::from) else {
+        return;
+    };
+    // Before anything else: every folder that a provider uses is in the sandbox.
+    let root = request.ancestors().nth(2).unwrap();
+    let name = root.file_name().unwrap().to_str().unwrap();
+    assert!(name.starts_with("maskl-provider-"));
+    for variable in [
+        "CODEX_HOME",
+        "CODEX_SQLITE_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "USERPROFILE",
+        "HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+    ] {
+        let folder = PathBuf::from(env::var_os(variable).unwrap());
+        assert!(folder.starts_with(root), "{variable} is not isolated");
+    }
+
+    let request: Value = serde_json::from_slice(&fs::read(&request).unwrap()).unwrap();
+    let targets: Vec<String> = serde_json::from_value(request["targets"].clone()).unwrap();
+    let provider = match request["provider"].as_str().unwrap() {
+        "codex" => Provider::Codex,
+        "claude" => Provider::Claude,
+        other => panic!("unknown provider {other}"),
+    };
+    let lookup = |name: &str| env::var_os(name);
+    let folder = root.join("project");
+    let timeout = Duration::from_secs(60);
+    let find = || run::find(provider, &folder);
+    let program = find().unwrap();
+    println!("program: {program:?}");
+    // The user's own Claude Code and Codex may be running. Codex's locks still count.
+    let data = inventory::collect_one(&lookup, provider, &mut Cache::default(), none);
+    let project = Path::new(&targets[0]);
+    let request_for_plan = if project.is_absolute() {
+        Request::Purge {
+            project,
+            dry_run: execute::dry_run(&program, project, &folder, timeout),
+        }
+    } else {
+        Request::Delete(&targets)
+    };
+    let plan = plan::plan(&data, program.version, &request_for_plan, &check_paths);
+    println!("{plan:#?}");
+    let blocked: Vec<_> = plan.blocked.iter().map(|b| b.reasons.join("; ")).collect();
+
+    if request["wait"] == true {
+        fs::write(root.join(PLANNED_FILE), "").unwrap();
+        let start = Instant::now();
+        while !root.join(GO_FILE).exists() {
+            assert!(
+                start.elapsed() < Duration::from_secs(90),
+                "never told to go"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let mut results = Vec::new();
+    let accepted = [Acknowledgement::NewerVersion, Acknowledgement::ProjectPurge];
+    if request["preview"] != true
+        && let Some(plan) = plan.confirm(&accepted)
+    {
+        let access = Access {
+            env: &lookup,
+            processes: &none,
+            find: &find,
+            folder: &folder,
+            timeout,
+        };
+        let report = execute::execute(plan, &access);
+        println!("{:#?}", report.results);
+        for result in report.results {
+            let status = format!("{:?}", result.status);
+            results.push([result.item, status, result.reason]);
+        }
+    }
+    let answer = json!({"blocked": blocked, "results": results});
+    fs::write(root.join(ANSWER_FILE), answer.to_string()).unwrap();
+}

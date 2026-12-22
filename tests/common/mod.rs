@@ -17,6 +17,8 @@ mod claude_purge;
 #[cfg(windows)]
 mod codex_delete;
 #[cfg(windows)]
+mod executor;
+#[cfg(windows)]
 pub mod mock;
 #[cfg(windows)]
 pub mod process;
