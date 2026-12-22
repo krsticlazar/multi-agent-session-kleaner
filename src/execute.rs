@@ -36,6 +36,9 @@ pub struct Access<'a> {
     /// An existing folder that belongs to no project, in which the programs run.
     pub folder: &'a Path,
     pub timeout: Duration,
+    /// Called before each operation with the results so far, which the last check can still change.
+    /// `false` stops the batch, and the rest is skipped.
+    pub proceed: &'a dyn Fn(&[ItemResult]) -> bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,14 +81,6 @@ impl ItemResult {
     }
 }
 
-pub struct Report {
-    /// One for each operation, in the order of the plan, then one for each blocked item, so that a
-    /// batch with blocked items never looks like a full success.
-    pub results: Vec<ItemResult>,
-    /// The inventory after the last operation.
-    pub data: ProviderData,
-}
-
 /// The result of one operation, and whether something happened that the plan did not predict.
 struct Done {
     status: Status,
@@ -105,8 +100,10 @@ impl Done {
     }
 }
 
-/// Takes the plan, so that it can be executed only once.
-pub fn execute(plan: ConfirmedPlan, access: &Access) -> Report {
+/// Takes the plan, so that it can be executed only once. There is one result for each operation, in
+/// the order of the plan, then one for each blocked item, so that a batch with blocked items never
+/// looks like a full success.
+pub fn execute(plan: ConfirmedPlan, access: &Access) -> Vec<ItemResult> {
     let mut executor = Executor {
         access,
         plan: &plan,
@@ -119,6 +116,9 @@ pub fn execute(plan: ConfirmedPlan, access: &Access) -> Report {
             Method::Purge { command, .. } => command.get(2).cloned().unwrap_or_default(),
             _ => operation.sessions[0].id.clone(),
         };
+        if stopped.is_none() && !(access.proceed)(&results) {
+            stopped = Some("you stopped the batch before this item".into());
+        }
         let before = space(operation);
         let done = match &stopped {
             Some(reason) => Done::untouched(Status::Skipped, reason),
@@ -191,7 +191,7 @@ pub fn execute(plan: ConfirmedPlan, access: &Access) -> Report {
         before: None,
         after: None,
     }));
-    Report { results, data }
+    results
 }
 
 /// Keeps what is already said.
@@ -1062,7 +1062,7 @@ fn verify_codex(
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::{
         plan::{
@@ -1116,13 +1116,15 @@ fn main() {
 
     type OnFind = Box<dyn Fn(&Fixture, usize)>;
 
-    struct Lab {
-        fixture: Fixture,
+    pub struct Lab {
+        pub fixture: Fixture,
         processes: Cell<fn() -> Processes>,
         /// Claude Code is started after this number of process lists.
         claude_after: usize,
-        version: Cell<Version>,
+        pub version: Cell<Version>,
         timeout: Duration,
+        /// The user stops the batch when this number of operations has ended.
+        stop_after: usize,
         /// Called each time that the program is looked up, with the number of earlier calls.
         on_find: OnFind,
     }
@@ -1137,12 +1139,13 @@ fn main() {
                 claude_after: usize::MAX,
                 version: Cell::new(Version(2, 1, 354)),
                 timeout: Duration::from_secs(30),
+                stop_after: usize::MAX,
                 on_find: Box::new(|_, _| {}),
             }
         }
 
         /// A batch on Codex sessions, each on its own.
-        fn codex(sessions: &[&str]) -> Self {
+        pub fn codex(sessions: &[&str]) -> Self {
             let lab = Self::new();
             lab.version.set(Version(0, 179, 0));
             for id in sessions {
@@ -1151,7 +1154,7 @@ fn main() {
             lab
         }
 
-        fn script(&self, name: &str, lines: &[String]) {
+        pub fn script(&self, name: &str, lines: &[String]) {
             write(
                 &self.fixture.path(&format!("bin/{name}.txt")),
                 &(lines.join("\n") + "\n"),
@@ -1160,7 +1163,7 @@ fn main() {
 
         /// What Codex does for this session: `gone` lose their files, `rows` their rows. The
         /// databases of earlier calls must have been left as they are here.
-        fn deletes(&self, id: &str, gone: &[&str], rows: &[&str]) {
+        pub fn deletes(&self, id: &str, gone: &[&str], rows: &[&str]) {
             let mut lines: Vec<_> = gone
                 .iter()
                 .map(|id| format!("remove|{}", self.fixture.rollout(id).display()))
@@ -1189,7 +1192,7 @@ fn main() {
             plan
         }
 
-        fn program(&self) -> Program {
+        pub fn program(&self) -> Program {
             // One for all: Windows checks each new program file, and all other starts wait.
             static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
             let program = PROGRAM.get_or_init(|| {
@@ -1226,8 +1229,9 @@ fn main() {
                 find: &find,
                 folder: &self.fixture.path("bin"),
                 timeout: self.timeout,
+                proceed: &|results| results.len() < self.stop_after,
             };
-            execute(plan, &access).results
+            execute(plan, &access)
         }
 
         fn delete(&self, sessions: &[&str]) -> Vec<ItemResult> {
@@ -1235,7 +1239,7 @@ fn main() {
         }
 
         /// The arguments of every start, without `--no-daemon delete --force`.
-        fn log(&self) -> Vec<String> {
+        pub fn log(&self) -> Vec<String> {
             let log = fs::read_to_string(self.fixture.path("bin/log")).unwrap_or_default();
             let lines = log.lines().map(|line| {
                 let id = line.strip_prefix("--no-daemon delete --force ");
@@ -1303,6 +1307,21 @@ fn main() {
         assert_eq!(statuses(&results), [Failed, Deleted], "{results:?}");
         assert_reason(&results[0], "code 1: Error: refused");
         assert!(lab.fixture.rollout(A).exists());
+    }
+
+    #[test]
+    fn a_stop_ends_the_batch_after_the_current_session() {
+        let mut lab = Lab::codex(&[A, B, C]);
+        lab.stop_after = 1;
+        lab.deletes(A, &[A], &[A]);
+        let results = lab.delete(&[A, B, C]);
+        assert_eq!(
+            statuses(&results),
+            [Deleted, Skipped, Skipped],
+            "{results:?}"
+        );
+        assert_reason(&results[2], "you stopped the batch");
+        assert_eq!(lab.log(), [A]);
     }
 
     #[test]
@@ -1800,7 +1819,7 @@ fn main() {
         assert_eq!(results[0].reclaimed(), Some(plan.reclaimed()));
     }
 
-    fn claude() -> Lab {
+    pub fn claude() -> Lab {
         let lab = Lab::new();
         lab.fixture.claude_project();
         lab
@@ -1975,7 +1994,7 @@ fn main() {
     }
 
     /// `claude_project` with a program that purges it.
-    fn purge_lab() -> Lab {
+    pub fn purge_lab() -> Lab {
         let lab = claude();
         let text = lab.fixture.dry_run(" and memory/", &[], "");
         write(&lab.fixture.path("bin/plan"), &text);

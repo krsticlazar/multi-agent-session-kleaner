@@ -1,0 +1,902 @@
+//! An archive or a deletion: its plan, the user's confirmation, its progress and its results.
+
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc::{Receiver, TryRecvError, channel},
+    },
+    thread,
+};
+
+use eframe::egui::{
+    self, Color32, FontId, Key, Rect, RichText, Stroke, Ui, UiBuilder, ViewportCommand, pos2, vec2,
+};
+
+use super::{
+    fonts, icons,
+    screen::{World, name},
+    theme,
+    view::{count_text, kept_text, path_text, session_name, size_text},
+    widgets,
+};
+use crate::{
+    execute::{self, Access, ItemResult, Status, TIMEOUT},
+    inventory::{self, Cache},
+    model::Provider,
+    plan::{self, Acknowledgement, Contents, Method, Operation, Plan, Role, check_paths},
+};
+
+/// From here on, a deletion needs an extra acknowledgement.
+const LARGE_COUNT: usize = 20;
+const LARGE_SIZE: u64 = 1 << 30;
+
+const TAKES_TIME: &str =
+    "Each item is checked before and after it changes, so a large batch can take minutes.";
+
+/// What the user asked for.
+#[derive(Clone)]
+pub enum Request {
+    Archive(Vec<String>),
+    Unarchive(Vec<String>),
+    Delete(Vec<String>),
+    /// Every session of the project, without its memory.
+    DeleteProject(PathBuf),
+    Purge(PathBuf),
+}
+
+impl Request {
+    fn deletes(&self) -> bool {
+        !matches!(self, Self::Archive(_) | Self::Unarchive(_))
+    }
+}
+
+/// A plan with what is needed to show it.
+struct Preview {
+    plan: Plan,
+    names: HashMap<String, String>,
+    program: String,
+}
+
+impl Preview {
+    fn label(&self, id: &str) -> String {
+        match self.names.get(id) {
+            Some(name) => format!("{name} ({id})"),
+            None => id.to_owned(),
+        }
+    }
+
+    /// What an operation is about, as `ItemResult::item` names it.
+    fn item(operation: &Operation) -> &str {
+        match &operation.method {
+            Method::Purge { command, .. } => &command[2],
+            _ => &operation.sessions[0].id,
+        }
+    }
+
+    /// The number of sessions with their side chats, and of subagents.
+    fn counts(&self) -> (usize, usize) {
+        let sessions = self.plan.operations.iter().flat_map(|o| &o.sessions);
+        let (subagents, sessions): (Vec<_>, Vec<_>) =
+            sessions.partition(|session| session.role == Role::Subagent);
+        (sessions.len(), subagents.len())
+    }
+}
+
+/// Something that the user must accept, each on its own.
+struct Accept {
+    /// `None` for a large deletion, which only this window asks about.
+    what: Option<Acknowledgement>,
+    text: String,
+    accepted: bool,
+}
+
+enum Step {
+    Progress(Vec<ItemResult>),
+    Finished(Vec<ItemResult>),
+}
+
+enum Stage {
+    Planning(Receiver<(Cache, Preview)>),
+    Confirm(Preview, Vec<Accept>),
+    Running {
+        preview: Preview,
+        steps: Receiver<Step>,
+        results: Vec<ItemResult>,
+        stop: Arc<AtomicBool>,
+    },
+    Done(Vec<ItemResult>),
+    /// The planning thread ended without a plan.
+    Broken,
+}
+
+pub enum Event {
+    Planned(Cache),
+    /// The storage has changed.
+    Finished,
+}
+
+pub struct Action {
+    world: Arc<World>,
+    provider: Provider,
+    request: Request,
+    stage: Stage,
+    lines: Lines,
+    /// The user closed the window during the run.
+    closing: bool,
+}
+
+impl Action {
+    pub fn plan(
+        world: &Arc<World>,
+        provider: Provider,
+        request: Request,
+        mut cache: Cache,
+        ctx: &egui::Context,
+    ) -> Self {
+        let (sender, receiver) = channel();
+        let action = Self {
+            world: world.clone(),
+            provider,
+            request: request.clone(),
+            stage: Stage::Planning(receiver),
+            lines: Lines::default(),
+            closing: false,
+        };
+        forget_focus(ctx);
+        let (world, ctx) = (world.clone(), ctx.clone());
+        thread::spawn(move || {
+            let preview = prepare(&world, provider, &request, &mut cache);
+            let _ = sender.send((cache, preview));
+            ctx.request_repaint();
+        });
+        action
+    }
+
+    /// Takes what the thread has done, and keeps the window open while something runs.
+    pub fn tick(&mut self, ctx: &egui::Context) -> Option<Event> {
+        let event = self.receive(ctx);
+        if ctx.input(|input| input.viewport().close_requested())
+            && let Stage::Running { stop, .. } = &self.stage
+        {
+            stop.store(true, Relaxed);
+            self.closing = true;
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        }
+        event
+    }
+
+    fn receive(&mut self, ctx: &egui::Context) -> Option<Event> {
+        match &mut self.stage {
+            Stage::Planning(receiver) => match receiver.try_recv() {
+                Ok((cache, preview)) => {
+                    forget_focus(ctx);
+                    self.lines = Lines::new(describe(&self.request, &preview));
+                    let accepts = accepts(&self.request, &preview);
+                    self.stage = Stage::Confirm(preview, accepts);
+                    Some(Event::Planned(cache))
+                }
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    self.stage = Stage::Broken;
+                    None
+                }
+            },
+            Stage::Running {
+                preview,
+                steps,
+                results,
+                ..
+            } => {
+                let mut finished = false;
+                loop {
+                    match steps.try_recv() {
+                        Ok(Step::Progress(now)) => {
+                            *results = now;
+                            self.lines = Lines::new(progress(preview, results));
+                        }
+                        Ok(Step::Finished(all)) => {
+                            *results = all;
+                            finished = true;
+                            break;
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            // The thread died, so nothing is certain about the rest.
+                            let rest = &preview.plan.operations[results.len()..];
+                            results.extend(
+                                rest.iter().map(|operation| ItemResult {
+                                    item: Preview::item(operation).to_owned(),
+                                    status: Status::Unknown,
+                                    reason:
+                                        "MASKL stopped unexpectedly before this item was checked"
+                                            .into(),
+                                    leftovers: Vec::new(),
+                                    before: None,
+                                    after: None,
+                                }),
+                            );
+                            finished = true;
+                            break;
+                        }
+                    }
+                }
+                if !finished {
+                    return None;
+                }
+                forget_focus(ctx);
+                self.lines = Lines::new(outcome(&self.request, preview, results));
+                let results = std::mem::take(results);
+                // What went wrong stays on the screen, also if the user wanted to leave.
+                let expected = |r: &ItemResult| is_clean(r) || r.status == Status::Skipped;
+                if self.closing && results.iter().all(expected) {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                self.stage = Stage::Done(results);
+                Some(Event::Finished)
+            }
+            _ => None,
+        }
+    }
+
+    /// Runs the plan that is on the screen, if everything was accepted.
+    fn run(&mut self, ctx: &egui::Context) {
+        let Stage::Confirm(preview, accepts) = &self.stage else {
+            return;
+        };
+        if !accepts.iter().all(|accept| accept.accepted) {
+            return;
+        }
+        let accepted: Vec<_> = accepts.iter().filter_map(|accept| accept.what).collect();
+        let Some(plan) = preview.plan.confirm(&accepted) else {
+            return;
+        };
+        let (sender, steps) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (world, provider) = (self.world.clone(), self.provider);
+        let (thread_stop, thread_ctx) = (stop.clone(), ctx.clone());
+        thread::spawn(move || {
+            let access = Access {
+                env: &*world.env,
+                processes: &world.processes,
+                find: &|| (world.find)(provider, &world.folder),
+                folder: &world.folder,
+                timeout: TIMEOUT,
+                proceed: &|results| {
+                    let _ = sender.send(Step::Progress(results.to_vec()));
+                    thread_ctx.request_repaint();
+                    !thread_stop.load(Relaxed)
+                },
+            };
+            let results = execute::execute(plan, &access);
+            let _ = sender.send(Step::Finished(results));
+            thread_ctx.request_repaint();
+        });
+        forget_focus(ctx);
+        self.lines = Lines::new(progress(preview, &[]));
+        let Stage::Confirm(preview, _) = std::mem::replace(&mut self.stage, Stage::Broken) else {
+            unreachable!();
+        };
+        self.stage = Stage::Running {
+            preview,
+            steps,
+            results: Vec::new(),
+            stop,
+        };
+    }
+
+    /// Fills the window. `true` if the user leaves.
+    pub fn show(&mut self, ui: &mut Ui, frame: egui::Frame) -> bool {
+        // Each stage has its own IDs, so that a key press meant for one never reaches the next.
+        let stage = match &self.stage {
+            Stage::Planning(_) | Stage::Broken => "action-planning",
+            Stage::Confirm(..) => "action-confirm",
+            Stage::Running { .. } => "action-running",
+            Stage::Done(_) => "action-done",
+        };
+        egui::Panel::top((stage, "top"))
+            .frame(frame)
+            .show(ui, |ui| self.header(ui));
+        let (mut leave, mut run) = (false, false);
+        egui::Panel::bottom((stage, "bottom"))
+            .frame(frame)
+            .show(ui, |ui| (leave, run) = self.buttons(ui));
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            self.lines.show(ui, stage);
+        });
+        if run {
+            self.run(ui.ctx());
+        }
+        let running = matches!(self.stage, Stage::Running { .. });
+        !running && (leave || ui.input(|input| input.key_pressed(Key::Escape)))
+    }
+
+    fn header(&self, ui: &mut Ui) {
+        let (icon, color) = if self.request.deletes() {
+            (icons::TRASH, theme::DANGER)
+        } else {
+            (icons::INBOX, theme::ACCENT)
+        };
+        let title = |ui: &mut Ui, icon: &str, color: Color32, text: &str| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(icon)
+                        .font(fonts::icon(theme::TITLE))
+                        .color(color),
+                );
+                let text = RichText::new(text).font(fonts::semibold(theme::TITLE));
+                ui.add(egui::Label::new(text.color(theme::TEXT_PRIMARY)).wrap());
+            });
+        };
+        match &self.stage {
+            Stage::Planning(_) => {
+                title(ui, icon, color, "Making the plan");
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Reading the sessions again. Nothing changes yet.");
+                });
+            }
+            Stage::Broken => {
+                title(ui, icons::ALERT, theme::INTERRUPTED, "There is no plan");
+                ui.label(
+                    "Planning stopped unexpectedly. Nothing was changed. Go back and try again.",
+                );
+            }
+            Stage::Confirm(preview, _) => {
+                title(ui, icon, color, &self.question(preview));
+                ui.label(summary(&self.request, preview));
+            }
+            Stage::Running {
+                preview,
+                results,
+                stop,
+                ..
+            } => {
+                let operations = &preview.plan.operations;
+                let at = results.len().min(operations.len() - 1);
+                let text = format!("Working on item {} of {}", at + 1, operations.len());
+                title(ui, icon, color, &text);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(if self.closing {
+                        "The window closes after the current item."
+                    } else if stop.load(Relaxed) {
+                        "Stopping after the current item."
+                    } else {
+                        TAKES_TIME
+                    });
+                });
+                let done = results.len() as f32 / operations.len() as f32;
+                let bar = egui::ProgressBar::new(done).fill(theme::ACCENT);
+                ui.add(bar.desired_height(6.0));
+            }
+            Stage::Done(results) => {
+                if results.iter().all(is_clean) {
+                    title(ui, icons::CHECK, theme::RUNNING, "Everything was done");
+                } else {
+                    title(ui, icons::ALERT, theme::WAITING, "Not everything was done");
+                }
+                ui.label(totals(&self.request, results));
+            }
+        }
+    }
+
+    /// The action in words, for the title and the button.
+    fn question(&self, preview: &Preview) -> String {
+        let project = |path: &PathBuf| {
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            super::view::one_line(&name.to_string_lossy())
+        };
+        let sessions = count_text(preview.plan.operations.len(), "session");
+        match &self.request {
+            Request::Archive(_) => format!("Archive {sessions}"),
+            Request::Unarchive(_) => format!("Unarchive {sessions}"),
+            Request::Delete(_) => format!("Permanently delete {sessions}"),
+            Request::DeleteProject(path) => {
+                format!("Permanently delete {sessions} of {}", project(path))
+            }
+            Request::Purge(path) => format!("Purge all data of {}", project(path)),
+        }
+    }
+
+    /// Whether the user leaves, and whether the plan is confirmed.
+    fn buttons(&mut self, ui: &mut Ui) -> (bool, bool) {
+        let question = match &self.stage {
+            Stage::Confirm(preview, _) => self.question(preview),
+            _ => String::new(),
+        };
+        match &mut self.stage {
+            Stage::Planning(_) => (widgets::button(ui, None, "Cancel").clicked(), false),
+            Stage::Broken => (widgets::button(ui, None, "Back").clicked(), false),
+            Stage::Done(_) => (
+                widgets::button(ui, None, "Back to sessions").clicked(),
+                false,
+            ),
+            Stage::Running { stop, .. } => {
+                ui.add_enabled_ui(!stop.load(Relaxed), |ui| {
+                    if widgets::button(ui, None, "Stop after this item").clicked() {
+                        stop.store(true, Relaxed);
+                    }
+                });
+                (false, false)
+            }
+            Stage::Confirm(preview, accepts) => {
+                for accept in accepts.iter_mut() {
+                    ui.scope(|ui| {
+                        // The theme's outline is too faint for a box this small.
+                        ui.visuals_mut().widgets.inactive.bg_stroke =
+                            Stroke::new(1.0, theme::TEXT_TERTIARY);
+                        ui.checkbox(&mut accept.accepted, &accept.text);
+                    });
+                }
+                let ready = !preview.plan.operations.is_empty()
+                    && accepts.iter().all(|accept| accept.accepted);
+                let deletes = self.request.deletes();
+                egui::Sides::new().show(
+                    ui,
+                    |ui| widgets::button(ui, None, "Cancel").clicked(),
+                    |ui| {
+                        ui.add_enabled_ui(ready, |ui| {
+                            if deletes {
+                                widgets::danger_button(ui, Some(icons::TRASH), &question)
+                            } else {
+                                widgets::primary_button(ui, Some(icons::INBOX), &question)
+                            }
+                            .clicked()
+                        })
+                        .inner
+                    },
+                )
+            }
+        }
+    }
+}
+
+/// Without this, Enter could press a button that appears where the focus was.
+fn forget_focus(ctx: &egui::Context) {
+    ctx.memory_mut(|memory| {
+        if let Some(id) = memory.focused() {
+            memory.surrender_focus(id);
+        }
+    });
+}
+
+/// Reads the storage again and plans. It changes nothing.
+fn prepare(world: &World, provider: Provider, request: &Request, cache: &mut Cache) -> Preview {
+    let program = (world.find)(provider, &world.folder);
+    let request = match request {
+        Request::Archive(ids) => plan::Request::Archive(ids),
+        Request::Unarchive(ids) => plan::Request::Unarchive(ids),
+        Request::Delete(ids) => plan::Request::Delete(ids),
+        Request::DeleteProject(path) => plan::Request::DeleteProject(path),
+        Request::Purge(project) => plan::Request::Purge {
+            project,
+            dry_run: match &program {
+                Ok(program) => execute::dry_run(program, project, &world.folder, TIMEOUT),
+                Err(error) => Err(format!("the program was not found: {error}")),
+            },
+        },
+    };
+    let data = inventory::collect_one(&*world.env, provider, cache, world.processes);
+    let version = program.as_ref().ok().and_then(|program| program.version);
+    let plan = plan::plan(&data, version, &request, &check_paths);
+    let sessions = data.projects.iter().flat_map(|project| &project.sessions);
+    Preview {
+        plan,
+        names: sessions.map(|s| (s.id.clone(), session_name(s))).collect(),
+        program: match program {
+            Ok(program) => {
+                let version = program.version.map(|version| version.to_string());
+                let version = version.unwrap_or("with an unknown version".into());
+                format!("{} {version}: {}", name(provider), path_text(&program.path))
+            }
+            Err(error) => format!("{} was not found: {error}", name(provider)),
+        },
+    }
+}
+
+fn accepts(request: &Request, preview: &Preview) -> Vec<Accept> {
+    let plan = &preview.plan;
+    let mut accepts: Vec<_> = plan
+        .acknowledgements
+        .iter()
+        .map(|&what| Accept {
+            what: Some(what),
+            text: match what {
+                Acknowledgement::NewerVersion => format!(
+                    "I accept a version of {} that MASKL was not tested with.",
+                    name(plan.provider)
+                ),
+                Acknowledgement::ProjectPurge => {
+                    "I accept that a purge removes more than sessions, as listed above.".into()
+                }
+            },
+            accepted: false,
+        })
+        .collect();
+    let (sessions, subagents) = preview.counts();
+    let count = sessions + subagents;
+    if request.deletes() && (count >= LARGE_COUNT || plan.reclaimed() >= LARGE_SIZE) {
+        accepts.push(Accept {
+            what: None,
+            text: format!(
+                "I accept this large deletion: {} with {}, {}.",
+                count_text(sessions, "session"),
+                count_text(subagents, "subagent"),
+                size_text(plan.reclaimed())
+            ),
+            accepted: false,
+        });
+    }
+    accepts
+}
+
+fn summary(request: &Request, preview: &Preview) -> String {
+    let plan = &preview.plan;
+    if plan.operations.is_empty() {
+        return "There is nothing to do. The reasons are below.".into();
+    }
+    let (sessions, subagents) = preview.counts();
+    let mut parts = vec![count_text(sessions, "session")];
+    if subagents > 0 {
+        parts.push(count_text(subagents, "subagent"));
+    }
+    if request.deletes() {
+        parts.push(format!("{} (estimated)", size_text(plan.reclaimed())));
+    }
+    if !plan.blocked.is_empty() {
+        parts.push(format!("{} left out", plan.blocked.len()));
+    }
+    parts.join(" · ")
+}
+
+/// The whole plan. Nothing is shortened.
+fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
+    let plan: &Contents = &preview.plan;
+    let mut lines = Vec::new();
+    match request {
+        Request::Archive(_) => lines.push(Line::text(
+            "Archiving is not deletion. The sessions stay on this computer, can be unarchived, and \
+             usually use the same space.",
+        )),
+        Request::Unarchive(_) => lines.push(Line::text(
+            "The sessions move from Codex's archive back to its list. Nothing is deleted.",
+        )),
+        _ => {
+            lines.push(Line::warning(
+                "This cannot be undone, and MASKL makes no backup. Copy what you want to keep to \
+                 another folder first.",
+            ));
+            lines.push(Line::text(
+                "Only data on this computer is deleted, not copies on the provider's servers or in \
+                 your backups. Project folders and their code are not touched.",
+            ));
+        }
+    }
+    if plan.operations.len() > 1 {
+        lines.push(Line::text(TAKES_TIME));
+    }
+    lines.extend(plan.warnings.iter().map(Line::warning));
+    let unseen = plan.notes.iter();
+    lines.extend(unseen.map(|note| Line::warning(format!("Not everything was read: {note}"))));
+
+    if !plan.blocked.is_empty() {
+        lines.push(Line::heading("Left out, because it is blocked"));
+        for blocked in &plan.blocked {
+            lines.push(Line::item(preview.label(&blocked.item)));
+            lines.extend(blocked.reasons.iter().map(Line::text));
+        }
+    }
+    let section = |lines: &mut Vec<Line>, title: &str, of: fn(&Operation) -> Vec<String>| {
+        // Many sessions say the same.
+        let mut seen = HashSet::new();
+        let texts = plan.operations.iter().flat_map(of);
+        let texts: Vec<_> = texts.filter(|text| seen.insert(text.clone())).collect();
+        if !texts.is_empty() {
+            lines.push(Line::heading(title));
+            lines.extend(texts.iter().map(Line::text));
+        }
+    };
+    // Before the sessions, which can be many.
+    section(&mut lines, "Memory", |o| vec![o.memory.clone()]);
+    section(&mut lines, "Also changes", |o| o.shared_changes.clone());
+    if !plan.operations.is_empty() {
+        lines.push(Line::heading(match request {
+            Request::Archive(_) => "Will be archived",
+            Request::Unarchive(_) => "Will be unarchived",
+            _ => "Will be deleted",
+        }));
+    }
+    for session in plan.operations.iter().flat_map(|o| &o.sessions) {
+        let role = match session.role {
+            Role::Session => "Session",
+            Role::Subagent => "Subagent",
+            Role::SideChat => "Side chat",
+        };
+        lines.push(Line::item(preview.label(&session.id)));
+        let project = session.project.as_deref();
+        lines.push(Line::text(format!(
+            "{role} · {} · project {}",
+            size_text(session.size),
+            project.map_or("unknown".into(), path_text)
+        )));
+    }
+    section(&mut lines, "Can stay behind", |o| o.leftovers.clone());
+    section(&mut lines, "Is kept", |o| {
+        o.kept.iter().map(kept_text).collect()
+    });
+    if !plan.operations.is_empty() {
+        lines.push(Line::heading("Commands, files and folders"));
+    }
+    for operation in &plan.operations {
+        lines.push(Line::item(preview.label(Preview::item(operation))));
+        match &operation.method {
+            Method::DeleteFiles => lines.push(Line::text(
+                "MASKL deletes these files, then these folders once they are empty:",
+            )),
+            Method::Run(commands) => lines.extend(
+                commands
+                    .iter()
+                    .map(|command| Line::text(format!("Command: {}", command.join(" ")))),
+            ),
+            Method::Purge { command, .. } => {
+                lines.push(Line::text(format!("Command: {}", command.join(" "))));
+            }
+        }
+        for planned in &operation.files {
+            let size = size_text(planned.file.size);
+            let path = path_text(&planned.file.path);
+            lines.push(Line::text(format!("File: {path} ({size})")));
+        }
+        let folders = operation.folders.iter();
+        lines.extend(folders.map(|f| Line::text(format!("Folder: {}", path_text(&f.path)))));
+    }
+    lines.push(Line::heading("Program"));
+    lines.push(Line::text(&preview.program));
+    lines
+}
+
+fn progress(preview: &Preview, results: &[ItemResult]) -> Vec<Line> {
+    let mut lines = Vec::new();
+    for (at, operation) in preview.plan.operations.iter().enumerate() {
+        let label = preview.label(Preview::item(operation));
+        lines.push(match results.get(at) {
+            Some(result) => result_line(result, &label),
+            None if at == results.len() => {
+                Line::note(icons::ACTIVITY, theme::ACCENT, format!("Working: {label}"))
+            }
+            None => Line::note(
+                icons::CLOCK,
+                theme::TEXT_SECONDARY,
+                format!("Waiting: {label}"),
+            ),
+        });
+    }
+    lines
+}
+
+/// It ended as planned, and there is nothing to explain.
+fn is_clean(result: &ItemResult) -> bool {
+    use Status::{Archived, Deleted, Unarchived};
+    matches!(result.status, Deleted | Archived | Unarchived) && result.reason.is_empty()
+}
+
+fn status_text(status: Status) -> &'static str {
+    match status {
+        Status::Deleted => "Deleted",
+        Status::Archived => "Archived",
+        Status::Unarchived => "Unarchived",
+        Status::Skipped => "Skipped",
+        Status::Partial => "Only partly done",
+        Status::Failed => "Failed",
+        Status::Unsupported => "Not supported",
+        Status::Unknown => "Result unknown",
+    }
+}
+
+fn result_line(result: &ItemResult, label: &str) -> Line {
+    let (icon, color) = match result.status {
+        _ if is_clean(result) => (icons::CHECK, theme::RUNNING),
+        Status::Skipped | Status::Unsupported => (icons::X, theme::TEXT_SECONDARY),
+        Status::Failed => (icons::ALERT, theme::INTERRUPTED),
+        Status::Unknown => (icons::ALERT, theme::UNKNOWN),
+        // Also something that is done, but not as planned.
+        _ => (icons::ALERT, theme::WAITING),
+    };
+    Line::note(
+        icon,
+        color,
+        format!("{}: {label}", status_text(result.status)),
+    )
+}
+
+fn totals(request: &Request, results: &[ItemResult]) -> String {
+    use Status::*;
+    let mut parts = Vec::new();
+    for status in [
+        Deleted,
+        Archived,
+        Unarchived,
+        Partial,
+        Failed,
+        Unknown,
+        Unsupported,
+        Skipped,
+    ] {
+        let count = results.iter().filter(|r| r.status == status).count();
+        if count > 0 {
+            parts.push(format!("{}: {count}", status_text(status)));
+        }
+    }
+    if request.deletes() {
+        let freed = results.iter().filter_map(ItemResult::reclaimed).sum();
+        parts.push(format!("{} freed (measured)", size_text(freed)));
+        let missing = |r: &&ItemResult| r.status != Skipped && r.reclaimed().is_none();
+        let missing = results.iter().filter(missing).count();
+        if missing > 0 {
+            parts.push(format!("not measured for {}", count_text(missing, "item")));
+        }
+    }
+    parts.join(" · ")
+}
+
+/// Every result with its reason and what was found afterwards.
+fn outcome(request: &Request, preview: &Preview, results: &[ItemResult]) -> Vec<Line> {
+    let mut lines = Vec::new();
+    for result in results {
+        lines.push(result_line(result, &preview.label(&result.item)));
+        if !result.reason.is_empty() {
+            lines.push(Line::text(&result.reason));
+        }
+        if request.deletes()
+            && result.status != Status::Skipped
+            && let Some(freed) = result.reclaimed()
+        {
+            lines.push(Line::text(format!("Freed: {}", size_text(freed))));
+        }
+        let found = result.leftovers.iter();
+        lines.extend(found.map(|line| Line::text(format!("Left: {line}"))));
+    }
+    let mut seen = HashSet::new();
+    let operations = preview.plan.operations.iter().zip(results);
+    let done = operations.filter(|(_, result)| result.status != Status::Skipped);
+    let unchecked: Vec<_> = done
+        .flat_map(|(operation, _)| &operation.leftovers)
+        .filter(|line| seen.insert(*line))
+        .collect();
+    if !unchecked.is_empty() {
+        lines.push(Line::heading("Can stay behind, was not checked"));
+        lines.extend(unchecked.into_iter().map(Line::text));
+    }
+    lines
+}
+
+enum Style {
+    Heading,
+    Item,
+    Text,
+    Note(&'static str, Color32),
+}
+
+struct Line {
+    style: Style,
+    text: String,
+}
+
+impl Line {
+    fn new(style: Style, text: impl AsRef<str>) -> Self {
+        // Names, paths and messages come from other programs.
+        let text = text.as_ref().replace(char::is_control, "\u{fffd}");
+        Self { style, text }
+    }
+
+    fn heading(text: impl AsRef<str>) -> Self {
+        Self::new(Style::Heading, text)
+    }
+
+    fn item(text: impl AsRef<str>) -> Self {
+        Self::new(Style::Item, text)
+    }
+
+    fn text(text: impl AsRef<str>) -> Self {
+        Self::new(Style::Text, text)
+    }
+
+    fn note(icon: &'static str, color: Color32, text: impl AsRef<str>) -> Self {
+        Self::new(Style::Note(icon, color), text)
+    }
+
+    fn warning(text: impl AsRef<str>) -> Self {
+        Self::note(icons::ALERT, theme::WAITING, text)
+    }
+
+    /// Font, color, space at the left and space above.
+    fn look(&self) -> (FontId, Color32, f32, f32) {
+        let body = FontId::proportional(theme::BODY);
+        match self.style {
+            Style::Heading => (
+                fonts::semibold(theme::HEADING),
+                theme::TEXT_SECONDARY,
+                0.0,
+                theme::S4,
+            ),
+            Style::Item => (body, theme::TEXT_PRIMARY, 0.0, theme::S2),
+            Style::Text => (body, theme::TEXT_SECONDARY, 20.0, 2.0),
+            Style::Note(_, color) => (body, color, 20.0, theme::S2),
+        }
+    }
+}
+
+/// Wrapped lines of which only the visible ones are drawn.
+#[derive(Default)]
+struct Lines {
+    lines: Vec<Line>,
+    /// Where each line ends, for this width.
+    ends: Vec<f32>,
+    width: f32,
+}
+
+impl Lines {
+    fn new(lines: Vec<Line>) -> Self {
+        Self {
+            lines,
+            ..Self::default()
+        }
+    }
+
+    // shortcut: a new width measures every line in one frame; measure in steps if a plan with tens
+    // of thousands of files makes resizing slow.
+    fn measure(&mut self, ui: &Ui, width: f32) {
+        self.width = width;
+        let mut end = 0.0;
+        let ends = self.lines.iter().map(|line| {
+            let (font, color, left, above) = line.look();
+            let text = line.text.clone();
+            let galley = ui.painter().layout(text, font, color, width - left);
+            end += above + galley.size().y;
+            end
+        });
+        self.ends = ends.collect();
+    }
+
+    fn show(&mut self, ui: &mut Ui, id: &str) {
+        let area = egui::ScrollArea::vertical().id_salt(id).auto_shrink(false);
+        area.show_viewport(ui, |ui, visible| {
+            // Room for the scroll bar.
+            let width = ui.available_width() - theme::S3;
+            if self.width != width || self.ends.len() != self.lines.len() {
+                self.measure(ui, width);
+            }
+            let origin = ui.max_rect().min;
+            ui.set_height(self.ends.last().copied().unwrap_or_default());
+            let first = self.ends.partition_point(|end| *end < visible.top());
+            for (at, line) in self.lines.iter().enumerate().skip(first) {
+                let start = at.checked_sub(1).map_or(0.0, |before| self.ends[before]);
+                if start > visible.bottom() {
+                    break;
+                }
+                let (font, color, left, above) = line.look();
+                let top = origin.y + start + above;
+                let rect = Rect::from_min_max(
+                    pos2(origin.x + left, top),
+                    pos2(origin.x + width, origin.y + self.ends[at]),
+                );
+                if let Style::Note(icon, color) = line.style {
+                    ui.painter().text(
+                        rect.min - vec2(left, -1.0),
+                        egui::Align2::LEFT_TOP,
+                        icon,
+                        fonts::icon(theme::BODY),
+                        color,
+                    );
+                }
+                ui.scope_builder(UiBuilder::new().max_rect(rect).id_salt(at), |ui| {
+                    let text = RichText::new(&line.text).font(font).color(color);
+                    ui.add(egui::Label::new(text).wrap());
+                });
+            }
+        });
+    }
+}

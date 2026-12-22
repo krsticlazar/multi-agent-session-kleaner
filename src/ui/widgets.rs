@@ -93,6 +93,7 @@ pub fn glass<R>(
 enum Kind {
     Secondary,
     Primary,
+    Danger,
     Ghost,
 }
 
@@ -150,6 +151,15 @@ fn control(
             theme::ON_ACCENT,
             theme::ON_ACCENT,
         ),
+        Kind::Danger => (
+            theme::DANGER,
+            theme::DANGER.lerp_to_gamma(Color32::BLACK, 0.12),
+            theme::DANGER.lerp_to_gamma(Color32::BLACK, 0.24),
+            Color32::TRANSPARENT,
+            Color32::TRANSPARENT,
+            theme::TEXT_PRIMARY,
+            theme::TEXT_PRIMARY,
+        ),
         Kind::Ghost => (
             Color32::TRANSPARENT,
             theme::CONTROL_HOVER,
@@ -185,6 +195,11 @@ pub fn button(ui: &mut Ui, icon: Option<&str>, text: &str) -> Response {
 
 pub fn primary_button(ui: &mut Ui, icon: Option<&str>, text: &str) -> Response {
     control(ui, Kind::Primary, icon, text, text, None)
+}
+
+/// Only for what deletes.
+pub fn danger_button(ui: &mut Ui, icon: Option<&str>, text: &str) -> Response {
+    control(ui, Kind::Danger, icon, text, text, None)
 }
 
 pub fn ghost_button(ui: &mut Ui, icon: Option<&str>, text: &str) -> Response {

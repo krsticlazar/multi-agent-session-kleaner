@@ -203,18 +203,19 @@ fn executor_process() {
             find: &find,
             folder: &folder,
             timeout,
+            proceed: &|_| true,
         };
-        let report = execute::execute(plan, &access);
-        println!("{:#?}", report.results);
+        let found = execute::execute(plan, &access);
+        println!("{:#?}", found);
         if !request["archive"].is_null() {
-            assert!(report.results.iter().all(|r| r.reclaimed() == Some(0)));
+            assert!(found.iter().all(|r| r.reclaimed() == Some(0)));
         }
         if project.is_absolute() {
             // The last dry run was understood.
-            let mut leftovers = report.results.iter().flat_map(|r| &r.leftovers);
+            let mut leftovers = found.iter().flat_map(|r| &r.leftovers);
             assert!(!leftovers.any(|line| line.contains("not checked")));
         }
-        for result in report.results {
+        for result in found {
             let status = format!("{:?}", result.status);
             results.push([result.item, status, result.reason]);
         }

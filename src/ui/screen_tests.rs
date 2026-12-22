@@ -5,24 +5,43 @@ use egui_kittest::{Harness, kittest::Queryable};
 
 use super::*;
 use crate::{
+    inventory::ProviderData,
     model::{OwnedFile, Project, Session},
     plan::tests::{A, B, C, Fixture, write},
     ui::view,
 };
 
+/// It finds nothing outside the test.
+fn nowhere() -> World {
+    World {
+        env: Box::new(|_| None),
+        processes: crate::proc::tests::none,
+        #[cfg(windows)]
+        find: Box::new(|_, _| Err(std::io::ErrorKind::NotFound.into())),
+        #[cfg(windows)]
+        folder: PathBuf::new(),
+    }
+}
+
 fn app(data: [ProviderData; 2]) -> App {
-    let mut app = App::default();
+    let mut app = App::new(false, nowhere());
     app.show(data.map(Loaded::new));
     app
 }
 
-fn harness<'a>(app: App, width: f32) -> Harness<'a, App> {
+pub fn harness<'a>(app: App, width: f32) -> Harness<'a, App> {
     Harness::builder()
         .with_size(egui::vec2(width, 680.0))
         // The fixture's paths have characters that the bundled fonts do not draw.
         .allow_missing_glyphs()
         .with_context_setup(theme::apply)
-        .build_ui_state(|ui, app: &mut App| app.draw(ui), app)
+        .build_ui_state(
+            |ui, app: &mut App| {
+                app.tick(ui.ctx());
+                app.draw(ui);
+            },
+            app,
+        )
 }
 
 /// Codex: A with the subagent B, and the archived C. Claude Code: A with a subagent, and B.
@@ -82,11 +101,11 @@ fn selection_stays_with_its_provider_and_survives_refresh() {
     let mut harness = harness(app(fixture.collect()), 960.0);
     harness.get_by_label("Select all").click();
     harness.run();
-    assert_eq!(harness.state().selection().unwrap().1, [A, C]);
+    assert_eq!(harness.state().selection(), [A, C]);
 
     harness.get_by_label_contains("Claude Code:").click();
     harness.run();
-    assert!(harness.state().selection().unwrap().1.is_empty());
+    assert!(harness.state().selection().is_empty());
 
     std::fs::remove_file(fixture.path(&format!(
         "codex č 東/archived_sessions/rollout-2026-12-13T12-00-00-{C}.jsonl"

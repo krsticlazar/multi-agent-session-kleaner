@@ -36,7 +36,10 @@ pub const ACCENT: Color32 = Color32::from_rgb(0x8E, 0x9B, 0xFF);
 pub const ACCENT_SOFT: Color32 = Color32::from_rgba_premultiplied(20, 22, 36, 36);
 pub const ON_ACCENT: Color32 = CANVAS;
 
-// Status lamps: the only hues in the chrome.
+/// The fill of buttons that delete, and of nothing else.
+pub const DANGER: Color32 = Color32::from_rgb(0xBE, 0x33, 0x40);
+
+// Status lamps: with DANGER, the only hues in the chrome.
 pub const RUNNING: Color32 = Color32::from_rgb(0x6F, 0xD0, 0x8C);
 pub const COMPLETED: Color32 = Color32::from_rgb(0x6C, 0xC9, 0xB9);
 pub const WAITING: Color32 = Color32::from_rgb(0xE3, 0xC2, 0x6D);
@@ -192,6 +195,7 @@ mod tests {
         let canvas = [0x0F, 0x10, 0x13];
         let glass = over(GLASS, canvas);
         let raised = over(RAISED, canvas);
+        assert!(contrast(TEXT_PRIMARY, over(DANGER, canvas)) >= 4.5);
         for (name, color) in [
             ("TEXT_PRIMARY", TEXT_PRIMARY),
             ("TEXT_SECONDARY", TEXT_SECONDARY),

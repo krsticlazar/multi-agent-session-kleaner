@@ -6,19 +6,15 @@
 mod claude;
 mod codex;
 mod dump;
-// The interface will use the executor. No command line flag may ever reach it.
+// Only the interface uses the executor. No command line flag may ever reach it.
 #[cfg(windows)]
-#[allow(dead_code)]
 mod execute;
 mod inventory;
 mod model;
-// The interface will use the planner.
-#[allow(dead_code)]
 mod plan;
 mod preview;
 mod proc;
 #[cfg(windows)]
-#[allow(dead_code)]
 mod run;
 mod store;
 // Shared design components will be used as the application grows.

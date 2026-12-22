@@ -1,0 +1,344 @@
+use std::{
+    fs,
+    sync::{
+        Mutex,
+        mpsc::{Sender, channel},
+    },
+    time::{Duration, Instant},
+};
+
+use eframe::egui::{Event, Key, ViewportCommand, ViewportEvent, ViewportId};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
+
+use super::{tests::harness, *};
+use crate::{
+    execute::tests::{Lab, claude, purge_lab},
+    plan::{
+        Version,
+        tests::{A, B, C, ids, write},
+    },
+    proc::tests::none,
+};
+
+/// The window on the lab's fake programs and data. After the plan, each lookup of the program waits
+/// for a message, so that a test decides when the next item goes on.
+fn window<'a>(lab: &Lab) -> (Harness<'a, App>, Sender<()>) {
+    let (go, wait) = channel();
+    let wait = Mutex::new((false, wait));
+    let program = lab.program();
+    let world = World {
+        env: Box::new(lab.fixture.env()),
+        processes: none,
+        find: Box::new(move |_, _| {
+            let mut wait = wait.lock().unwrap();
+            if std::mem::replace(&mut wait.0, true) {
+                // An error means that the test does not care.
+                let _ = wait.1.recv();
+            }
+            Ok(run::Program {
+                path: program.path.clone(),
+                version: program.version,
+            })
+        }),
+        folder: lab.fixture.path("bin"),
+    };
+    let mut app = App::new(false, world);
+    app.current = usize::from(lab.version.get().0 == 2);
+    app.loaded = Some(lab.fixture.collect().map(Loaded::new));
+    let loaded = app.loaded.as_ref().unwrap();
+    for (tab, loaded) in app.tabs.iter_mut().zip(loaded) {
+        tab.arrange(loaded);
+    }
+    // High, because only visible lines can be found.
+    let mut harness = harness(app, 680.0);
+    harness.set_size(egui::vec2(680.0, 6000.0));
+    harness.step();
+    (harness, go)
+}
+
+#[track_caller]
+fn wait_for(harness: &mut Harness<App>, label: &str) {
+    let start = Instant::now();
+    while harness.query_all_by_label_contains(label).next().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(60), "no {label:?}");
+        std::thread::sleep(Duration::from_millis(5));
+        harness.step();
+    }
+    // The panels take their final sizes.
+    harness.run_steps(2);
+}
+
+fn click(harness: &mut Harness<App>, label: &str) {
+    harness.get_by_label(label).click();
+    harness.run_steps(3);
+}
+
+fn shows(harness: &Harness<App>, label: &str) -> bool {
+    harness.query_all_by_label_contains(label).next().is_some()
+}
+
+fn select_and(harness: &mut Harness<App>, action: &str) {
+    click(harness, "Select all");
+    click(harness, action);
+    wait_for(harness, "Cancel");
+    wait_for(harness, "Program");
+}
+
+const NEWER: &str = "I accept a version of Codex that MASKL was not tested with.";
+
+#[test]
+fn only_the_confirmed_plan_runs_and_enter_does_not_confirm() {
+    let lab = Lab::codex(&[A]);
+    lab.version.set(Version(0, 180, 0));
+    lab.deletes(A, &[A], &[A]);
+    let (mut harness, go) = window(&lab);
+    drop(go);
+    click(&mut harness, "Select all");
+    // With the keyboard, and Enter pressed again and again.
+    harness.get_by_label("Delete selected").focus();
+    harness.run_steps(2);
+    for _ in 0..3 {
+        harness.key_press(Key::Enter);
+        harness.run_steps(2);
+    }
+    wait_for(&mut harness, "Program");
+    let confirm = "Permanently delete 1 session";
+    let enter = |harness: &mut Harness<App>| {
+        for _ in 0..3 {
+            harness.key_press(Key::Enter);
+            harness.run_steps(2);
+        }
+        assert!(shows(harness, "Cancel"));
+    };
+    enter(&mut harness);
+    // Nothing is accepted in advance, and without it the button does nothing.
+    harness.get_all_by_label(confirm).last().unwrap().click();
+    harness.run_steps(3);
+    assert!(shows(&harness, "Cancel"));
+    click(&mut harness, NEWER);
+    enter(&mut harness);
+    assert_eq!(lab.log(), [""; 0]);
+    assert!(lab.fixture.rollout(A).exists());
+
+    // It was not on the screen, so it is not deleted.
+    lab.fixture.codex(B, false, "", "");
+    lab.deletes(A, &[A], &[A]);
+    harness.get_all_by_label(confirm).last().unwrap().click();
+    harness.run_steps(2);
+    wait_for(&mut harness, "Everything was done");
+    assert!(shows(&harness, &format!("Deleted: Unnamed session ({A})")));
+    assert_eq!(lab.log(), [A]);
+    assert!(lab.fixture.rollout(B).exists());
+
+    click(&mut harness, "Back to sessions");
+    wait_for(&mut harness, "Codex: 1 session");
+    assert!(harness.state().selection().is_empty());
+}
+
+#[test]
+fn a_large_purge_needs_two_acknowledgements_and_unknown_is_no_success() {
+    let lab = purge_lab();
+    for number in 10..30 {
+        let id = format!("eeeeeeee-0000-4000-8000-0000000000{number}");
+        lab.fixture.claude("my app", &id);
+    }
+    let (mut harness, go) = window(&lab);
+    drop(go);
+    harness.get_by_label_contains("Details of my app").click();
+    harness.run_steps(3);
+    click(&mut harness, "Purge with memory");
+    wait_for(&mut harness, "Program");
+    assert!(shows(&harness, "The project's memory is deleted."));
+    let purge = "I accept that a purge removes more than sessions, as listed above.";
+    let large = harness.get_by_label_contains("I accept this large deletion: 22 sessions");
+    let large = large.accesskit_node().label().unwrap();
+    let confirm = |harness: &mut Harness<App>| {
+        let button = harness.get_all_by_label("Purge all data of my app").last();
+        button.unwrap().click();
+        harness.run_steps(3);
+    };
+    for only in [purge, &large] {
+        click(&mut harness, only);
+        let ticked = harness.get_all_by_role(Role::CheckBox).filter(|node| {
+            let toggled = node.accesskit_node().toggled();
+            toggled == Some(egui::accesskit::Toggled::True)
+        });
+        assert_eq!(ticked.count(), 1);
+        confirm(&mut harness);
+        assert!(shows(&harness, "Cancel"), "{only} is not enough");
+        click(&mut harness, only);
+    }
+    assert!(lab.log().iter().all(|line| line.ends_with("--dry-run")));
+    click(&mut harness, purge);
+    click(&mut harness, &large);
+    confirm(&mut harness);
+    wait_for(&mut harness, "Not everything was done");
+    assert!(shows(&harness, "Result unknown: "));
+    assert!(shows(&harness, "the result cannot be checked"));
+    assert!(shows(&harness, "Left: the prompts and the settings entry"));
+}
+
+#[test]
+fn stop_waits_for_the_current_item_and_skips_the_rest() {
+    let lab = Lab::codex(&[A, B, C]);
+    lab.deletes(A, &[A], &[A]);
+    let (mut harness, go) = window(&lab);
+    select_and(&mut harness, "Delete selected");
+    click_confirm(&mut harness, "Permanently delete 3 sessions");
+    wait_for(&mut harness, "Working on item 1 of 3");
+    assert!(shows(&harness, "a large batch can take minutes"));
+    assert!(shows(&harness, "Waiting: "));
+    // The run cannot be left.
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+    click(&mut harness, "Stop after this item");
+    assert!(shows(&harness, "Stopping after the current item."));
+    go.send(()).unwrap();
+    wait_for(&mut harness, "Not everything was done");
+    assert!(shows(&harness, "Deleted: 1 · Skipped: 2"));
+    assert!(shows(&harness, "you stopped the batch"));
+    assert_eq!(lab.log(), [A]);
+    assert!(lab.fixture.rollout(B).exists());
+}
+
+fn click_confirm(harness: &mut Harness<App>, label: &str) {
+    harness.get_all_by_label(label).last().unwrap().click();
+    harness.run_steps(2);
+}
+
+fn commands(harness: &Harness<App>) -> Vec<ViewportCommand> {
+    let output = harness.output().viewport_output.get(&ViewportId::ROOT);
+    output.map(|o| o.commands.clone()).unwrap_or_default()
+}
+
+#[test]
+fn closing_waits_for_the_current_item_and_stays_open_after_a_failure() {
+    for fails in [false, true] {
+        let lab = Lab::codex(&[A, B]);
+        if fails {
+            lab.script(A, &["fail".into()]);
+        } else {
+            lab.deletes(A, &[A], &[A]);
+        }
+        let (mut harness, go) = window(&lab);
+        select_and(&mut harness, "Delete selected");
+        click_confirm(&mut harness, "Permanently delete 2 sessions");
+        wait_for(&mut harness, "Working on item 1 of 2");
+        let viewports = &mut harness.input_mut().viewports;
+        let root = viewports.entry(ViewportId::ROOT).or_default();
+        root.events.push(ViewportEvent::Close);
+        harness.step();
+        assert!(commands(&harness).contains(&ViewportCommand::CancelClose));
+        harness.step();
+        assert!(shows(&harness, "The window closes after the current item."));
+        go.send(()).unwrap();
+        let mut closed = false;
+        let start = Instant::now();
+        while !shows(&harness, "Back to sessions") {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            harness.step();
+            closed |= commands(&harness).contains(&ViewportCommand::Close);
+        }
+        assert_eq!(closed, !fails);
+        assert_eq!(shows(&harness, "Failed: Unnamed session"), fails);
+        assert_eq!(lab.log(), [A], "B was not started");
+    }
+}
+
+#[test]
+fn a_partial_result_shows_its_reason_and_leftovers() {
+    let lab = Lab::codex(&[A, B]);
+    // The file goes, the row in the database stays.
+    lab.deletes(A, &[A], &[]);
+    let (mut harness, go) = window(&lab);
+    drop(go);
+    select_and(&mut harness, "Delete selected");
+    click_confirm(&mut harness, "Permanently delete 2 sessions");
+    wait_for(&mut harness, "Not everything was done");
+    assert!(!shows(&harness, "Everything was done"));
+    assert!(shows(&harness, "Only partly done: 1 · Skipped: 1"));
+    assert!(shows(&harness, "Only partly done: Unnamed session"));
+    assert!(shows(
+        &harness,
+        "ended without an error, but something is still there"
+    ));
+    assert!(shows(&harness, "Left: 1 row(s) of"));
+}
+
+#[test]
+fn blocked_items_have_their_whole_reason() {
+    let lab = claude();
+    let own = lab.fixture.home(&format!("tasks/{A}/CLAUDE.md"));
+    write(&own, "mine");
+    let (mut harness, _go) = window(&lab);
+    select_and(&mut harness, "Delete selected");
+    let reason = format!(
+        "{} can be your own file; move it somewhere else first",
+        own.display()
+    );
+    // It is wrapped, not cut.
+    let line = harness.get_by_label(&reason).rect();
+    assert!(line.right() <= 680.0 && line.height() > 20.0, "{line}");
+    for text in [
+        "This cannot be undone",
+        "Project memory is kept.",
+        "Can stay behind",
+        "Is kept",
+        "File: ",
+    ] {
+        assert!(shows(&harness, text), "{text}");
+    }
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+    assert!(shows(&harness, "Select all"));
+    assert!(own.exists());
+}
+
+#[test]
+fn archiving_does_not_look_like_deleting() {
+    let lab = Lab::codex(&[A]);
+    let (mut harness, _go) = window(&lab);
+    select_and(&mut harness, "Archive selected");
+    assert!(shows(&harness, "Archiving is not deletion."));
+    assert!(shows(&harness, "Will be archived"));
+    assert!(!shows(&harness, "cannot be undone"));
+    assert!(!shows(&harness, "ermanently"));
+    assert_eq!(lab.log(), [""; 0]);
+}
+
+#[test]
+fn a_long_plan_is_drawn_in_part_and_can_be_scrolled_to_its_end() {
+    let lab = Lab::codex(&[]);
+    let (mut harness, _go) = window(&lab);
+    harness.set_size(egui::vec2(680.0, 400.0));
+    let names: Vec<_> = (0..3000)
+        .map(|number| format!("item-{number:04}"))
+        .collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let ctx = harness.ctx.clone();
+    let request = Request::Delete(ids(&names));
+    harness.state_mut().request(request, &ctx);
+    wait_for(&mut harness, "item-0000");
+    assert!(harness.get_all_by_label_contains("item-").count() < 30);
+    harness.hover_at(egui::pos2(300.0, 250.0));
+    for _ in 0..3 {
+        harness.event(Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -1e7),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(10);
+    }
+    assert!(shows(&harness, "item-2999"));
+    assert!(
+        fs::read_dir(lab.fixture.path("bin"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+}

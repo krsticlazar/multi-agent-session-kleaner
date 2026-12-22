@@ -562,7 +562,7 @@ fn data_sections(loaded: &Loaded, sessions: &[&Session], details: &mut Details) 
     }
 }
 
-fn kept_text(kept: &Kept) -> String {
+pub fn kept_text(kept: &Kept) -> String {
     let size = kept.size.map_or("size unknown".into(), size_text);
     format!("{} ({size}): {}", path_text(&kept.path), kept.reason)
 }

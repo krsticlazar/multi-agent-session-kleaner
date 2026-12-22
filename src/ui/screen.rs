@@ -1,8 +1,17 @@
-//! The main screen. It shows inventories and keeps the selection; it changes no data.
+//! The main screen. It shows inventories and keeps the selection; it changes no data itself.
 
 use std::{
-    sync::mpsc::{Receiver, TryRecvError, channel},
+    ffi::OsString,
+    sync::{
+        Arc,
+        mpsc::{Receiver, TryRecvError, channel},
+    },
     thread,
+};
+#[cfg(windows)]
+use std::{
+    io,
+    path::{Path, PathBuf},
 };
 
 use eframe::egui::{
@@ -11,6 +20,8 @@ use eframe::egui::{
     vec2,
 };
 
+#[cfg(windows)]
+use super::action::{Action, Event, Request};
 use super::{
     fonts, icons, theme,
     view::{
@@ -20,8 +31,10 @@ use super::{
     },
     widgets,
 };
+#[cfg(windows)]
+use crate::run;
 use crate::{
-    inventory::{self, Cache, ProviderData},
+    inventory::{self, Cache},
     model::{Provider, RootState, RunState},
     proc::Processes,
 };
@@ -37,9 +50,41 @@ const LINES: usize = 200;
 
 type Scan = (Cache, [Loaded; 2]);
 
-#[derive(Default)]
+type Lookup = dyn Fn(&str) -> Option<OsString> + Send + Sync;
+#[cfg(windows)]
+type Find = dyn Fn(Provider, &Path) -> io::Result<run::Program> + Send + Sync;
+
+/// How the window reaches the outside world, so that tests never reach a real provider.
+pub struct World {
+    pub env: Box<Lookup>,
+    pub processes: fn() -> Processes,
+    #[cfg(windows)]
+    pub find: Box<Find>,
+    /// See `execute::Access`.
+    #[cfg(windows)]
+    pub folder: PathBuf,
+}
+
+impl World {
+    fn real() -> Self {
+        Self {
+            env: Box::new(|name| std::env::var_os(name)),
+            processes: Processes::read,
+            #[cfg(windows)]
+            find: Box::new(run::find),
+            // Not the temp folder: it is inside the home folder, which can itself be a project.
+            #[cfg(windows)]
+            folder: std::env::var_os("SystemRoot").map_or_else(std::env::temp_dir, PathBuf::from),
+        }
+    }
+}
+
 pub struct App {
-    pub glass: bool,
+    glass: bool,
+    world: Arc<World>,
+    /// Shown instead of the main screen from the request until its results are closed.
+    #[cfg(windows)]
+    action: Option<Action>,
     /// Codex and Claude Code, or `None` before the first scan ends.
     loaded: Option<[Loaded; 2]>,
     tabs: [Tab; 2],
@@ -51,7 +96,7 @@ pub struct App {
     details: Option<Details>,
 }
 
-fn name(provider: Provider) -> &'static str {
+pub fn name(provider: Provider) -> &'static str {
     match provider {
         Provider::Codex => "Codex",
         Provider::Claude => "Claude Code",
@@ -60,20 +105,55 @@ fn name(provider: Provider) -> &'static str {
 
 impl App {
     pub fn start(glass: bool, ctx: &egui::Context) -> Self {
-        let mut app = Self {
-            glass,
-            ..Self::default()
-        };
+        let mut app = Self::new(glass, World::real());
         app.refresh(ctx);
         app
     }
 
-    /// The inventory and the selected session IDs of the provider that is shown.
-    // For the confirmation step, which plans from these.
-    pub fn selection(&self) -> Option<(&ProviderData, Vec<String>)> {
-        let loaded = &self.loaded.as_ref()?[self.current];
+    fn new(glass: bool, world: World) -> Self {
+        Self {
+            glass,
+            world: Arc::new(world),
+            #[cfg(windows)]
+            action: None,
+            loaded: None,
+            tabs: Default::default(),
+            current: 0,
+            scan: None,
+            cache: Cache::default(),
+            failed: false,
+            chosen: None,
+            details: None,
+        }
+    }
+
+    /// The selected session IDs of the provider that is shown.
+    fn selection(&self) -> Vec<String> {
         let selected = &self.tabs[self.current].selected;
-        Some((&loaded.data, selected.iter().cloned().collect()))
+        selected.iter().cloned().collect()
+    }
+
+    /// Makes a plan. Nothing changes before the user confirms it.
+    #[cfg(windows)]
+    fn request(&mut self, request: Request, ctx: &egui::Context) {
+        // A scan has the cache.
+        if self.scan.is_some() || self.action.is_some() {
+            return;
+        }
+        let provider = [Provider::Codex, Provider::Claude][self.current];
+        let cache = std::mem::take(&mut self.cache);
+        self.action = Some(Action::plan(&self.world, provider, request, cache, ctx));
+    }
+
+    /// Takes what the threads have finished. It also runs while the window is hidden.
+    fn tick(&mut self, ctx: &egui::Context) {
+        self.receive();
+        #[cfg(windows)]
+        match self.action.as_mut().and_then(|action| action.tick(ctx)) {
+            Some(Event::Planned(cache)) => self.cache = cache,
+            Some(Event::Finished) => self.refresh(ctx),
+            None => {}
+        }
     }
 
     /// Reads both providers again, away from the interface thread.
@@ -84,11 +164,11 @@ impl App {
         let (sender, receiver) = channel();
         let mut cache = std::mem::take(&mut self.cache);
         let ctx = ctx.clone();
+        let world = self.world.clone();
         self.failed = false;
         self.scan = Some(receiver);
         thread::spawn(move || {
-            let env = |name: &str| std::env::var_os(name);
-            let data = inventory::collect_cached(&env, &mut cache, Processes::read);
+            let data = inventory::collect_cached(&*world.env, &mut cache, world.processes);
             let _ = sender.send((cache, data.map(Loaded::new)));
             ctx.request_repaint();
         });
@@ -254,7 +334,7 @@ impl App {
         }
     }
 
-    fn footer(&self, ui: &mut Ui) {
+    fn footer(&mut self, ui: &mut Ui) {
         let Some(loaded) = &self.loaded else { return };
         let loaded = &loaded[self.current];
         let tab = &self.tabs[self.current];
@@ -271,6 +351,71 @@ impl App {
                 problem(ui, theme::WAITING, &text);
             }
         });
+        #[cfg(windows)]
+        self.selection_actions(ui);
+    }
+
+    #[cfg(windows)]
+    fn selection_actions(&mut self, ui: &mut Ui) {
+        let mut request: Option<fn(Vec<String>) -> Request> = None;
+        let ready = self.scan.is_none() && !self.tabs[self.current].selected.is_empty();
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(ready, |ui| {
+                if self.current == 0 {
+                    if widgets::button(ui, Some(icons::INBOX), "Archive selected").clicked() {
+                        request = Some(Request::Archive);
+                    }
+                    if widgets::button(ui, None, "Unarchive selected").clicked() {
+                        request = Some(Request::Unarchive);
+                    }
+                }
+                if widgets::danger_button(ui, Some(icons::TRASH), "Delete selected").clicked() {
+                    request = Some(Request::Delete);
+                }
+            });
+            if self.current == 1 {
+                let reason = "Claude Code has no command to archive a session.";
+                ui.label(egui::RichText::new(reason).color(theme::TEXT_SECONDARY));
+            }
+        });
+        if let Some(request) = request {
+            self.request(request(self.selection()), ui.ctx());
+        }
+    }
+
+    /// For the project in the details.
+    #[cfg(windows)]
+    fn project_actions(&mut self, ui: &mut Ui) {
+        let (Some(Chosen::Project(key)), Some(loaded)) = (&self.chosen, &self.loaded) else {
+            return;
+        };
+        let mut projects = loaded[self.current].data.projects.iter();
+        let Some(path) = projects
+            .find(|project| project_key(project) == *key)
+            .and_then(|project| project.path.clone())
+        else {
+            ui.label(
+                "These sessions have no known project. Select them in the list to delete them.",
+            );
+            return;
+        };
+        let mut request: Option<fn(PathBuf) -> Request> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(self.scan.is_none(), |ui| {
+                let trash = Some(icons::TRASH);
+                if widgets::danger_button(ui, trash, "Delete all its sessions").clicked() {
+                    request = Some(Request::DeleteProject);
+                }
+                if self.current == 1
+                    && widgets::danger_button(ui, trash, "Purge with memory").clicked()
+                {
+                    request = Some(Request::Purge);
+                }
+            });
+        });
+        if let Some(request) = request {
+            self.request(request(path), ui.ctx());
+        }
     }
 
     fn list(&mut self, ui: &mut Ui) {
@@ -432,6 +577,9 @@ impl App {
             },
             |ui| close = widgets::button(ui, Some(icons::X), "Close details").clicked(),
         );
+        #[cfg(windows)]
+        self.project_actions(ui);
+        let Some(details) = &self.details else { return };
         egui::ScrollArea::vertical()
             .id_salt(("details", &self.chosen.as_ref().map(|c| format!("{c:?}"))))
             .auto_shrink(false)
@@ -468,13 +616,20 @@ impl App {
     }
 
     fn draw(&mut self, ui: &mut Ui) {
-        self.receive();
         widgets::paint_backdrop(
             &ui.ctx().layer_painter(egui::LayerId::background()),
             ui.ctx().content_rect(),
             self.glass,
         );
         let frame = egui::Frame::new().inner_margin(egui::Margin::symmetric(theme::M4, theme::M2));
+        #[cfg(windows)]
+        if let Some(action) = &mut self.action {
+            if action.show(ui, frame) {
+                self.action = None;
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
         egui::Panel::top("header")
             .frame(frame)
             .show(ui, |ui| self.header(ui));
@@ -506,6 +661,10 @@ impl eframe::App for App {
         } else {
             theme::CANVAS.to_normalized_gamma_f32()
         }
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tick(ctx);
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -863,6 +1022,9 @@ fn empty(ui: &mut Ui, loaded: &Loaded, filtered: bool) {
     widgets::empty_state(ui, icons::INBOX, &title, detail.as_deref());
 }
 
+#[cfg(all(test, windows))]
+#[path = "action_tests.rs"]
+mod action_tests;
 #[cfg(test)]
 #[path = "screen_tests.rs"]
 mod tests;
