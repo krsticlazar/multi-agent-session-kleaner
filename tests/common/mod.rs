@@ -13,6 +13,8 @@ mod claude_delete;
 #[cfg(windows)]
 mod claude_interactive;
 #[cfg(windows)]
+mod claude_purge;
+#[cfg(windows)]
 mod codex_delete;
 #[cfg(windows)]
 pub mod mock;
