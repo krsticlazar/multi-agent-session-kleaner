@@ -114,6 +114,7 @@ fn program(name: &str, dirs: &[PathBuf], forbidden: &[&Path]) -> io::Result<Path
 }
 
 const STOP_GRACE: Duration = Duration::from_secs(2);
+const LOCK_WAIT: Duration = Duration::from_secs(60);
 
 fn wait_for_exit(child: &mut Child, timeout: Duration) -> io::Result<Option<ExitStatus>> {
     let start = Instant::now();
@@ -354,7 +355,16 @@ pub fn run_in(
     let exit = stop_job(&job, &mut child)?;
     let (stdout, stderr) = (read_capture(stdout)?, read_capture(stderr)?);
     if provider {
-        unmentioned(&home, sandbox.root(), &stdout, &stderr)?;
+        // Another provider run in this sandbox can hold or remove files. Wait for it to finish.
+        let start = Instant::now();
+        loop {
+            match unmentioned(&home, sandbox.root(), &stdout, &stderr) {
+                Err(error) if error.raw_os_error().is_some() && start.elapsed() < LOCK_WAIT => {
+                    thread::sleep(Duration::from_millis(100));
+                }
+                result => break result?,
+            }
+        }
     }
     Ok(RunOutput {
         program: executable,

@@ -12,7 +12,7 @@ use std::{
 
 const TOOLS: &str = "Read,Write,Edit,Grep,Agent,TaskCreate";
 
-fn is_session_id(id: &str) -> bool {
+pub(super) fn is_session_id(id: &str) -> bool {
     id.len() == 36
         && id.bytes().enumerate().all(|(i, b)| match i {
             8 | 13 | 18 | 23 => b == b'-',
@@ -30,11 +30,8 @@ fn carries(path: &Path, id: &str) -> bool {
     })
 }
 
-/// Removes one file or one empty folder of session `id`. `path` is relative to the sandbox.
-fn remove_owned(sandbox: &Sandbox, path: &Path, id: &str) -> io::Result<()> {
-    if !is_session_id(id) || !carries(path, id) {
-        return Err(refused());
-    }
+/// Resolves `path`, relative to the sandbox, and refuses links and anything outside it.
+pub(super) fn inside(sandbox: &Sandbox, path: &Path) -> io::Result<(PathBuf, fs::Metadata)> {
     let full = sandbox.root().join(path);
     let root = sandbox.guard().check(sandbox.root())?;
     let resolved = sandbox.guard().check(&full)?;
@@ -43,6 +40,15 @@ fn remove_owned(sandbox: &Sandbox, path: &Path, id: &str) -> io::Result<()> {
     if link(&metadata) || !contains(&root, &resolved) || resolved != root.join(path) {
         return Err(refused());
     }
+    Ok((full, metadata))
+}
+
+/// Removes one file or one empty folder of session `id`. `path` is relative to the sandbox.
+fn remove_owned(sandbox: &Sandbox, path: &Path, id: &str) -> io::Result<()> {
+    if !is_session_id(id) || !carries(path, id) {
+        return Err(refused());
+    }
+    let (full, metadata) = inside(sandbox, path)?;
     if metadata.is_dir() {
         fs::remove_dir(full)
     } else {
@@ -170,7 +176,11 @@ fn candidates(session: &Session, files: &Snapshot) -> Vec<PathBuf> {
 }
 
 /// Lists where `needle` appears, without printing any content.
-fn mentions(root: &Path, files: &Snapshot, needle: &str) -> Vec<(PathBuf, &'static str)> {
+pub(super) fn mentions(
+    root: &Path,
+    files: &Snapshot,
+    needle: &str,
+) -> Vec<(PathBuf, &'static str)> {
     let mut found = Vec::new();
     for (path, state) in files {
         if path.to_string_lossy().contains(needle) {
@@ -192,7 +202,7 @@ fn mentions(root: &Path, files: &Snapshot, needle: &str) -> Vec<(PathBuf, &'stat
     found
 }
 
-fn print_list<T: std::fmt::Debug>(title: &str, items: impl IntoIterator<Item = T>) {
+pub(super) fn print_list<T: std::fmt::Debug>(title: &str, items: impl IntoIterator<Item = T>) {
     println!("\n== {title}");
     let mut empty = true;
     for item in items {
@@ -222,7 +232,7 @@ fn print_marked(title: &str, root: &Path, files: &Snapshot, paths: &[PathBuf], a
     );
 }
 
-fn print_diff(title: &str, before: &Snapshot, after: &Snapshot) {
+pub(super) fn print_diff(title: &str, before: &Snapshot, after: &Snapshot) {
     let result = diff(before, after);
     print_list(&format!("{title}: added"), result.added);
     print_list(&format!("{title}: changed"), result.changed);

@@ -80,6 +80,22 @@ data: {{"type":"message_stop"}}
     )
 }
 
+/// The Responses API event stream for one call of a tool in `namespace`.
+pub fn function_call(id: &str, namespace: &str, name: &str, arguments: &str) -> String {
+    format!(
+        r#"event: response.created
+data: {{"type":"response.created","response":{{"id":"resp_mock"}}}}
+
+event: response.output_item.done
+data: {{"type":"response.output_item.done","output_index":0,"item":{{"type":"function_call","call_id":"{id}","namespace":"{namespace}","name":"{name}","arguments":{arguments:?}}}}}
+
+event: response.completed
+data: {{"type":"response.completed","response":{{"id":"resp_mock","usage":{{"input_tokens":10,"output_tokens":4,"total_tokens":14,"input_tokens_details":{{"cached_tokens":0}},"output_tokens_details":{{"reasoning_tokens":0}}}}}}}}
+
+"#
+    )
+}
+
 pub struct Mock {
     address: SocketAddr,
     requests: Arc<Mutex<Vec<String>>>,
@@ -92,8 +108,11 @@ impl Mock {
         Self::start_with(|_| None)
     }
 
-    /// `reply` gets each `/v1/messages` body and may answer with its own event stream.
-    pub fn start_with(reply: impl Fn(&str) -> Option<String> + Send + 'static) -> io::Result<Self> {
+    /// `reply` gets each `/v1/messages` and `/v1/responses` body and may answer with its own event
+    /// stream. It may block: every request has its own thread.
+    pub fn start_with(
+        reply: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let address = listener.local_addr()?;
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -101,15 +120,20 @@ impl Mock {
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&stopping);
         let worker = thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(stream) = stream else { break };
-                if stop.load(Ordering::Relaxed) {
-                    break;
+            let (log, reply) = (&log, &reply);
+            thread::scope(|scope| {
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else { break };
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    scope.spawn(move || {
+                        if let Err(error) = serve(stream, log, reply) {
+                            eprintln!("mock HTTP error: {error}");
+                        }
+                    });
                 }
-                if let Err(error) = serve(stream, &log, &reply) {
-                    eprintln!("mock HTTP error: {error}");
-                }
-            }
+            });
         });
         Ok(Self {
             address,
@@ -178,14 +202,18 @@ fn serve(
     reader.take(length).read_to_end(&mut request)?;
     let messages;
     let (status, content_type, body) = match (method.as_str(), path.as_str()) {
-        ("POST", "/v1/messages") => {
+        ("POST", "/v1/messages" | "/v1/responses") => {
+            let default = if path == "/v1/messages" {
+                ANTHROPIC
+            } else {
+                OPENAI
+            };
             // Claude Code merges messages that share an ID, so each reply gets its own.
             messages = reply(&String::from_utf8_lossy(&request))
-                .unwrap_or_else(|| ANTHROPIC.to_owned())
+                .unwrap_or_else(|| default.to_owned())
                 .replace("msg_mock", &format!("msg_mock_{number}"));
             ("200 OK", "text/event-stream", messages.as_str())
         }
-        ("POST", "/v1/responses") => ("200 OK", "text/event-stream", OPENAI),
         ("POST", "/v1/messages/count_tokens") => {
             ("200 OK", "application/json", r#"{"input_tokens":10}"#)
         }

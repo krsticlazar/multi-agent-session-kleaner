@@ -11,6 +11,8 @@ use std::{
 #[cfg(windows)]
 mod claude_delete;
 #[cfg(windows)]
+mod codex_delete;
+#[cfg(windows)]
 pub mod mock;
 #[cfg(windows)]
 pub mod process;
