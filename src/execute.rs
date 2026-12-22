@@ -4,17 +4,17 @@
 use crate::{
     codex,
     inventory::{self, Cache, ProviderData},
-    model::{Provider, Root, RootKind, Session},
+    model::{Root, RootKind, RootState, Session},
     plan::{
-        self, Acknowledgement, ConfirmedPlan, DryRun, Method, Operation, PlannedFile,
-        PlannedFolder, Request, SAFE_PURGE, check_paths, unpacked,
+        self, ConfirmedPlan, Contents, DryRun, Method, Operation, PlannedFile, PlannedFolder,
+        Request, SAFE_PURGE, check_paths, unpacked,
     },
     proc::Processes,
     run::{self, Outcome, Program},
     store::Env,
 };
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
@@ -109,9 +109,7 @@ impl Done {
 pub fn execute(plan: ConfirmedPlan, access: &Access) -> Report {
     let mut executor = Executor {
         access,
-        provider: plan.provider,
-        accepted: &plan.acknowledgements,
-        warnings: &plan.warnings,
+        plan: &plan,
         cache: Cache::default(),
     };
     let mut results: Vec<ItemResult> = Vec::new();
@@ -147,6 +145,8 @@ pub fn execute(plan: ConfirmedPlan, access: &Access) -> Report {
         .map(|session| session.id.as_str())
         .collect();
     let unseen = data.notes.iter().find(|note| !plan.notes.contains(note));
+    // In another place, a session that is not listed proves nothing.
+    let certain = unseen.is_none() && same_roots(&plan, &data);
     for (result, operation) in results.iter_mut().zip(&plan.operations) {
         if archives(&operation.method).is_some() {
             // Its files have moved, so they are measured where they are now.
@@ -155,10 +155,21 @@ pub fn execute(plan: ConfirmedPlan, access: &Access) -> Report {
             // None if it is not listed at all.
             result.after = own.map(Session::size).reduce(|a, b| a + b);
         }
+        let mut sessions = operation.sessions.iter();
+        if result.status == Status::Skipped
+            && certain
+            && let Some(gone) = sessions.find(|session| !listed.contains(session.id.as_str()))
+        {
+            result.status = Status::Unknown;
+            let reason = format!(
+                "the data of {} is gone, although MASKL did not run anything for it",
+                gone.id
+            );
+            add_reason(&mut result.reason, &reason);
+        }
         if result.status != Status::Deleted {
             continue;
         }
-        let mut sessions = operation.sessions.iter();
         if let Some(back) = sessions.find(|session| listed.contains(session.id.as_str())) {
             result.status = Status::Partial;
             let reason = format!("{} is listed again after it was deleted", back.id);
@@ -238,11 +249,34 @@ fn parse_dry_run(output: &run::Output) -> Result<DryRun, String> {
     }
 }
 
+fn ready(roots: &[Root], kind: RootKind) -> Option<&Path> {
+    let mut roots = roots.iter().filter(|root| root.kind == kind);
+    roots.find_map(Root::ready)
+}
+
+/// Whether the storage is where it was when the plan was made. A root can be a link, so its target
+/// counts too.
+fn same_roots(plan: &Contents, data: &ProviderData) -> bool {
+    let planned = plan.roots.iter().zip(&plan.targets);
+    let mut both = planned.zip(data.roots.iter().zip(&data.targets));
+    plan.roots.len() == data.roots.len()
+        && both.all(|((old, old_target), (new, new_target))| {
+            old.kind == new.kind
+                && match (&old.state, &new.state) {
+                    (RootState::Ready(a), RootState::Ready(b)) => {
+                        a == b && old_target == new_target && new_target.is_some()
+                    }
+                    // Codex creates a folder when it needs it.
+                    (RootState::Missing(a), RootState::Ready(b)) => a == b && new_target.is_some(),
+                    (a, b) => a == b,
+                }
+        })
+}
+
 /// Whether this is exactly what the dry run of Claude Code 2.1.355 answers if it finds nothing of the
 /// project, neither its own files nor entries in the shared ones.
 fn nothing_left(output: &run::Output, project: &Path, roots: &[Root]) -> bool {
-    let home = roots.iter().find(|root| root.kind == RootKind::ClaudeHome);
-    let Some(home) = home.and_then(Root::ready) else {
+    let Some(home) = ready(roots, RootKind::ClaudeHome) else {
         return false;
     };
     let (project, home) = (project.display(), home.display());
@@ -280,9 +314,7 @@ fn problem(output: &run::Output) -> Option<(Status, String)> {
 
 struct Executor<'a> {
     access: &'a Access<'a>,
-    provider: Provider,
-    accepted: &'a [Acknowledgement],
-    warnings: &'a [String],
+    plan: &'a Contents,
     cache: Cache,
 }
 
@@ -311,7 +343,12 @@ impl Executor<'_> {
 
     fn collect(&mut self) -> ProviderData {
         let access = self.access;
-        inventory::collect_one(access.env, self.provider, &mut self.cache, access.processes)
+        inventory::collect_one(
+            access.env,
+            self.plan.provider,
+            &mut self.cache,
+            access.processes,
+        )
     }
 
     fn find(&self) -> Result<Program, String> {
@@ -326,16 +363,19 @@ impl Executor<'_> {
         request: &Request,
     ) -> Result<(ProviderData, Operation), String> {
         let data = self.collect();
+        if !same_roots(self.plan, &data) {
+            return Err("the provider's data is in another place since the preview".into());
+        }
         let fresh = plan::plan(&data, program.version, request, &check_paths);
         if let Some(blocked) = fresh.blocked.first() {
             return Err(blocked.reasons.join("; "));
         }
         let mut needed = fresh.acknowledgements.iter();
-        if !needed.all(|needed| self.accepted.contains(needed)) {
+        if !needed.all(|needed| self.plan.acknowledgements.contains(needed)) {
             return Err("the program's version has changed since the preview".into());
         }
         let mut warnings = fresh.warnings.iter();
-        if let Some(new) = warnings.find(|warning| !self.warnings.contains(warning)) {
+        if let Some(new) = warnings.find(|warning| !self.plan.warnings.contains(warning)) {
             return Err(format!("this is new since the preview: {new}"));
         }
         let operation = fresh.operations.first().cloned();
@@ -359,7 +399,8 @@ impl Executor<'_> {
     }
 
     fn delete_with_codex(&mut self, operation: &Operation, commands: &[Vec<String>]) -> Done {
-        let mut before = None;
+        // The inventory and the rows before the first command.
+        let mut before: Option<(ProviderData, Found)> = None;
         let mut failure = None;
         // The sessions that Codex says it deleted.
         let mut reported = Vec::new();
@@ -369,14 +410,22 @@ impl Executor<'_> {
                 .and_then(|program| Ok((self.recheck(&program, operation, at)?, program)));
             let program = match checked {
                 Ok((data, program)) => {
-                    // Without readable databases, the result could not be checked.
-                    if before.is_none()
-                        && let Err(reason) = scan(operation, &data.roots)
-                    {
-                        failure = Some((Status::Failed, reason));
-                        break;
+                    if let Some((before, _)) = &before {
+                        if !lost_in_codex(operation, before, &data.codex_state).is_empty() {
+                            let reason = "it was stopped before its next command";
+                            failure = Some((Status::Failed, reason.into()));
+                            break;
+                        }
+                    } else {
+                        // Without readable databases, the result could not be checked.
+                        match scan(operation, &data.roots) {
+                            Ok(found) => before = Some((data, found)),
+                            Err(reason) => {
+                                failure = Some((Status::Failed, reason));
+                                break;
+                            }
+                        }
                     }
-                    before.get_or_insert(data);
                     program
                 }
                 Err(reason) => {
@@ -398,11 +447,11 @@ impl Executor<'_> {
             }
             reported.extend(command.last().map(String::as_str));
         }
-        let Some(before) = before else {
+        let Some((before, rows)) = before else {
             let reason = failure.map_or("there is nothing to run".into(), |(_, reason)| reason);
             return Done::untouched(Status::Skipped, reason);
         };
-        verify_codex(operation, &before, &reported, failure)
+        verify_codex(operation, &before, &rows, &reported, failure)
     }
 
     /// Moves one session into the archive, or back if `archived` is false.
@@ -442,7 +491,7 @@ impl Executor<'_> {
         if let Err(reason) = checked {
             return Done::untouched(Status::Skipped, reason);
         }
-        let failure = remove(&operation.files, &operation.folders)
+        let failure = remove(&operation.files, &operation.folders, self.access.processes)
             .err()
             .map(|reason| (Status::Failed, reason));
         let left = remaining(operation);
@@ -468,7 +517,7 @@ impl Executor<'_> {
             dry_run: dry_run(&program, project, access.folder, access.timeout),
         };
         let before = match self.plan_again(&program, &request) {
-            // Everything, also the notes of the dry run and the size of the memory.
+            // Everything, also the notes of the dry run and the files of the memory.
             Ok((data, fresh)) if fresh == *operation => data,
             Ok((_, fresh)) if fresh.method != operation.method => {
                 return skipped("the dry run has changed since the preview".into());
@@ -476,11 +525,10 @@ impl Executor<'_> {
             Ok(_) => return skipped("the project's data has changed since the preview".into()),
             Err(reason) => return skipped(reason),
         };
-        let memory = || -> Vec<_> {
-            let memory = purged_memory(operation).filter(|path| !is_gone(path));
-            memory.map(|path| (size(&path).ok(), path)).collect()
-        };
-        let memory_before = memory();
+        // A purge also removes the data of an open session.
+        if let Some(reason) = (access.processes)().claude_running() {
+            return skipped(reason.into());
+        }
         let output = run::run(
             &program.path,
             &command[1..],
@@ -488,12 +536,10 @@ impl Executor<'_> {
             access.timeout,
             OUTPUT_LIMIT,
         );
-        let memory_after = memory();
         let left = remaining(operation);
         let total = operation.files.len() + operation.folders.len();
         let gone = total - left.len();
-        let memory_left = memory_after.iter().map(|(_, path)| shown(path.clone()));
-        let left: Vec<_> = left.into_iter().chain(memory_left).collect();
+
         let failure = problem(&output);
         let mut done = judge(gone, total, failure, left, lost(operation, &before));
 
@@ -503,7 +549,7 @@ impl Executor<'_> {
             let now = again().and_then(|output| parse_dry_run(&output));
             let same = matches!((&operation.method, now),
                 (Method::Purge { dry_run, .. }, Ok(now)) if *dry_run == now);
-            if !same || memory_before != memory_after {
+            if !same {
                 done.status = Status::Partial;
                 done.reason += "; some of the project's other data is gone or cannot be checked";
             }
@@ -526,9 +572,17 @@ impl Executor<'_> {
                         done.leftovers.extend(still);
                     }
                 }
-                Err(_) => done
-                    .leftovers
-                    .push("the prompts and the settings entry were not checked".into()),
+                Err(reason) => {
+                    done.status = Status::Unknown;
+                    done.surprise = true;
+                    let reason = format!("the result cannot be checked: {reason}");
+                    add_reason(&mut done.reason, &reason);
+                    if let Some(copies) = kept_copies(operation) {
+                        add_reason(&mut done.reason, &copies);
+                    }
+                    let unchecked = "the prompts and the settings entry were not checked";
+                    done.leftovers.push(unchecked.into());
+                }
             }
         }
         checked_roots(operation, done)
@@ -565,10 +619,7 @@ fn space(operation: &Operation) -> Option<u64> {
         .files
         .iter()
         .map(|planned| size(&planned.file.path));
-    let purge = matches!(operation.method, Method::Purge { .. });
-    let memory = purged_memory(operation).filter(|_| purge);
-    let memory = memory.map(|path| size(&path));
-    files.chain(memory).sum::<io::Result<u64>>().ok()
+    files.sum::<io::Result<u64>>().ok()
 }
 
 /// What carries the ID of a deleted session but is not proven to be only its own, such as a copy of
@@ -609,10 +660,18 @@ fn is_rest(planned: &Operation, fresh: &Operation, done: usize) -> bool {
 }
 
 /// Deletes the files one by one, then the empty folders, and stops at the first problem.
-fn remove(files: &[PlannedFile], folders: &[PlannedFolder]) -> Result<(), String> {
+fn remove(
+    files: &[PlannedFile],
+    folders: &[PlannedFolder],
+    processes: &dyn Fn() -> Processes,
+) -> Result<(), String> {
     for (at, file) in files.iter().enumerate() {
-        // The last file is the transcript. It stays if anything appeared in the session's folders.
+        // The last file is the transcript. It stays if Claude Code was started in the meantime or
+        // anything appeared in the session's folders.
         let last = at + 1 == files.len();
+        if last && let Some(reason) = processes().claude_running() {
+            return Err(reason.into());
+        }
         check_paths(slice::from_ref(file), if last { folders } else { &[] })?;
         // Windows has no delete that also checks the file, so a very small gap remains here.
         let path = &file.file.path;
@@ -670,22 +729,6 @@ fn remaining(operation: &Operation) -> Vec<String> {
     paths.map(|path| shown(path.clone())).collect()
 }
 
-/// The memory folders beside the transcripts, unless the plan keeps them.
-fn purged_memory(operation: &Operation) -> impl Iterator<Item = PathBuf> {
-    let transcripts: BTreeSet<_> = operation
-        .files
-        .iter()
-        .map(|planned| planned.file.path.as_path())
-        .filter(|path| {
-            let mut sessions = operation.sessions.iter();
-            sessions.any(|s| path.ends_with(format!("{}.jsonl", s.id)))
-        })
-        .filter_map(|path| Some(path.parent()?.join("memory")))
-        .collect();
-    let kept = |path: &PathBuf| operation.kept.iter().any(|kept| kept.path == *path);
-    transcripts.into_iter().filter(move |path| !kept(path))
-}
-
 /// What the plan did not name and is gone too.
 fn lost(operation: &Operation, before: &ProviderData) -> Vec<String> {
     let own: HashSet<_> = operation.sessions.iter().map(|s| s.id.as_str()).collect();
@@ -699,6 +742,22 @@ fn lost(operation: &Operation, before: &ProviderData) -> Vec<String> {
         .filter(|path| is_gone(path))
         .map(|path| format!("{} is gone too, which the plan did not say", path.display()))
         .collect()
+}
+
+/// The same, with the sessions that only Codex's database lists.
+fn lost_in_codex(operation: &Operation, before: &ProviderData, now: &codex::State) -> Vec<String> {
+    let own = operation.sessions.iter().map(|s| s.id.as_str());
+    let expected: HashSet<_> = own
+        .chain(now.threads.iter().map(|t| t.id.as_str()))
+        .collect();
+    let threads = before.codex_state.threads.iter().map(|t| t.id.as_str());
+    let mut lost = lost(operation, before);
+    lost.extend(
+        threads
+            .filter(|id| !expected.contains(id))
+            .map(|id| format!("Codex's database no longer lists {id}, which is not in the plan")),
+    );
+    lost
 }
 
 /// `gone` of `total` parts are gone. `left` and `lost` are everything else that was found.
@@ -763,6 +822,13 @@ fn verify_archive(
         let ([session], [thread]) = (sessions.as_slice(), threads.as_slice()) else {
             return None;
         };
+        let folder = if session.archived {
+            "archived_sessions"
+        } else {
+            "sessions"
+        };
+        let folder = ready(&data.roots, RootKind::CodexHome)?.join(folder);
+        let together = session.files.iter().all(|f| f.path.starts_with(&folder));
         let named = |a: &Path, b: &Path| {
             Path::new(&unpacked(a)).file_name() == Path::new(&unpacked(b)).file_name()
         };
@@ -780,7 +846,8 @@ fn verify_archive(
             .files
             .iter()
             .any(|file| unpacked(&file.path) == path);
-        (same && linked && session.archived == thread.archived).then_some(session.archived)
+        (same && linked && together && session.archived == thread.archived)
+            .then_some(session.archived)
     };
     let place = place(after);
     let (moved, stayed) = (place == Some(archived), place == Some(!archived));
@@ -859,11 +926,14 @@ struct Found {
     /// The ID and the description of rows that say the session is still there.
     unexpected: Vec<(String, String)>,
     leftovers: Vec<String>,
+    /// By database, table and ID, only where Codex does not remove rows by itself.
+    counts: HashMap<(PathBuf, String, String), usize>,
 }
 
 fn scan(operation: &Operation, roots: &[Root]) -> Result<Found, String> {
     let ids: Vec<_> = operation.sessions.iter().map(|s| s.id.as_str()).collect();
     let (mut unexpected, mut leftovers) = (Vec::new(), Vec::new());
+    let mut counts = HashMap::new();
     for database in codex::rows(roots, &ids)? {
         let rows = match database.rows {
             Ok(rows) => rows,
@@ -873,25 +943,32 @@ fn scan(operation: &Operation, roots: &[Root]) -> Result<Found, String> {
             }
             Err(reason) => return Err(reason),
         };
+        let kind = known_database(&database.path).map(|(kind, ..)| kind);
+        let steady = matches!(kind, Some("state" | "thread_history" | "goals" | "queue"));
         for codex::Rows { id, table, count } in rows {
             let file = database.path.display();
             let line = format!("{count} row(s) of {id} in {file}, table {table}");
             if can_stay(&database.path, count) {
                 leftovers.push(line);
             } else {
-                unexpected.push((id, line));
+                unexpected.push((id.clone(), line));
+            }
+            if steady {
+                counts.insert((database.path.clone(), table, id), count);
             }
         }
     }
     Ok(Found {
         unexpected,
         leftovers,
+        counts,
     })
 }
 
 fn verify_codex(
     operation: &Operation,
     before: &ProviderData,
+    rows: &Found,
     reported: &[&str],
     failure: Option<(Status, String)>,
 ) -> Done {
@@ -916,11 +993,12 @@ fn verify_codex(
     let Found {
         unexpected,
         leftovers,
+        counts,
     } = match scan(operation, &before.roots) {
         Ok(found) => found,
         Err(reason) => return uncertain(reason),
     };
-    let (mut gone, mut torn, mut denied) = (0, false, false);
+    let (mut gone, mut torn, mut denied) = (HashSet::new(), false, false);
     let mut left = Vec::new();
     for session in &operation.sessions {
         let id = session.id.as_str();
@@ -934,7 +1012,7 @@ fn verify_codex(
             .partition(|path| is_gone(path));
         let rows: Vec<_> = unexpected.iter().filter(|(of, _)| of == id).collect();
         if present.is_empty() && rows.is_empty() {
-            gone += 1;
+            gone.insert(id);
         } else {
             // It was refused as a whole, or something of it is gone.
             torn |= !missing.is_empty() || !known.contains(id);
@@ -944,20 +1022,42 @@ fn verify_codex(
         left.extend(rows.into_iter().map(|(_, line)| line.clone()));
     }
 
-    let mut lost = lost(operation, before);
-    let own: HashSet<_> = operation.sessions.iter().map(|s| s.id.as_str()).collect();
-    let threads = before.codex_state.threads.iter().map(|t| t.id.as_str());
-    lost.extend(
-        threads
-            .filter(|id| !own.contains(id) && !known.contains(id))
-            .map(|id| format!("Codex's database no longer lists {id}, which is not in the plan")),
-    );
-    let mut done = judge(gone, operation.sessions.len(), failure, left, lost);
+    let fewer = rows.counts.iter().any(|(place, count)| {
+        let (path, _, id) = place;
+        // A row of `state` can also name another session, and goes with that one.
+        let shared = known_database(path).is_some_and(|(kind, ..)| kind == "state");
+        !gone.contains(id.as_str())
+            && (gone.is_empty() || !shared)
+            && counts.get(place).is_none_or(|now| now < count)
+    });
+    torn |= fewer;
+
+    let lost = lost_in_codex(operation, before, &state);
+    let mut done = judge(gone.len(), operation.sessions.len(), failure, left, lost);
+    if fewer {
+        let reason = "some of its rows in Codex's databases are gone";
+        add_reason(&mut done.reason, reason);
+    }
     if torn && done.status == Status::Failed {
         done.status = Status::Partial;
     }
     done.surprise |= torn || denied;
     done.leftovers.extend(leftovers);
+    if let Some(home) = ready(&before.roots, RootKind::CodexHome) {
+        let index = home.join("session_index.jsonl");
+        let index = index.display();
+        match codex::names(home) {
+            Ok(names) => {
+                let ids = operation.sessions.iter().map(|s| &s.id);
+                let listed = ids.filter(|id| names.contains_key(*id));
+                let lines = listed.map(|id| format!("{index} still has an entry for {id}"));
+                done.leftovers.extend(lines);
+            }
+            Err(error) => done
+                .leftovers
+                .push(format!("{index} cannot be read: {error}")),
+        }
+    }
     checked_roots(operation, done)
 }
 
@@ -966,7 +1066,7 @@ mod tests {
     use super::*;
     use crate::{
         plan::{
-            Plan, Version,
+            Acknowledgement, Plan, Version,
             tests::{A, B, C, D, Fixture, ids, tested, write},
         },
         proc::tests::{claude_app, claude_terminal, none},
@@ -1019,6 +1119,8 @@ fn main() {
     struct Lab {
         fixture: Fixture,
         processes: Cell<fn() -> Processes>,
+        /// Claude Code is started after this number of process lists.
+        claude_after: usize,
         version: Cell<Version>,
         timeout: Duration,
         /// Called each time that the program is looked up, with the number of earlier calls.
@@ -1032,6 +1134,7 @@ fn main() {
             Self {
                 fixture,
                 processes: Cell::new(none),
+                claude_after: usize::MAX,
                 version: Cell::new(Version(2, 1, 354)),
                 timeout: Duration::from_secs(30),
                 on_find: Box::new(|_, _| {}),
@@ -1109,9 +1212,17 @@ fn main() {
                 (self.on_find)(&self.fixture, calls.replace(calls.get() + 1));
                 Ok(self.program())
             };
+            let lists = Cell::new(0);
+            let processes = || {
+                if lists.replace(lists.get() + 1) < self.claude_after {
+                    (self.processes.get())()
+                } else {
+                    claude_terminal()
+                }
+            };
             let access = Access {
                 env: &self.fixture.env(),
-                processes: &|| (self.processes.get())(),
+                processes: &processes,
                 find: &find,
                 folder: &self.fixture.path("bin"),
                 timeout: self.timeout,
@@ -1245,6 +1356,143 @@ fn main() {
     }
 
     #[test]
+    fn a_failed_command_that_took_rows_is_partial() {
+        for takes in [true, false] {
+            let lab = Lab::codex(&[A, B]);
+            let history = lab.fixture.path("databases/thread_history_1.sqlite");
+            let database = rusqlite::Connection::open(&history).unwrap();
+            let sql =
+                format!("CREATE TABLE h (thread TEXT); INSERT INTO h VALUES ('{A}'), ('{A}')");
+            database.execute_batch(&sql).unwrap();
+            drop(database);
+            let after = lab.fixture.path("bin/history.sqlite");
+            fs::copy(&history, &after).unwrap();
+            if takes {
+                // One of two rows.
+                let database = rusqlite::Connection::open(&after).unwrap();
+                let sql = "DELETE FROM h WHERE rowid = 1";
+                database.execute(sql, []).unwrap();
+            }
+            let copy = format!("copy|{}|{}", after.display(), history.display());
+            lab.script(A, &[copy, "fail".into()]);
+            lab.deletes(B, &[B], &[B]);
+            let results = lab.delete(&[A, B]);
+            if takes {
+                assert_eq!(statuses(&results), [Partial, Skipped], "{results:?}");
+                assert_reason(&results[0], "rows in Codex's databases are gone");
+            } else {
+                assert_eq!(statuses(&results), [Failed, Deleted], "{results:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_skipped_session_that_is_gone_is_not_just_skipped() {
+        let lab = Lab::codex(&[A, B, C]);
+        lab.deletes(A, &[A, B], &[A, B]);
+        let results = lab.delete(&[A, B, C]);
+        assert_eq!(statuses(&results), [Deleted, Unknown, Skipped]);
+        assert_reason(&results[1], "the batch stopped");
+        assert_reason(&results[1], &format!("the data of {B} is gone"));
+        assert_eq!(lab.log(), [A]);
+    }
+
+    #[test]
+    fn entries_in_the_session_index_are_leftovers() {
+        let lab = Lab::codex(&[A]);
+        let index = lab.fixture.path("codex č 東/session_index.jsonl");
+        let row = |id: &str| format!("{{\"id\":\"{id}\",\"thread_name\":\"a name\"}}\n");
+        write(&index, &(row(A) + &row(B)));
+        lab.deletes(A, &[A], &[A]);
+        let results = lab.delete(&[A]);
+        assert_eq!(statuses(&results), [Deleted], "{results:?}");
+        let entry = format!("{} still has an entry for {A}", index.display());
+        assert_eq!(results[0].leftovers, [entry]);
+
+        // Codex leaves something that is not a file.
+        let lab = Lab::codex(&[A]);
+        let index = lab.fixture.path("codex č 東/session_index.jsonl");
+        lab.deletes(A, &[A], &[A]);
+        let script = lab.fixture.path(&format!("bin/{A}.txt"));
+        let folder = lab.fixture.path("folder");
+        fs::create_dir(&folder).unwrap();
+        let text = fs::read_to_string(&script).unwrap();
+        let rename = format!("rename|{}|{}\n", folder.display(), index.display());
+        fs::write(&script, text + &rename).unwrap();
+        let results = lab.delete(&[A]);
+        // Only the last inventory makes it unknown.
+        assert_eq!(statuses(&results), [Unknown], "{results:?}");
+        assert_reason(&results[0], "the last check is incomplete");
+        assert_eq!(results[0].leftovers.len(), 1, "{results:?}");
+        assert!(results[0].leftovers[0].contains("session_index.jsonl cannot be read"));
+    }
+
+    #[test]
+    fn storage_in_another_place_is_not_touched() {
+        // The Claude home leads to another folder with the same files and times.
+        let lab = claude();
+        let home = lab.fixture.home("");
+        let copies = ["first", "second"].map(|name| lab.fixture.path(name));
+        fs::rename(&home, &copies[0]).unwrap();
+        junction(&home, &copies[0]);
+        let plan = lab.plan(Request::Delete(&ids(&[A, B])));
+        fs::remove_dir(&home).unwrap();
+        fs::rename(&copies[0], &copies[1]).unwrap();
+        junction(&home, &copies[1]);
+        let before = listing(&copies[1]);
+        let results = lab.execute(&plan);
+        assert_eq!(statuses(&results), [Skipped, Skipped], "{results:?}");
+        assert_reason(&results[0], "in another place");
+        assert_eq!(listing(&copies[1]), before);
+
+        // A target that cannot be found out is never the same.
+        let [_, mut data] = lab.fixture.collect();
+        let mut planned = Contents::clone(&tested(&data, Request::Delete(&ids(&[A]))));
+        assert!(same_roots(&planned, &data));
+        planned.targets[0] = None;
+        data.targets[0] = None;
+        assert!(!same_roots(&planned, &data));
+
+        // Codex gets another folder with an equal database, or one without the session.
+        for equal in [true, false] {
+            let lab = Lab::codex(&[A]);
+            lab.deletes(A, &[A], &[A]);
+            let plan = lab.plan(Request::Delete(&ids(&[A])));
+            let other = lab.fixture.path("other");
+            fs::create_dir(&other).unwrap();
+            let source = if equal {
+                lab.fixture.path("databases/state_5.sqlite")
+            } else {
+                fs::remove_file(lab.fixture.rollout(A)).unwrap();
+                lab.fixture.path(&format!("bin/{A}.sqlite"))
+            };
+            fs::copy(source, other.join("state_5.sqlite")).unwrap();
+            let config = format!("sqlite_home = '{}'\n", other.display());
+            write(&lab.fixture.path("codex č 東/config.toml"), &config);
+            let results = lab.execute(&plan);
+            assert_eq!(statuses(&results), [Skipped], "{results:?}");
+            assert_reason(&results[0], "in another place");
+            assert_eq!(lab.log(), [""; 0]);
+        }
+    }
+
+    #[test]
+    fn a_log_folder_can_appear_between_two_sessions() {
+        let mut lab = Lab::codex(&[A, B]);
+        let config = format!("log_dir = '{}'\n", lab.fixture.path("logs").display());
+        write(&lab.fixture.path("codex č 東/config.toml"), &config);
+        lab.deletes(A, &[A], &[A]);
+        lab.deletes(B, &[B], &[A, B]);
+        lab.on_find = Box::new(|fixture, call| {
+            if call == 1 {
+                fs::create_dir(fixture.path("logs")).unwrap();
+            }
+        });
+        let results = lab.delete(&[A, B]);
+        assert_eq!(statuses(&results), [Deleted, Deleted], "{results:?}");
+    }
+
+    #[test]
     fn an_unreadable_database_makes_the_result_unknown() {
         let lab = Lab::codex(&[A, B]);
         let state = lab.fixture.path("databases/state_5.sqlite");
@@ -1296,6 +1544,16 @@ fn main() {
         parent.deletes(C, &[C], &[C, D]);
         let results = parent.delete(&[A, C]);
         assert_eq!(statuses(&results), [Partial, Deleted], "{results:?}");
+
+        // The side chat's command also takes an unrelated session.
+        let damaged = lab();
+        damaged.deletes(D, &[D, C], &[D, C]);
+        damaged.deletes(A, &[A], &[A, C, D]);
+        let results = damaged.delete(&[A]);
+        assert_eq!(statuses(&results), [Partial], "{results:?}");
+        assert_reason(&results[0], "is gone too");
+        assert_eq!(damaged.log(), [D]);
+        assert!(damaged.fixture.rollout(A).exists());
 
         // The parent changes while its side chat is deleted.
         let mut changed = lab();
@@ -1463,6 +1721,19 @@ fn main() {
             assert_eq!(statuses(&results), [first, second], "{results:?}");
             assert_reason(&results[0], reason);
         }
+
+        // One of two files moves back.
+        let lab = Lab::codex(&[B]);
+        lab.fixture.codex(A, true, "", "");
+        let folder = lab.fixture.path("codex č 東/archived_sessions");
+        let name = lab.fixture.rollout(A);
+        let first = folder.join(name.file_name().unwrap());
+        let second = format!("rollout-2026-12-13T12-00-00-{A}_{C}.jsonl");
+        fs::copy(first, folder.join(second)).unwrap();
+        moves(&lab, A, false, true, true);
+        let results = lab.execute(&lab.plan(Request::Unarchive(&ids(&[A]))));
+        assert_eq!(statuses(&results), [Partial], "{results:?}");
+        assert_reason(&results[0], "one clear place");
 
         let mut lab = Lab::codex(&[A]);
         lab.timeout = Duration::from_secs(3);
@@ -1659,11 +1930,34 @@ fn main() {
         let operation = &plan.operations[0];
         let late = lab.fixture.home(&format!("tasks/{A}/late.json"));
         write(&late, "x");
-        let error = remove(&operation.files, &operation.folders).unwrap_err();
+        let error = remove(&operation.files, &operation.folders, &none).unwrap_err();
         assert!(error.contains("late.json is not in the plan"), "{error}");
         let transcript = &operation.files.last().unwrap().file.path;
         assert_eq!(remaining(operation).len(), 1 + operation.folders.len());
         assert!(transcript.exists() && late.exists());
+    }
+
+    #[test]
+    fn claude_code_that_starts_late_keeps_the_transcript_and_the_project() {
+        for (id, status) in [(A, Partial), (B, Failed)] {
+            let mut lab = claude();
+            lab.claude_after = 1;
+            let results = lab.delete(&[id]);
+            assert_eq!(statuses(&results), [status], "{results:?}");
+            assert_reason(&results[0], "Claude Code is running");
+            let transcript = lab.fixture.home(&format!("projects/p/{id}.jsonl"));
+            assert!(transcript.exists());
+        }
+
+        let mut lab = purge_lab();
+        lab.claude_after = 2;
+        let plan = lab.purge(lab.dry_run());
+        let before = listing(&lab.fixture.home(""));
+        let results = lab.execute(&plan);
+        assert_eq!(statuses(&results), [Skipped], "{results:?}");
+        assert_reason(&results[0], "Claude Code is running");
+        assert_eq!(listing(&lab.fixture.home("")), before);
+        assert!(!lab.log().iter().any(|line| line.ends_with("--yes")));
     }
 
     #[test]
@@ -1710,9 +2004,13 @@ fn main() {
     #[test]
     fn a_purge_repeats_its_dry_run() {
         let lab = purge_lab();
+        let upload = lab.fixture.home(&format!("uploads/{A}/a.png"));
+        write(&upload, "x");
         let plan = lab.purge(lab.dry_run());
         let results = lab.execute(&plan);
-        assert_eq!(statuses(&results), [Deleted], "{results:?}");
+        assert_eq!(statuses(&results), [Unknown], "{results:?}");
+        assert_reason(&results[0], "the result cannot be checked: the dry run");
+        assert_reason(&results[0], "can hold the whole conversation");
         let project = lab.fixture.path("my app").display().to_string();
         assert_eq!(results[0].item, project);
         assert_eq!(
@@ -1782,7 +2080,7 @@ fn main() {
     fn a_changed_project_is_not_purged() {
         let rewrite = |lab: &Lab, text: &str| write(&lab.fixture.path("bin/plan"), text);
         type Change<'a> = (&'a str, &'a dyn Fn(&Lab));
-        let changes: [Change; 9] = [
+        let changes: [Change; 10] = [
             // Only one more note.
             ("new since the preview", &|lab| {
                 let text = lab.fixture.dry_run(" and memory/", &[], "Something new\n");
@@ -1799,6 +2097,13 @@ fn main() {
             // The dry run does not show the size of the memory.
             ("data has changed", &|lab| {
                 write(&lab.fixture.home("projects/p/memory/MEMORY.md"), "123456");
+            }),
+            // Another file of the same size.
+            ("data has changed", &|lab| {
+                let path = lab.fixture.home("projects/p/memory/MEMORY.md");
+                write(&path, "54321");
+                let file = fs::File::options().write(true).open(path).unwrap();
+                file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
             }),
             ("data has changed", &|lab| lab.fixture.claude("my app", C)),
             ("2.1.352 can purge", &|lab| {
@@ -1852,7 +2157,7 @@ fn main() {
         lab.script("--yes", &[remove, "fail".into()]);
         let results = lab.execute(&lab.purge(lab.dry_run()));
         assert_eq!(statuses(&results), [Partial], "{results:?}");
-        assert_reason(&results[0], "other data is gone");
+        assert_reason(&results[0], "code 1: Error: refused");
     }
 
     #[test]
@@ -1988,7 +2293,8 @@ fn main() {
         fs::write(&script, text + &more).unwrap();
         let results = lab.execute(&lab.purge(lab.dry_run()));
         assert_eq!(statuses(&results), [Partial], "{results:?}");
-        assert_eq!(results[0].leftovers, [shown(memory_folder.to_path_buf())]);
+        let left = [memory.clone(), memory_folder.to_path_buf()].map(shown);
+        assert_eq!(results[0].leftovers, left);
         assert_reason(&results[0], &format!("{C}.jsonl is gone too"));
     }
 }
