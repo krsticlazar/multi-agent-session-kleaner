@@ -12,6 +12,10 @@ mod model;
 #[allow(dead_code)]
 mod plan;
 mod proc;
+// The executor will use the runner.
+#[cfg(windows)]
+#[allow(dead_code)]
+mod run;
 mod store;
 // Shared design components will be used as the application grows.
 #[allow(dead_code)]
