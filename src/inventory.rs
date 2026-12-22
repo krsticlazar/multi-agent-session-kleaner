@@ -48,7 +48,7 @@ pub fn collect(env: Env, processes: impl FnOnce() -> Processes) -> [ProviderData
         }
         if let Some(reason) = processes.desktop_app(provider) {
             for session in &mut inventory.sessions {
-                session.blocked.push(reason);
+                session.blocked.push(reason.into());
             }
         }
         if !processes.readable() {
@@ -82,9 +82,10 @@ fn group(sessions: Vec<Session>) -> Vec<Project> {
         projects
             .entry((key.is_none(), key))
             .or_insert_with(|| Project {
-                // Any other error does not prove that the folder is gone.
+                // A missing path only proves the folder is gone if its root is available.
                 folder_missing: path.as_deref().is_some_and(|path| {
                     fs::metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                        && path.ancestors().last().is_some_and(|root| root.is_dir())
                 }),
                 path,
                 sessions: Vec::new(),
@@ -159,6 +160,18 @@ mod tests {
         let archived = codex.projects[0].sessions.iter().filter(|s| s.archived);
         assert_eq!(archived.count(), 1);
         assert_eq!(codex.projects.iter().map(Project::size).sum::<u64>(), total);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unavailable_drive_does_not_make_project_missing() {
+        let root = ('D'..='Z')
+            .map(|letter| std::path::PathBuf::from(format!("{letter}:\\")))
+            .find(|root| !root.exists())
+            .expect("an unused drive letter");
+        let mut session = Session::new(Provider::Codex, "session".into());
+        session.cwd = Some(root.join("project"));
+        assert!(!group(vec![session])[0].folder_missing);
     }
 
     #[test]

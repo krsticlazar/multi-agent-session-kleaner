@@ -1,7 +1,8 @@
 use crate::{
+    inventory::key,
     model::{
-        Inventory, Kept, Origin, OwnedFile, Provider, Root, RootKind, RootState, RunState, Session,
-        SubagentLink,
+        Inventory, Kept, Origin, OwnedFile, Provider, Root, RootKind, RootState, Session,
+        SubagentLink, is_session_id,
     },
     store::{self, Env},
 };
@@ -85,6 +86,16 @@ const NOT_PROVEN: &str = "it is not proven that this belongs to the session alon
 /// counts as owned only where tests showed that Claude Code keeps data of exactly that session.
 pub fn inventory(env: Env, roots: &[Root]) -> Inventory {
     let mut out = Inventory::default();
+    let mut block_all = Vec::<String>::new();
+    for root in roots
+        .iter()
+        .filter(|root| root.kind == RootKind::ClaudeHome)
+    {
+        if let RootState::Unknown(reason) = root.state {
+            out.notes.push(reason);
+            block_all.push(reason.into());
+        }
+    }
     let Some(home) = roots
         .iter()
         .filter(|root| root.kind == RootKind::ClaudeHome)
@@ -103,8 +114,6 @@ pub fn inventory(env: Env, roots: &[Root]) -> Inventory {
     let mut families = Vec::new();
     // Entries outside the proven places. They are kept.
     let mut rest = Vec::new();
-    // Reasons that concern every session.
-    let mut block_all = Vec::new();
 
     let projects = list_in(home, "projects").unwrap_or_else(|_| {
         out.notes.push("the projects folder cannot be read");
@@ -116,7 +125,7 @@ pub fn inventory(env: Env, roots: &[Root]) -> Inventory {
         if !project.is_dir() {
             if project.metadata.is_err() {
                 out.notes.push(HIDDEN);
-                block_all.push(HIDDEN);
+                block_all.push(HIDDEN.into());
             }
             rest.push(project);
             continue;
@@ -133,7 +142,7 @@ pub fn inventory(env: Env, roots: &[Root]) -> Inventory {
             ),
             Err(_) => {
                 out.notes.push(HIDDEN);
-                block_all.push(HIDDEN);
+                block_all.push(HIDDEN.into());
                 rest.push(project);
             }
         }
@@ -149,7 +158,7 @@ pub fn inventory(env: Env, roots: &[Root]) -> Inventory {
         "dev-mods",
     ] {
         let Ok(entries) = list_in(home, kind) else {
-            block_all.push("a folder that can hold its files cannot be read");
+            block_all.push("a folder that can hold its files cannot be read".into());
             continue;
         };
         for entry in entries {
@@ -203,9 +212,12 @@ pub fn inventory(env: Env, roots: &[Root]) -> Inventory {
         }
         Err(reason) => block_all.push(reason),
     }
+    for session in &mut out.sessions {
+        session.check_file_times();
+    }
     for reason in block_all {
         for session in &mut out.sessions {
-            block(session, reason);
+            block(session, &reason);
         }
     }
     // A subagent has no life of its own, so what blocks its session blocks it too.
@@ -234,7 +246,8 @@ fn scan_project(
     for entry in transcripts {
         let id = entry.transcript_id().unwrap_or_default().to_owned();
         let transcript = Transcript::read(home, &entry.path, &id, None);
-        let mut session = new_session(id.clone(), transcript.name);
+        let mut session = Session::new(Provider::Claude, id.clone());
+        session.name = transcript.name;
         session.blocked = transcript.blocked;
         match project(&transcript.cwds, folder) {
             Ok(cwd) => session.cwd = Some(cwd),
@@ -297,7 +310,8 @@ fn take_subagents(home: &Path, session: &mut Session, folder: &Path) -> Vec<Sess
             let meta = file.path.with_extension("meta.json");
             // Two sessions can have a subagent with the same `agentId`.
             let id = format!("{}/{id}", session.id);
-            let mut child = new_session(id, transcript.name.or_else(|| description(home, &meta)));
+            let mut child = Session::new(Provider::Claude, id);
+            child.name = transcript.name.or_else(|| description(home, &meta));
             // It is listed with its session, even if it worked in another folder.
             child.cwd = session.cwd.clone();
             child.blocked = transcript.blocked;
@@ -373,21 +387,26 @@ fn scan_temp(
 
 /// Each background job's folder name and the IDs in its record. The record's format is not
 /// documented, so one that does not clearly name a session fails for all of them.
-fn jobs(home: &Path) -> Result<Vec<(String, Vec<String>)>, &'static str> {
-    const UNCLEAR: &str = "a background job record does not show which session it belongs to";
+fn jobs(home: &Path) -> Result<Vec<(String, Vec<String>)>, String> {
     let mut jobs = Vec::new();
-    for job in list_in(home, "jobs").map_err(|_| UNCLEAR)? {
+    for job in list_in(home, "jobs").map_err(|_| "the jobs folder cannot be read".to_owned())? {
         // A job is a folder. A link is not skipped, and then fails to open.
         if job.is_file() {
             continue;
         }
+        let unclear = || {
+            format!(
+                "a background job record in jobs/{} does not show which session it belongs to",
+                job.name
+            )
+        };
         let record = store::read_settings(home, &format!("jobs/{}/state.json", job.name))
             .ok()
             .flatten()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .ok_or(UNCLEAR)?;
+            .ok_or_else(unclear)?;
         if !record["sessionId"].as_str().is_some_and(is_session_id) {
-            return Err(UNCLEAR);
+            return Err(unclear());
         }
         let mut ids = Vec::new();
         session_ids(&record, &mut ids);
@@ -423,7 +442,7 @@ struct Transcript {
     name: Option<String>,
     /// Every different working folder, in order.
     cwds: Vec<PathBuf>,
-    blocked: Vec<&'static str>,
+    blocked: Vec<String>,
 }
 
 impl Transcript {
@@ -449,7 +468,7 @@ impl Transcript {
                     .agent_id
                     .is_some_and(|id| agent.is_some_and(|a| a != id));
                 if let Some(cwd) = row.cwd.map(PathBuf::from)
-                    && !found.cwds.iter().any(|known| same_path(known, &cwd))
+                    && !found.cwds.iter().any(|known| key(known) == key(&cwd))
                 {
                     found.cwds.push(cwd);
                 }
@@ -467,7 +486,7 @@ impl Transcript {
             (!named, "its transcript does not name a session"),
         ] {
             if problem {
-                found.blocked.push(reason);
+                found.blocked.push(reason.into());
             }
         }
         found
@@ -491,7 +510,7 @@ fn project(cwds: &[PathBuf], folder: &str) -> Result<PathBuf, &'static str> {
     let mut matches: Vec<&Path> = Vec::new();
     for path in cwds.iter().flat_map(|cwd| cwd.ancestors()) {
         if folder_name(path).eq_ignore_ascii_case(folder)
-            && !matches.iter().any(|known| same_path(known, path))
+            && !matches.iter().any(|known| key(known) == key(path))
         {
             matches.push(path);
         }
@@ -514,39 +533,10 @@ fn folder_name(path: &Path) -> String {
         .collect()
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
-    let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
-    a == b || cfg!(windows) && lower(a) == lower(b)
-}
-
-/// A lowercase UUID, as Claude Code writes it.
-fn is_session_id(text: &str) -> bool {
-    text.len() == 36
-        && text.bytes().enumerate().all(|(at, byte)| match at {
-            8 | 13 | 18 | 23 => byte == b'-',
-            _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
-        })
-}
-
-fn new_session(id: String, name: Option<String>) -> Session {
-    Session {
-        provider: Provider::Claude,
-        id,
-        name,
-        cwd: None,
-        archived: false,
-        forked_from: None,
-        files: Vec::new(),
-        folders: Vec::new(),
-        kept: Vec::new(),
-        blocked: Vec::new(),
-        state: RunState::Unknown,
-    }
-}
-
-fn block(session: &mut Session, reason: &'static str) {
-    if !session.blocked.contains(&reason) {
-        session.blocked.push(reason);
+fn block(session: &mut Session, reason: impl AsRef<str>) {
+    let reason = reason.as_ref();
+    if !session.blocked.iter().any(|known| known == reason) {
+        session.blocked.push(reason.into());
     }
 }
 
@@ -566,6 +556,7 @@ fn add(session: &mut Session, entry: &Entry) {
         Ok(metadata) if metadata.is_file() => session.files.push(OwnedFile {
             path: entry.path.clone(),
             size: metadata.len(),
+            modified: metadata.modified().ok(),
         }),
         Ok(metadata) if metadata.is_dir() => {
             session.folders.push(entry.path.clone());
@@ -1050,6 +1041,22 @@ mod tests {
     }
 
     #[test]
+    fn unknown_second_home_blocks_every_session() {
+        let fixture = Fixture::new();
+        fixture.session("demo", A);
+        fixture.session("demo", B);
+        fixture.write(
+            "home/settings.json",
+            r#"{"env":{"CLAUDE_CONFIG_DIR":"other"}}"#,
+        );
+        let inventory = fixture.inventory();
+        let reason = "settings.json sets another Claude folder";
+        assert!(inventory.notes.contains(&reason));
+        assert_eq!(inventory.sessions.len(), 2);
+        assert!(inventory.sessions.iter().all(|s| s.blocked == [reason]));
+    }
+
+    #[test]
     fn background_jobs_block_their_session() {
         let fixture = Fixture::new();
         fixture.session("demo", A);
@@ -1073,6 +1080,11 @@ mod tests {
         for unclear in ["{}", "not json", r#"{"sessionId":"short"}"#] {
             fixture.write(state, unclear);
             assert_eq!(blocked(), [true, true], "{unclear}");
+            assert!(fixture.inventory().sessions.iter().all(|s| {
+                s.blocked
+                    .iter()
+                    .any(|reason| reason.contains("jobs/12345678"))
+            }));
         }
         fs::remove_file(fixture.path(state)).unwrap();
         assert_eq!(blocked(), [true, true]);

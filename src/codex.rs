@@ -1,8 +1,8 @@
 use crate::{
     inventory::key,
     model::{
-        Inventory, Kept, Origin, OwnedFile, Provider, Root, RootKind, RootState, RunState, Session,
-        SubagentLink,
+        Inventory, Kept, Origin, OwnedFile, Provider, Root, RootKind, RootState, Session,
+        SubagentLink, is_session_id,
     },
     store::{self, Env},
 };
@@ -192,7 +192,10 @@ pub fn inventory(roots: &[Root]) -> Found {
     let inventory = &mut found.inventory;
     for session in &mut inventory.sessions {
         // Whatever was not seen can be a subagent, a fork or a side chat of any session.
-        session.blocked.extend(&inventory.notes);
+        session.check_file_times();
+        session
+            .blocked
+            .extend(inventory.notes.iter().map(|reason| (*reason).into()));
     }
     found
 }
@@ -202,7 +205,7 @@ fn add_without_files(found: &mut Found) {
     let inventory = &mut found.inventory;
     let mut known: HashSet<_> = inventory.sessions.iter().map(|s| s.id.clone()).collect();
     for thread in &found.state.threads {
-        if !is_id(&thread.id) {
+        if !is_session_id(&thread.id) {
             inventory
                 .notes
                 .push("the Codex state database has a session with an unknown kind of ID");
@@ -211,7 +214,7 @@ fn add_without_files(found: &mut Found) {
         if !known.insert(thread.id.clone()) {
             continue;
         }
-        let mut session = new_session(thread.id.clone());
+        let mut session = Session::new(Provider::Codex, thread.id.clone());
         session.cwd = Some(thread.cwd.clone());
         session.archived = thread.archived;
         session.forked_from = thread.attached_to.clone();
@@ -226,28 +229,12 @@ fn add_without_files(found: &mut Found) {
         {
             session
                 .blocked
-                .push("its session file is not in the listed folders or cannot be checked");
+                .push("its session file is not in the listed folders or cannot be checked".into());
         }
         let links = found.state.links.iter();
         let links = links.filter(|link| link.child_id == thread.id);
         inventory.links.extend(links.cloned());
         inventory.sessions.push(session);
-    }
-}
-
-fn new_session(id: String) -> Session {
-    Session {
-        provider: Provider::Codex,
-        id,
-        name: None,
-        cwd: None,
-        archived: false,
-        forked_from: None,
-        files: Vec::new(),
-        folders: Vec::new(),
-        kept: Vec::new(),
-        blocked: Vec::new(),
-        state: RunState::Unknown,
     }
 }
 
@@ -290,7 +277,7 @@ fn read_rollouts(home: &Path, found: &mut Found) {
         }
         let session = sessions.entry(id.to_owned()).or_insert_with(|| Session {
             archived: true,
-            ..new_session(id.to_owned())
+            ..Session::new(Provider::Codex, id.to_owned())
         });
         session.archived &= archived;
         session.files.push(file);
@@ -309,8 +296,8 @@ fn read_rollouts(home: &Path, found: &mut Found) {
                         let mut links = inventory.links.iter();
                         links.any(|link| link.child_id == header.id && link.parent_id != *parent)
                     });
-                if conflict && !session.blocked.contains(&CONFLICT) {
-                    session.blocked.push(CONFLICT);
+                if conflict && !session.blocked.iter().any(|reason| reason == CONFLICT) {
+                    session.blocked.push(CONFLICT.into());
                 }
                 session.name = header.nickname.or(session.name.take());
                 session.cwd = header.cwd.or(session.cwd.take());
@@ -328,14 +315,14 @@ fn read_rollouts(home: &Path, found: &mut Found) {
                     }
                 }
             }
-            Err(reason) => session.blocked.push(reason),
+            Err(reason) => session.blocked.push(reason.into()),
         }
     }
     for id in mismatched {
         if let Some(session) = sessions.get_mut(&id) {
             session
                 .blocked
-                .push("a file name and its first record name different sessions");
+                .push("a file name and its first record name different sessions".into());
         }
     }
     for (id, name) in names {
@@ -364,8 +351,15 @@ fn list_files(
             if store::entry_metadata(&path)?.is_dir() {
                 return list_files(home, path, archived, files);
             }
-            let size = store::file_metadata(home, &path)?.len();
-            files.push((OwnedFile { path, size }, archived));
+            let metadata = store::file_metadata(home, &path)?;
+            files.push((
+                OwnedFile {
+                    path,
+                    size: metadata.len(),
+                    modified: metadata.modified().ok(),
+                },
+                archived,
+            ));
             Ok(())
         };
         result = add().and(result);
@@ -380,16 +374,7 @@ fn thread_id(name: &str) -> Option<&str> {
     let name = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
     let ids = name.get("2026-01-01T00-00-00".len()..)?.strip_prefix('-')?;
     let (id, file_id) = ids.split_once('_').unwrap_or((ids, ids));
-    (is_id(id) && is_id(file_id)).then_some(id)
-}
-
-/// A UUID as Codex writes it.
-fn is_id(text: &str) -> bool {
-    text.len() == 36
-        && text.bytes().enumerate().all(|(i, byte)| match i {
-            8 | 13 | 18 | 23 => byte == b'-',
-            _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
-        })
+    (is_session_id(id) && is_session_id(file_id)).then_some(id)
 }
 
 struct Header {
@@ -428,7 +413,9 @@ fn parse_header(line: &str) -> Option<Header> {
     // A present but unexpected reference makes the whole header unknown.
     let id = |value: &Value| match value {
         Value::Null => Some(None),
-        value => Some(Some(value.as_str().filter(|id| is_id(id))?.to_owned())),
+        value => Some(Some(
+            value.as_str().filter(|id| is_session_id(id))?.to_owned(),
+        )),
     };
     let source = &payload["source"];
     let is_subagent = match source {
@@ -500,7 +487,7 @@ fn read_databases(roots: &[Root], found: &mut Found) {
             RootState::Ready(folder)
                 if folders.iter().any(|known| {
                     known == &folder
-                        || fs::canonicalize(known).ok() == fs::canonicalize(folder).ok()
+                        || matches!((fs::canonicalize(known), fs::canonicalize(folder)), (Ok(a), Ok(b)) if a == b)
                 }) => {}
             RootState::Ready(folder) => folders.push(folder),
             // Codex creates the folder when it needs it.

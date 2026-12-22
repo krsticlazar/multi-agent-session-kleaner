@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provider {
@@ -56,6 +59,7 @@ impl Root {
 pub struct OwnedFile {
     pub path: PathBuf,
     pub size: u64,
+    pub modified: Option<SystemTime>,
 }
 
 /// Data that stays on disk and is shown to the user, with the reason.
@@ -105,11 +109,42 @@ pub struct Session {
     pub folders: Vec<PathBuf>,
     pub kept: Vec<Kept>,
     /// Why nothing may be done with this session. Empty means that no obstacle was found.
-    pub blocked: Vec<&'static str>,
+    pub blocked: Vec<String>,
     pub state: RunState,
 }
 
 impl Session {
+    pub fn new(provider: Provider, id: String) -> Self {
+        Session {
+            provider,
+            id,
+            name: None,
+            cwd: None,
+            archived: false,
+            forked_from: None,
+            files: Vec::new(),
+            folders: Vec::new(),
+            kept: Vec::new(),
+            blocked: Vec::new(),
+            state: RunState::Unknown,
+        }
+    }
+    /// The newest owned file time, if all are known.
+    pub fn last_activity(&self) -> Option<SystemTime> {
+        let mut latest = None;
+        for file in &self.files {
+            latest = latest.max(Some(file.modified?));
+        }
+        latest
+    }
+
+    pub fn check_file_times(&mut self) {
+        if !self.files.is_empty() && self.last_activity().is_none() {
+            self.blocked
+                .push("the modified time of one of its files cannot be read".into());
+        }
+    }
+
     /// An estimate: file lengths, not space on disk.
     pub fn size(&self) -> u64 {
         self.files.iter().map(|file| file.size).sum()
@@ -136,4 +171,13 @@ impl Project {
     pub fn size(&self) -> u64 {
         self.sessions.iter().map(Session::size).sum()
     }
+}
+
+/// A lowercase UUID as both providers write it.
+pub fn is_session_id(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(i, byte)| match i {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
+        })
 }
