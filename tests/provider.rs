@@ -368,11 +368,12 @@ fn real_home() -> PathBuf {
     PathBuf::from(env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap())
 }
 
-/// Fails if the sandbox names the real home's provider folders, or they name this session.
+/// Fails if the sandbox names the real home's provider folders, or they name one of its sessions.
+/// `deleted` lists session IDs that `files` no longer shows.
 #[cfg(windows)]
-fn assert_isolated(sandbox: &Sandbox, files: &common::Snapshot) {
+fn assert_isolated(sandbox: &Sandbox, files: &common::Snapshot, deleted: &[&str]) {
     let home = real_home();
-    let mut ids = Vec::new();
+    let mut ids: Vec<_> = deleted.iter().map(|id| id.to_string()).collect();
     for (path, state) in files {
         if !matches!(state, Entry::File { .. }) {
             continue;
@@ -477,7 +478,7 @@ fn model_turn(
     );
     println!("mock requests: {:?}", mock.requests());
     let files = snapshot(sandbox.root()).unwrap();
-    assert_isolated(sandbox, &files);
+    assert_isolated(sandbox, &files, &[]);
     for (path, state) in &files {
         match state {
             Entry::File { size, .. } => println!("{} ({size} bytes)", path.display()),

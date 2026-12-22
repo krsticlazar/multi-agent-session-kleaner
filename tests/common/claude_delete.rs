@@ -204,6 +204,24 @@ fn print_list<T: std::fmt::Debug>(title: &str, items: impl IntoIterator<Item = T
     }
 }
 
+/// Prints each path still in `files`, with where it carries A's ID and where A's marker.
+fn print_marked(title: &str, root: &Path, files: &Snapshot, paths: &[PathBuf], a: [&str; 2]) {
+    let found = a.map(|needle| mentions(root, files, needle));
+    print_list(
+        &format!("{title} (path, A's ID in, A's marker in)"),
+        paths
+            .iter()
+            .filter(|path| files.contains_key(*path))
+            .map(|path| {
+                let [id, marker] = found.each_ref().map(|found| {
+                    let places = found.iter().filter(|(p, _)| p == path);
+                    places.map(|(_, place)| *place).collect::<Vec<_>>()
+                });
+                (path, id, marker)
+            }),
+    );
+}
+
 fn print_diff(title: &str, before: &Snapshot, after: &Snapshot) {
     let result = diff(before, after);
     print_list(&format!("{title}: added"), result.added);
@@ -411,13 +429,53 @@ fn claude_single_session_delete() {
         files = after;
     }
     println!("\nmock requests: {:?}", mock.requests());
-    crate::assert_isolated(&sandbox, &files);
+    crate::assert_isolated(&sandbox, &files, &[]);
     let [a, b, c] = sessions.as_slice() else {
         unreachable!()
     };
     let marker_a = &plan[0].2;
+    let transcript_a = a.project.join(format!("{}.jsonl", a.id));
 
-    // 2. Report who owns what.
+    // 2. Resume A, which makes it the most recently used session.
+    bodies.lock().unwrap().clear();
+    let output = claude(&sandbox, &shared, &url, &["--resume", &a.id], "Continue.");
+    assert_answered(&output);
+    assert!(
+        bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|body| body.contains(&main_prompt(marker_a))),
+        "the earlier conversation was not loaded"
+    );
+    let after = snapshot(root).unwrap();
+    print_diff("resume A before the delete", &files, &after);
+    assert_ne!(files[&transcript_a], after[&transcript_a]);
+    let resumed = diff(&files, &after).added;
+    files = after;
+    print_marked(
+        "created by the resume of A",
+        root,
+        &files,
+        &resumed,
+        [&a.id, marker_a],
+    );
+    let debug = Path::new("claude/debug");
+    let store = Path::new("claude/plugins/store");
+    let latest = debug.join("latest");
+    let log_a = debug.join(format!("{}.txt", a.id));
+    let Some(Entry::Link(target)) = files.get(&latest) else {
+        panic!("debug/latest is not a link");
+    };
+    println!("\ndebug/latest before the delete: {}", target.display());
+    // The resume logs under A's ID and under a second ID; the link may name either log.
+    let newest = debug.join(target.file_name().unwrap());
+    assert!(
+        newest == log_a || resumed.contains(&newest),
+        "debug/latest does not point to A's resume"
+    );
+
+    // 3. Report who owns what.
     for session in &sessions {
         println!("\n== candidates of session {}", session.label);
         let mut paths = candidates(session, &files);
@@ -449,21 +507,39 @@ fn claude_single_session_delete() {
             .into_iter()
             .filter(|(path, _)| !owned.contains(path)),
     );
-    assert!(owned.contains(&a.project.join(format!("{}.jsonl", a.id))));
+    let folder_a = a.project.join(&a.id);
+    let temp_a = list.iter().find(|path| path.starts_with("temp"));
+    for path in [
+        &transcript_a,
+        &folder_a.join("subagents"),
+        &folder_a.join("tool-results"),
+        &Path::new("claude/file-history").join(&a.id),
+        &Path::new("claude/tasks").join(&a.id),
+        &log_a,
+        temp_a.expect("A produced no temp folder"),
+    ] {
+        assert!(
+            owned
+                .iter()
+                .any(|p| p.starts_with(path) && matches!(files[p], Entry::File { .. })),
+            "A produced no file in {path:?}"
+        );
+    }
     for path in &owned {
         assert!(carries(path, &a.id), "{path:?} does not carry A's ID");
+        assert!(!path.starts_with(store), "{path:?} is a shared plugin file");
         assert!(!carries(path, &b.id) && !carries(path, &c.id));
         assert!(!matches!(files[path], Entry::Link(_)), "{path:?} is a link");
     }
 
-    // 3. Delete A: files first, then the folders that this emptied, children before parents.
+    // 4. Delete A: files first, then the folders that this emptied, children before parents.
     let (folders, plain): (Vec<_>, Vec<_>) =
         owned.iter().partition(|path| files[*path] == Entry::Dir);
     for path in plain.into_iter().chain(folders.into_iter().rev()) {
         remove_owned(&sandbox, path, &a.id).unwrap_or_else(|error| panic!("{path:?}: {error}"));
     }
 
-    // 4. Only A's paths are gone.
+    // 5. Only A's paths are gone.
     let deleted = snapshot(root).unwrap();
     print_diff("delete", &files, &deleted);
     let result = diff(&files, &deleted);
@@ -478,6 +554,33 @@ fn claude_single_session_delete() {
         "leftovers that contain A's marker",
         mentions(root, &deleted, marker_a),
     );
+    print_marked(
+        "leftovers created by the resume of A",
+        root,
+        &deleted,
+        &resumed,
+        [&a.id, marker_a],
+    );
+    let Entry::Link(target) = &deleted[&latest] else {
+        unreachable!("the delete changed nothing else")
+    };
+    println!(
+        "\ndebug/latest after the delete: {} (target exists: {})",
+        target.display(),
+        deleted.contains_key(&newest)
+    );
+    // A built-in plugin's shared file records the last session's ID, never its conversation.
+    let known = |path: &Path, place: &str, needle: &str| {
+        place == "content" && path.parent() == Some(store) && needle == a.id
+    };
+    let unexpected: Vec<_> = [a.id.as_str(), marker_a]
+        .into_iter()
+        .flat_map(|needle| {
+            let found = mentions(root, &deleted, needle).into_iter();
+            found.filter(move |(path, place)| !known(path, place, needle))
+        })
+        .collect();
+    assert!(unexpected.is_empty(), "A is still in {unexpected:?}");
     println!("\n== paths the plan keeps");
     for name in [
         ".claude.json",
@@ -494,7 +597,7 @@ fn claude_single_session_delete() {
         );
     }
 
-    // 5. B and C still resume, and A does not.
+    // 6. B and C still resume, and A does not.
     let mut before = deleted;
     for (session, (_, folder, marker, _)) in [(b, &plan[1]), (c, &plan[2]), (a, &plan[0])] {
         bodies.lock().unwrap().clear();
@@ -534,8 +637,8 @@ fn claude_single_session_delete() {
         before = after;
     }
 
-    // 6. Nothing reached the real home.
-    crate::assert_isolated(&sandbox, &before);
+    // 7. Nothing reached the real home. A's transcript is gone, so its ID is passed.
+    crate::assert_isolated(&sandbox, &before, &[&a.id]);
     print_list(
         "paths that mention A's ID after all resumes",
         mentions(root, &before, &a.id),

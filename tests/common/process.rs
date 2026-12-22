@@ -178,7 +178,7 @@ fn isolated(root: &Path, home: &Path) -> io::Result<()> {
             io::ErrorKind::PermissionDenied,
             format!(
                 "{what}; set TEMP and TMP to a folder outside the user profile whose ancestors \
-                 hold no .claude, .codex or CLAUDE.md"
+                 hold no .claude, .codex, CLAUDE.md, CLAUDE.local.md or AGENTS.md"
             ),
         ))
     };
@@ -186,7 +186,13 @@ fn isolated(root: &Path, home: &Path) -> io::Result<()> {
         return refuse("sandbox is inside the user profile".into());
     }
     for folder in root.ancestors() {
-        for name in [".claude", ".codex", "CLAUDE.md"] {
+        for name in [
+            ".claude",
+            ".codex",
+            "CLAUDE.md",
+            "CLAUDE.local.md",
+            "AGENTS.md",
+        ] {
             let path = folder.join(name);
             match fs::symlink_metadata(&path) {
                 Ok(_) => return refuse(format!("found {}", path.display())),
@@ -370,7 +376,13 @@ fn providers_are_refused_near_user_settings() {
         error.to_string()
     };
     assert!(refusal(isolated(&project, &root)).contains("inside the user profile"));
-    for name in [".claude", ".codex", "CLAUDE.md"] {
+    for name in [
+        ".claude",
+        ".codex",
+        "CLAUDE.md",
+        "CLAUDE.local.md",
+        "AGENTS.md",
+    ] {
         let marker = project.join(name);
         fs::create_dir(&marker).unwrap();
         let message = refusal(isolated(&project, &root.join("profile")));
