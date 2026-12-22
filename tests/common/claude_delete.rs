@@ -234,6 +234,29 @@ pub(super) fn owned_paths(a: &Session, others: [&Session; 2], files: &Snapshot) 
     owned
 }
 
+/// Fails unless `owned` has a file of every kind that a session with tools leaves.
+pub(super) fn assert_produced(a: &Session, files: &Snapshot, owned: &[PathBuf]) {
+    let list = candidates(a, files);
+    let folder = a.project.join(&a.id);
+    let temp = list.iter().find(|path| path.starts_with("temp"));
+    for path in [
+        &a.transcript(),
+        &folder.join("subagents"),
+        &folder.join("tool-results"),
+        &Path::new("claude/file-history").join(&a.id),
+        &Path::new("claude/tasks").join(&a.id),
+        &Path::new("claude/debug").join(format!("{}.txt", a.id)),
+        temp.expect("A produced no temp folder"),
+    ] {
+        assert!(
+            owned
+                .iter()
+                .any(|p| p.starts_with(path) && matches!(files[p], Entry::File { .. })),
+            "A produced no file in {path:?}"
+        );
+    }
+}
+
 /// Deletes `owned`: files first, then the folders that this emptied, children before parents.
 /// Proves that nothing else changed.
 pub(super) fn delete_owned(
@@ -571,7 +594,6 @@ fn claude_single_session_delete() {
 
     // 3. Report who owns what.
     print_candidates(&sessions, &files);
-    let list = candidates(a, &files);
     let owned = owned_paths(a, [b, c], &files);
     print_list(
         "other paths that mention A's ID, before the delete",
@@ -579,24 +601,7 @@ fn claude_single_session_delete() {
             .into_iter()
             .filter(|(path, _)| !owned.contains(path)),
     );
-    let folder_a = a.project.join(&a.id);
-    let temp_a = list.iter().find(|path| path.starts_with("temp"));
-    for path in [
-        &transcript_a,
-        &folder_a.join("subagents"),
-        &folder_a.join("tool-results"),
-        &Path::new("claude/file-history").join(&a.id),
-        &Path::new("claude/tasks").join(&a.id),
-        &log_a,
-        temp_a.expect("A produced no temp folder"),
-    ] {
-        assert!(
-            owned
-                .iter()
-                .any(|p| p.starts_with(path) && matches!(files[p], Entry::File { .. })),
-            "A produced no file in {path:?}"
-        );
-    }
+    assert_produced(a, &files, &owned);
     for path in &owned {
         assert!(!path.starts_with(store), "{path:?} is a shared plugin file");
     }

@@ -92,6 +92,20 @@ fn search_path(current: &Path, project: &Path) -> io::Result<Vec<PathBuf>> {
         .collect())
 }
 
+pub const GIT_BASH: &str = "CLAUDE_CODE_GIT_BASH_PATH";
+
+/// Git for Windows' `bash.exe`, for `GIT_BASH`. Claude Code does not find it in the sandbox, where
+/// `PATH` holds resolved `\\?\` paths, so this one stays as `PATH` spells it.
+pub fn git_bash() -> io::Result<String> {
+    let path = env::var_os("PATH").ok_or_else(refused)?;
+    env::split_paths(&path)
+        .filter(|dir| dir.ends_with("cmd") && dir.join("git.exe").is_file())
+        .map(|dir| dir.with_file_name("bin").join("bash.exe"))
+        .find(|bash| bash.is_file())
+        .and_then(|bash| bash.to_str().map(str::to_owned))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Git for Windows not on PATH"))
+}
+
 fn trusted(candidate: &Path, forbidden: &[&Path]) -> io::Result<PathBuf> {
     let executable = resolve(candidate)?;
     if forbidden.iter().any(|root| contains(root, &executable)) {
@@ -342,6 +356,7 @@ fn prepare(
             "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
             "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING",
+            GIT_BASH,
         ]
         .contains(key)
         {
@@ -369,6 +384,9 @@ fn prepare(
     let temp = resolve(&env::temp_dir())?;
     let dirs = search_path(&current, &resolve(project)?)?;
     let forbidden = [root.as_path(), &current, &temp];
+    for (_, path) in extra.iter().filter(|(key, _)| *key == GIT_BASH) {
+        trusted(Path::new(path), &forbidden)?;
+    }
     let mut executable = program(name, &dirs, &forbidden)?;
     if terminal {
         executable = native(executable, &forbidden)?;
@@ -690,6 +708,7 @@ fn terminal_stops_at_the_timeout() {
     for result in [
         run(sandbox.root(), &[]),
         run(&project, &[("CLAUDE_CONFIG_DIR", "invalid")]),
+        run(&project, &[(GIT_BASH, project.to_str().unwrap())]),
     ] {
         assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::PermissionDenied));
     }

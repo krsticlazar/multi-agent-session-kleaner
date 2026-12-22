@@ -10,6 +10,10 @@ use std::{
 
 const REPLY: &str = "Hello from mock.";
 
+/// The only shell command that a test may request, and only `claude_shell_session_delete` does.
+const SHELL_COMMAND: &str = "echo maskl-shell-marker";
+const SHELL_OUTPUT: &str = "maskl-shell-marker";
+
 /// First-run questions, without whitespace. The sandbox config should prevent them all.
 const DIALOGS: [&str; 2] = ["Yes,Itrustthisfolder", "DoyouwanttousethisAPIkey?"];
 
@@ -151,6 +155,7 @@ fn number_mentions_reports_session_links() {
 }
 
 /// Types `prompt` into an interactive session, waits for the answer and leaves with `/exit`.
+/// `shell` offers the Bash tool, which may run `SHELL_COMMAND` only.
 /// Returns the sandbox as it was after the answer, while the session was still open.
 fn interactive(
     sandbox: &Sandbox,
@@ -158,9 +163,15 @@ fn interactive(
     url: &str,
     before: &[&str],
     prompt: &str,
+    shell: bool,
 ) -> Snapshot {
     let root = sandbox.root();
+    let rule = format!("Bash({SHELL_COMMAND})");
+    let tools = format!("{TOOLS},Bash");
     let mut args = before.to_vec();
+    if shell {
+        args.extend(["--allowedTools", &rule]);
+    }
     args.extend([
         "--debug",
         "--setting-sources",
@@ -171,12 +182,19 @@ fn interactive(
         "--permission-mode",
         "acceptEdits",
         "--tools",
-        TOOLS,
+        if shell { &tools } else { TOOLS },
     ]);
     println!(
         "\ninteractive: claude {args:?}\nin: {}\ntyped: {prompt}",
         folder.display()
     );
+    let mut env = crate::claude_env(url);
+    let bash;
+    if shell {
+        bash = process::git_bash().unwrap();
+        println!("{}: {bash}", process::GIT_BASH);
+        env.push((process::GIT_BASH, &bash));
+    }
     let earlier = replies(root);
     let mut dialogs = DIALOGS.to_vec();
     let mut live = None;
@@ -187,7 +205,7 @@ fn interactive(
         "claude",
         &args,
         Duration::from_secs(120),
-        &crate::claude_env(url),
+        &env,
         |screen| {
             let waited = |seconds| since.elapsed() >= Duration::from_secs(seconds);
             // Enter is sent alone, once the text shows, so that it is not taken for a paste.
@@ -258,9 +276,92 @@ fn print_history(title: &str, root: &Path, a: [&str; 2]) {
     );
 }
 
+/// Where A's ID or marker, given as `a`, is still found outside the places known to keep it.
+/// `resumed` also allows the debug log that a failed resume of A writes.
+fn unknown_leftovers(
+    root: &Path,
+    files: &Snapshot,
+    a: [&str; 2],
+    resumed: bool,
+) -> Vec<(PathBuf, &'static str)> {
+    let [id, marker] = a;
+    let claude = Path::new("claude");
+    let log = claude.join("debug").join(format!("{id}.txt"));
+    let prompts =
+        |path: &Path, place: &str| path == claude.join("history.jsonl") && place == "content";
+    let mut found = mentions(root, files, id);
+    found.retain(|(path, place)| {
+        !(prompts(path, place)
+            || *path == claude.join(".claude.json") && *place == "content"
+            || *path == claude.join("debug/latest") && *place == "link target"
+            || resumed && *path == log)
+    });
+    let marked = mentions(root, files, marker).into_iter();
+    found.extend(marked.filter(|(path, place)| !prompts(path, place)));
+    found
+}
+
+#[test]
+fn unknown_leftovers_allows_only_the_known_places() {
+    let sandbox = Sandbox::new().unwrap();
+    let root = sandbox.root();
+    let (id, marker) = ("00000000-0000-4000-8000-00000000000a", "marker-A-1");
+    let log = format!("claude/debug/{id}.txt");
+    fs::create_dir(root.join("claude/debug")).unwrap();
+    fs::write(root.join("claude/history.jsonl"), format!("{id} {marker}")).unwrap();
+    fs::write(root.join("claude/.claude.json"), id).unwrap();
+    // The link outlives its target, as after a delete.
+    let target = root.join("project").join(id);
+    fs::create_dir(&target).unwrap();
+    let latest = root.join("claude").join("debug").join("latest");
+    crate::create_junction(&sandbox, &latest, &target);
+    fs::remove_dir(target).unwrap();
+    fs::write(root.join(&log), id).unwrap();
+    let check = |resumed| {
+        let files = snapshot(root).unwrap();
+        unknown_leftovers(root, &files, [id, marker], resumed)
+    };
+    assert_eq!(check(true), []);
+    let log = PathBuf::from(log);
+    assert_eq!(check(false), [(log.clone(), "name"), (log, "content")]);
+    // The prompt is known only in the history, and the ID only in the listed files.
+    fs::write(root.join("claude/.claude.json"), marker).unwrap();
+    fs::write(root.join("claude/other"), id).unwrap();
+    assert_eq!(
+        check(true),
+        [
+            ("claude/other".into(), "content"),
+            ("claude/.claude.json".into(), "content"),
+        ]
+    );
+}
+
+/// Lists everything in the places that only a session with a shell may use.
+fn print_shell_paths(title: &str, files: &Snapshot) {
+    for place in [
+        "claude/session-env",
+        "claude/shell-snapshots",
+        "temp/claude/s",
+    ] {
+        let paths = files.keys().filter(|path| path.starts_with(place));
+        print_list(&format!("{title}: {place}"), paths);
+    }
+}
+
 #[test]
 #[ignore]
 fn claude_interactive_session_delete() {
+    delete_interactive_session(false);
+}
+
+/// The one test with a shell tool: A and B run `SHELL_COMMAND`, and C is only offered the tool.
+#[test]
+#[ignore]
+fn claude_shell_session_delete() {
+    delete_interactive_session(true);
+}
+
+fn delete_interactive_session(shell: bool) {
     crate::version("claude");
     let sandbox = Sandbox::new().unwrap();
     let root = sandbox.root();
@@ -284,11 +385,16 @@ fn claude_interactive_session_delete() {
     ]
     .map(|(label, folder, word)| {
         let marker = format!("marker-{label}-{:016x}", RandomState::new().hash_one(root));
-        let steps = if word.is_empty() {
+        let mut steps = if word.is_empty() {
             Vec::new()
         } else {
             script(&sandbox, folder, label, word, &marker)
         };
+        if shell && !steps.is_empty() {
+            let input =
+                format!(r#"{{"command":"{SHELL_COMMAND}","description":"Print a marker"}}"#);
+            steps.push(("Bash", input));
+        }
         (label, folder, marker, steps)
     });
     let (mock, bodies) = scripted_mock(
@@ -300,15 +406,38 @@ fn claude_interactive_session_delete() {
     // 1. Create the sessions.
     let mut files = snapshot(root).unwrap();
     let mut sessions = Vec::new();
-    for (label, folder, marker, _) in &plan {
-        let live = interactive(&sandbox, folder, &url, &[], &main_prompt(marker));
+    for (label, folder, marker, steps) in &plan {
+        let live = interactive(&sandbox, folder, &url, &[], &main_prompt(marker), shell);
         let after = snapshot(root).unwrap();
         print_diff(&format!("session {label}"), &files, &after);
         print_list(
             &format!("session {label}: gone after /exit"),
             diff(&live, &after).removed,
         );
-        sessions.push(new_session(label, root, &files, &after));
+        let session = new_session(label, root, &files, &after);
+        if let Some(n) = steps.iter().position(|(name, _)| *name == "Bash") {
+            let call = format!(r#""tool_use_id":"toolu_{marker}_{n}""#);
+            let text = fs::read_to_string(root.join(session.transcript())).unwrap();
+            let log = root
+                .join("claude/debug")
+                .join(format!("{}.txt", session.id));
+            print_list(
+                &format!("session {label}: debug lines about the shell"),
+                fs::read_to_string(log)
+                    .unwrap()
+                    .lines()
+                    .filter(|line| line.to_lowercase().contains("bash"))
+                    .map(|line| line.chars().take(300).collect::<String>())
+                    .take(40),
+            );
+            assert!(
+                text.lines().any(|line| line.contains(&call)
+                    && line.contains(SHELL_OUTPUT)
+                    && !line.contains(r#""is_error":true"#)),
+                "the shell command of {label} did not run"
+            );
+        }
+        sessions.push(session);
         files = after;
     }
     println!("\nmock requests: {:?}", mock.requests());
@@ -320,11 +449,9 @@ fn claude_interactive_session_delete() {
 
     // 2. Report who owns what.
     print_candidates(&sessions, &files);
-    if !files.contains_key(Path::new("claude/shell-snapshots")) {
-        println!("\nshell-snapshots: not produced (no shell tool allowed)");
-    }
+    print_shell_paths("before the delete", &files);
     let owned = owned_paths(a, [b, c], &files);
-    assert!(owned.contains(&a.transcript()));
+    assert_produced(a, &files, &owned);
     for needle in [&a.id, marker_a] {
         print_list(
             &format!("other paths that mention {needle}, before the delete"),
@@ -348,6 +475,9 @@ fn claude_interactive_session_delete() {
     );
     print_history("after the delete", root, [&a.id, marker_a]);
     print_numbers("after the delete", root, &deleted);
+    print_shell_paths("after the delete", &deleted);
+    // Checked at the end, so that an unknown leftover does not hide the resumes.
+    let unknown = unknown_leftovers(root, &deleted, [&a.id, marker_a], false);
 
     // 4. B and C still resume, and A does not.
     let mut before = deleted;
@@ -359,7 +489,7 @@ fn claude_interactive_session_delete() {
             let output = claude(&sandbox, folder, &url, &resume, "Continue.");
             assert!(!output.status.success(), "the deleted session resumed");
         } else {
-            interactive(&sandbox, folder, &url, &resume, "Continue.");
+            interactive(&sandbox, folder, &url, &resume, "Continue.", shell);
         }
         let after = snapshot(root).unwrap();
         print_diff(&format!("resume {}", session.label), &before, &after);
@@ -389,4 +519,10 @@ fn claude_interactive_session_delete() {
             mentions(root, &before, needle),
         );
     }
+    assert_eq!(unknown, [], "unknown leftovers after the delete");
+    assert_eq!(
+        unknown_leftovers(root, &before, [&a.id, marker_a], true),
+        [],
+        "unknown leftovers after all resumes"
+    );
 }
