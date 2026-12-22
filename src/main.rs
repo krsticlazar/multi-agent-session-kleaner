@@ -3,6 +3,15 @@
     windows_subsystem = "windows"
 )]
 
+// Nothing calls the storage modules until the inventory is connected.
+#[allow(dead_code)]
+mod claude;
+#[allow(dead_code)]
+mod codex;
+#[allow(dead_code)]
+mod model;
+#[allow(dead_code)]
+mod store;
 // Shared design components will be used as the application grows.
 #[allow(dead_code)]
 mod ui;
