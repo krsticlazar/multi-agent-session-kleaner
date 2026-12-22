@@ -297,6 +297,8 @@ impl App {
             &mut tab.filter.text,
             "Search project, session name or ID",
         );
+        // One row where it fits, so that a low window keeps room for the list.
+        let mut changed = false;
         ui.horizontal_wrapped(|ui| {
             filters(ui, loaded, &mut tab.filter);
             if tab.filter.is_on()
@@ -304,12 +306,9 @@ impl App {
             {
                 tab.filter = Filter::default();
             }
-        });
-        if tab.filter != before {
-            tab.arrange(loaded);
-        }
-        let mut changed = false;
-        ui.horizontal(|ui| {
+            if tab.filter != before {
+                tab.arrange(loaded);
+            }
             let all_selected = tab.matching.iter().all(|id| tab.selected.contains(id));
             ui.add_enabled_ui(!all_selected, |ui| {
                 let label = if tab.filter.is_on() {
@@ -339,18 +338,21 @@ impl App {
         let loaded = &loaded[self.current];
         let tab = &self.tabs[self.current];
         let (more, size) = tab.selected_size(loaded);
-        ui.horizontal_wrapped(|ui| {
-            let count = count_text(tab.selected.len(), "session");
-            widgets::stat(ui, None, &count, "selected");
-            if more > 0 {
-                ui.label(format!("+ {more} that go with them"));
-            }
-            widgets::stat(ui, None, &size_text(size), "estimated");
-            if tab.hidden > 0 {
-                let text = format!("{} selected hidden by the filter", tab.hidden);
-                problem(ui, theme::WAITING, &text);
-            }
-        });
+        // With nothing selected there is nothing to count, and the list gets the room.
+        if !tab.selected.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                let count = count_text(tab.selected.len(), "session");
+                widgets::stat(ui, None, &count, "selected");
+                if more > 0 {
+                    ui.label(format!("+ {more} that go with them"));
+                }
+                widgets::stat(ui, None, &size_text(size), "estimated");
+                if tab.hidden > 0 {
+                    let text = format!("{} selected hidden by the filter", tab.hidden);
+                    problem(ui, theme::WAITING, &text);
+                }
+            });
+        }
         #[cfg(windows)]
         self.selection_actions(ui);
     }
@@ -433,6 +435,7 @@ impl App {
             .id_salt(("list", self.current))
             .auto_shrink(false)
             .show_rows(ui, theme::ROW_HEIGHT, tab.rows.len(), |ui, range| {
+                widgets::scroll_keys(ui);
                 for at in range {
                     match tab.rows[at].clone() {
                         Row::Project {
@@ -584,6 +587,7 @@ impl App {
             .id_salt(("details", &self.chosen.as_ref().map(|c| format!("{c:?}"))))
             .auto_shrink(false)
             .show(ui, |ui| {
+                widgets::scroll_keys(ui);
                 for (label, value) in &details.copies {
                     widgets::property_row(ui, label, |ui| {
                         ui.add(egui::Label::new(value).wrap());
@@ -674,7 +678,7 @@ impl eframe::App for App {
 
 /// One of the two provider buttons.
 fn selector(ui: &mut Ui, title: &str, summary: &str, problem: bool, selected: bool) -> bool {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
     let label = format!("{title}: {summary}");
     response.widget_info(|| WidgetInfo::selected(Role::Tab, true, selected, &label));
     let painter = ui.painter();
@@ -703,7 +707,7 @@ fn selector(ui: &mut Ui, title: &str, summary: &str, problem: bool, selected: bo
     let left = rect.left() + theme::S4;
     text_at(
         ui,
-        pos2(left, rect.top() + 17.0),
+        pos2(left, rect.top() + 15.0),
         rect.width() - 2.0 * theme::S4,
         title,
         fonts::semibold(theme::TITLE),
@@ -712,7 +716,7 @@ fn selector(ui: &mut Ui, title: &str, summary: &str, problem: bool, selected: bo
     let mut x = left;
     if problem {
         ui.painter().text(
-            pos2(x, rect.top() + 38.0),
+            pos2(x, rect.top() + 33.0),
             Align2::LEFT_CENTER,
             icons::ALERT,
             fonts::icon(theme::BODY),
@@ -722,7 +726,7 @@ fn selector(ui: &mut Ui, title: &str, summary: &str, problem: bool, selected: bo
     }
     text_at(
         ui,
-        pos2(x, rect.top() + 38.0),
+        pos2(x, rect.top() + 33.0),
         rect.right() - x - theme::S3,
         summary,
         FontId::proportional(theme::BODY),
@@ -783,6 +787,7 @@ impl RowText<'_> {
             self.chosen,
             row.has_focus(),
         );
+        let mut focused = row.gained_focus();
         let mut act = Act {
             open: row.clicked(),
             ..Act::default()
@@ -810,29 +815,27 @@ impl RowText<'_> {
             if button.has_focus() {
                 widgets::focus_ring(ui.painter(), expander, theme::R_SM);
             }
+
+            focused |= button.gained_focus();
             act.expand = button.clicked();
         }
         x = expander.right() + theme::S1;
 
         let mut checked = self.checked;
         let area = Rect::from_min_size(pos2(x, rect.center().y - 12.0), vec2(20.0, 24.0));
-        let check = ui
-            .scope_builder(
-                egui::UiBuilder::new()
-                    .max_rect(area)
-                    .scope_id(self.id.with("check")),
-                |ui| {
-                    ui.spacing_mut().interact_size = vec2(20.0, 24.0);
-                    if !self.enabled {
-                        ui.disable();
-                    }
-                    // The theme's outline is too faint for a box this small.
-                    ui.visuals_mut().widgets.inactive.bg_stroke =
-                        Stroke::new(1.0, theme::TEXT_TERTIARY);
-                    ui.add(egui::Checkbox::without_text(&mut checked).indeterminate(self.mixed))
-                },
-            )
-            .inner;
+        // A child that takes no room: a scope would move the next row up into this one.
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(area)
+                .scope_id(self.id.with("check")),
+        );
+        child.spacing_mut().interact_size = vec2(20.0, 24.0);
+        if !self.enabled {
+            child.disable();
+        }
+        // The theme's outline is too faint for a box this small.
+        child.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, theme::TEXT_TERTIARY);
+        let check = child.add(egui::Checkbox::without_text(&mut checked).indeterminate(self.mixed));
         let label = format!("Select {}, {}", self.title, self.detail);
         check.widget_info(|| {
             let mut info = WidgetInfo::selected(Role::CheckBox, self.enabled, self.checked, &label);
@@ -841,6 +844,12 @@ impl RowText<'_> {
             }
             info
         });
+
+        focused |= check.gained_focus();
+        // Tab only reaches rows that are in view, so the ones around this one must be too.
+        if focused {
+            ui.scroll_to_rect(rect.expand2(vec2(0.0, theme::ROW_HEIGHT)), None);
+        }
         act.check = check.clicked();
 
         x = area.right() + theme::S3;
@@ -957,7 +966,7 @@ fn filters(ui: &mut Ui, loaded: &Loaded, filter: &mut Filter) {
     let chosen = filter.project.as_ref();
     let chosen = chosen.and_then(|key| projects.iter().find(|p| project_key(p) == *key));
     let response = egui::ComboBox::from_id_salt("project-filter")
-        .width(180.0)
+        .width(160.0)
         .truncate()
         .selected_text(chosen.map_or("All projects".into(), project_name))
         .show_ui(ui, |ui| {

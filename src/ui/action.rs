@@ -389,7 +389,8 @@ impl Action {
             let name = path.file_name().unwrap_or(path.as_os_str());
             super::view::one_line(&name.to_string_lossy())
         };
-        let sessions = count_text(preview.plan.operations.len(), "session");
+        // Not operations: a session and its side chat are one operation.
+        let sessions = count_text(preview.counts().0, "session");
         match &self.request {
             Request::Archive(_) => format!("Archive {sessions}"),
             Request::Unarchive(_) => format!("Unarchive {sessions}"),
@@ -397,7 +398,7 @@ impl Action {
             Request::DeleteProject(path) => {
                 format!("Permanently delete {sessions} of {}", project(path))
             }
-            Request::Purge(path) => format!("Purge all data of {}", project(path)),
+            Request::Purge(path) => format!("Purge project {}", project(path)),
         }
     }
 
@@ -600,7 +601,10 @@ fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
         }
     };
     // Before the sessions, which can be many.
-    section(&mut lines, "Memory", |o| vec![o.memory.clone()]);
+    // A purge says it in a warning above.
+    if !matches!(request, Request::Purge(_)) {
+        section(&mut lines, "Memory", |o| vec![o.memory.clone()]);
+    }
     section(&mut lines, "Also changes", |o| o.shared_changes.clone());
     if !plan.operations.is_empty() {
         lines.push(Line::heading(match request {
@@ -864,6 +868,7 @@ impl Lines {
     fn show(&mut self, ui: &mut Ui, id: &str) {
         let area = egui::ScrollArea::vertical().id_salt(id).auto_shrink(false);
         area.show_viewport(ui, |ui, visible| {
+            widgets::scroll_keys(ui);
             // Room for the scroll bar.
             let width = ui.available_width() - theme::S3;
             if self.width != width || self.ends.len() != self.lines.len() {

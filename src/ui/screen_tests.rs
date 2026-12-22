@@ -262,6 +262,73 @@ fn five_thousand_rows_draw_only_what_is_visible_and_then_rest() {
     assert_eq!(harness.state().tabs[0].selected.len(), 5000);
 }
 
+fn many_sessions() -> App {
+    let [mut codex, claude] = Fixture::new().collect();
+    let sessions = (0..100)
+        .map(|i| Session::new(Provider::Codex, format!("session-{i:03}")))
+        .collect();
+    codex.projects = vec![Project {
+        path: None,
+        folder_missing: false,
+        sessions,
+    }];
+    codex.notes = vec!["a note takes a line too"];
+    let mut app = app([codex, claude]);
+    let loaded = &app.loaded.as_ref().unwrap()[0];
+    let key = view::open_key(&loaded.data.projects[0]);
+    app.tabs[0].open.insert(key);
+    app.tabs[0].arrange(loaded);
+    app
+}
+
+#[test]
+fn the_smallest_window_shows_three_rows() {
+    let mut harness = harness(many_sessions(), 680.0);
+    harness.set_size(egui::vec2(680.0, 400.0));
+    harness.run();
+    let footer = harness.get_by_label("Delete selected").rect().top();
+    let rows = harness.get_all_by_label_contains("Details of");
+    let whole = rows.filter(|row| row.rect().bottom() < footer).count();
+    assert!(whole >= 3, "{whole} rows");
+    let mut tops: Vec<f32> = harness
+        .get_all_by_label_contains("Details of")
+        .map(|row| row.rect().top())
+        .collect();
+    tops.sort_by(f32::total_cmp);
+    assert!(
+        tops.windows(2)
+            .all(|pair| pair[1] - pair[0] == theme::ROW_HEIGHT),
+        "rows overlap: {tops:?}"
+    );
+}
+
+#[test]
+fn tab_and_page_keys_reach_rows_below_the_window() {
+    use egui_kittest::kittest::NodeT;
+    let mut harness = harness(many_sessions(), 680.0);
+    harness.run();
+    harness.key_press(egui::Key::End);
+    harness.run();
+    harness.get_by_label_contains("Details of Unnamed session, session-099");
+    harness.key_press(egui::Key::Home);
+    harness.run();
+    let mut furthest = 0;
+    for _ in 0..200 {
+        harness.key_press(egui::Key::Tab);
+        harness.run();
+        let focused = harness
+            .query_all_by_label_contains("Details of")
+            .find(|row| row.accesskit_node().is_focused())
+            .and_then(|row| row.accesskit_node().label());
+        let number = focused.and_then(|label| {
+            let after = label.split("session-").nth(1)?;
+            after.get(..3)?.parse::<usize>().ok()
+        });
+        furthest = furthest.max(number.unwrap_or(0));
+    }
+    assert!(furthest > 30, "Tab stopped at session {furthest}");
+}
+
 #[test]
 fn sizes_and_dates_are_readable() {
     use std::time::{Duration, UNIX_EPOCH};

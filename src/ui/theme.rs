@@ -132,6 +132,8 @@ pub fn apply(ctx: &egui::Context) {
             state.corner_radius = R_MD;
             state.expansion = 0.0;
         }
+        // Keyboard focus on egui's own widgets (checkboxes, combo boxes).
+        visuals.widgets.active.bg_stroke = Stroke::new(1.5, ACCENT);
         style.visuals = visuals;
 
         style.animation_time = motion::POPUP;

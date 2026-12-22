@@ -151,12 +151,13 @@ fn a_large_purge_needs_two_acknowledgements_and_unknown_is_no_success() {
     harness.run_steps(3);
     click(&mut harness, "Purge with memory");
     wait_for(&mut harness, "Program");
-    assert!(shows(&harness, "The project's memory is deleted."));
+    let memory = harness.query_all_by_label_contains("The project's memory is deleted.");
+    assert_eq!(memory.count(), 1);
     let purge = "I accept that a purge removes more than sessions, as listed above.";
     let large = harness.get_by_label_contains("I accept this large deletion: 22 sessions");
     let large = large.accesskit_node().label().unwrap();
     let confirm = |harness: &mut Harness<App>| {
-        let button = harness.get_all_by_label("Purge all data of my app").last();
+        let button = harness.get_all_by_label("Purge project my app").last();
         button.unwrap().click();
         harness.run_steps(3);
     };
@@ -307,6 +308,13 @@ fn archiving_does_not_look_like_deleting() {
     assert!(!shows(&harness, "cannot be undone"));
     assert!(!shows(&harness, "ermanently"));
     assert_eq!(lab.log(), [""; 0]);
+
+    // A side chat goes in one operation with its source, and is still counted as a session.
+    let lab = Lab::codex(&[A]);
+    lab.fixture.codex(B, false, "side chat", A);
+    let (mut harness, _go) = window(&lab);
+    select_and(&mut harness, "Delete selected");
+    assert!(shows(&harness, "Permanently delete 2 sessions"));
 }
 
 #[test]
@@ -335,6 +343,25 @@ fn a_long_plan_is_drawn_in_part_and_can_be_scrolled_to_its_end() {
         harness.run_steps(10);
     }
     assert!(shows(&harness, "item-2999"));
+    // The same with the keyboard.
+    let press = |harness: &mut Harness<App>, key| {
+        harness.key_press(key);
+        harness.run_steps(3);
+    };
+    press(&mut harness, Key::Home);
+    assert!(shows(&harness, "item-0000"));
+    press(&mut harness, Key::End);
+    assert!(shows(&harness, "item-2999"));
+    for key in [Key::PageDown, Key::ArrowDown] {
+        press(&mut harness, Key::Home);
+        let top = |harness: &Harness<App>| {
+            let found = harness.query_all_by_label_contains("item-0000").next();
+            found.map(|line| line.rect().top())
+        };
+        let before = top(&harness).unwrap();
+        press(&mut harness, key);
+        assert!(top(&harness).is_none_or(|after| after < before), "{key:?}");
+    }
     assert!(
         fs::read_dir(lab.fixture.path("bin"))
             .unwrap()

@@ -4,8 +4,9 @@
 use std::{sync::Arc, time::Duration};
 
 use eframe::egui::{
-    self, Align, Color32, Direction, FontId, Galley, Id, Layout, Margin, Painter, Pos2, Rect,
-    Response, RichText, Role, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2,
+    self, Align, Color32, Direction, FontId, Galley, Id, Key, Layout, Margin, Painter, Pos2, Rect,
+    Response, RichText, Role, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2,
+    style::ScrollAnimation, vec2,
 };
 
 use super::{fonts, icons, motion, theme};
@@ -39,6 +40,34 @@ pub fn focus_ring(painter: &Painter, rect: Rect, radius: egui::CornerRadius) {
         Stroke::new(1.5, theme::ACCENT),
         StrokeKind::Outside,
     );
+}
+
+/// Lets the keyboard scroll the scroll area that `ui` is in.
+// shortcut: with the details beside the list, a key scrolls both; give them focus if that annoys.
+pub fn scroll_keys(ui: &Ui) {
+    // Once something has the focus, the arrows move it.
+    let free = ui.memory(|memory| memory.focused().is_none());
+    let line = if free { theme::ROW_HEIGHT } else { 0.0 };
+    let page = ui.clip_rect().height() * 0.9;
+    // Far past either end; the scroll area stops there.
+    let end = 1e9;
+    let delta: f32 = ui.input(|input| {
+        [
+            (Key::ArrowUp, line),
+            (Key::ArrowDown, -line),
+            (Key::PageUp, page),
+            (Key::PageDown, -page),
+            (Key::Home, end),
+            (Key::End, -end),
+        ]
+        .into_iter()
+        .filter(|(key, _)| input.key_pressed(*key))
+        .map(|(_, delta)| delta)
+        .sum()
+    });
+    if delta != 0.0 {
+        ui.scroll_with_delta_animation(vec2(0.0, delta), ScrollAnimation::none());
+    }
 }
 
 /// With `glass` the canvas is translucent so the OS backdrop (Mica) shows through.
