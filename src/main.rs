@@ -3,14 +3,12 @@
     windows_subsystem = "windows"
 )]
 
-// Nothing calls the storage modules until the inventory is connected.
-#[allow(dead_code)]
 mod claude;
-#[allow(dead_code)]
 mod codex;
-#[allow(dead_code)]
+mod dump;
+mod inventory;
 mod model;
-#[allow(dead_code)]
+mod proc;
 mod store;
 // Shared design components will be used as the application grows.
 #[allow(dead_code)]
@@ -19,6 +17,9 @@ mod ui;
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    if std::env::args_os().skip(1).any(|arg| arg == "--dump") {
+        std::process::exit(dump::run().is_err().into());
+    }
     // Mica needs an alpha surface; some OpenGL drivers cannot make one, so retry opaque once.
     let mut result = run(cfg!(windows));
     if cfg!(windows) && result.is_err() {

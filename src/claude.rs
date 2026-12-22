@@ -1,6 +1,6 @@
 use crate::{
     model::{
-        Inventory, Kept, Origin, OwnedFile, Provider, Root, RootKind, RootState, Session,
+        Inventory, Kept, Origin, OwnedFile, Provider, Root, RootKind, RootState, RunState, Session,
         SubagentLink,
     },
     store::{self, Env},
@@ -520,6 +520,7 @@ fn new_session(id: String, name: Option<String>) -> Session {
         folders: Vec::new(),
         kept: Vec::new(),
         blocked: Vec::new(),
+        state: RunState::Unknown,
     }
 }
 
@@ -532,10 +533,9 @@ fn block(session: &mut Session, reason: &'static str) {
 /// Adds an entry with everything in it. Anything unexpected blocks the session.
 fn own(session: &mut Session, entry: &Entry, folder: bool) {
     if entry.is_dir() != folder {
-        block(
-            session,
-            "one of its files or folders has an unexpected type",
-        );
+        const TYPE: &str = "one of its files or folders has an unexpected type";
+        block(session, TYPE);
+        session.kept.push(entry.kept(TYPE));
         return;
     }
     add(session, entry);
@@ -594,10 +594,10 @@ impl Entry {
         }
     }
 
-    fn kept(self, reason: &'static str) -> Kept {
+    fn kept(&self, reason: &'static str) -> Kept {
         Kept {
             size: self.size(),
-            path: self.path,
+            path: self.path.clone(),
             reason,
         }
     }
@@ -631,7 +631,7 @@ fn list(folder: &Path) -> io::Result<Vec<Entry>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::tests::env;
+    use crate::store::tests::{env, listed, measured};
 
     fn found(kind: RootKind, origin: Origin, state: RootState) -> Root {
         Root {
@@ -775,7 +775,27 @@ mod tests {
                 ("CLAUDE_CONFIG_DIR", &self.path("home")),
                 ("TEMP", self.0.path()),
             ]);
-            inventory(&env, &roots(&env))
+            let inventory = inventory(&env, &roots(&env));
+            let places = [
+                "claude",
+                "home/projects",
+                "home/file-history",
+                "home/tasks",
+                "home/debug",
+                "home/session-env",
+                "home/uploads",
+                "home/image-cache",
+                "home/dev-mods",
+            ];
+            // Every file is counted, and only once.
+            assert_eq!(
+                listed(&inventory),
+                places
+                    .iter()
+                    .map(|name| measured(&self.path(name)))
+                    .sum::<u64>()
+            );
+            inventory
         }
     }
 

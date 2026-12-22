@@ -67,6 +67,15 @@ pub struct Kept {
     pub reason: &'static str,
 }
 
+/// Whether a provider program has the session open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunState {
+    Alive,
+    /// Proven to be closed.
+    Dead,
+    Unknown,
+}
+
 /// Everything read from one provider's storage.
 #[derive(Debug, Clone, Default)]
 pub struct Inventory {
@@ -82,6 +91,7 @@ pub struct Inventory {
 /// A session or a subagent. `SubagentLink` tells them apart.
 #[derive(Debug, Clone)]
 pub struct Session {
+    #[allow(dead_code)] // For the planner.
     pub provider: Provider,
     /// For a Claude subagent, this is its `agentId`.
     pub id: String,
@@ -89,12 +99,14 @@ pub struct Session {
     pub cwd: Option<PathBuf>,
     pub archived: bool,
     pub forked_from: Option<String>,
+    /// Empty if only Codex's database knows the session.
     pub files: Vec<OwnedFile>,
     /// Owned folders, each after its parent. They may go only once they are empty.
     pub folders: Vec<PathBuf>,
     pub kept: Vec<Kept>,
     /// Why nothing may be done with this session. Empty means that no obstacle was found.
     pub blocked: Vec<&'static str>,
+    pub state: RunState,
 }
 
 impl Session {
@@ -116,5 +128,12 @@ pub struct Project {
     /// `None` groups the sessions whose project is unknown.
     pub path: Option<PathBuf>,
     pub folder_missing: bool,
+    /// Active and archived sessions, and subagents.
     pub sessions: Vec<Session>,
+}
+
+impl Project {
+    pub fn size(&self) -> u64 {
+        self.sessions.iter().map(Session::size).sum()
+    }
 }

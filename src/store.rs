@@ -200,6 +200,27 @@ pub fn root(kind: RootKind, origin: Origin, path: PathBuf) -> Root {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::model::{Inventory, Session};
+
+    /// The length of every file below `path`, without following links.
+    pub fn measured(path: &Path) -> u64 {
+        match entry_metadata(path) {
+            Ok(metadata) if metadata.is_dir() => fs::read_dir(path)
+                .unwrap()
+                .map(|entry| measured(&entry.unwrap().path()))
+                .sum(),
+            Ok(metadata) => metadata.len(),
+            Err(_) => 0,
+        }
+    }
+
+    /// The sum of all sizes in the inventory.
+    pub fn listed(inventory: &Inventory) -> u64 {
+        let kept = inventory.sessions.iter().flat_map(|s| &s.kept);
+        let kept = kept.chain(&inventory.unassigned);
+        inventory.sessions.iter().map(Session::size).sum::<u64>()
+            + kept.filter_map(|kept| kept.size).sum::<u64>()
+    }
 
     /// An environment with only the given variables.
     pub fn env(vars: &[(&str, &Path)]) -> impl Fn(&str) -> Option<OsString> + use<> {

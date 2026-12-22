@@ -1,6 +1,6 @@
 use crate::{
     model::{
-        Inventory, Kept, Origin, OwnedFile, Provider, Root, RootKind, RootState, Session,
+        Inventory, Kept, Origin, OwnedFile, Provider, Root, RootKind, RootState, RunState, Session,
         SubagentLink,
     },
     store::{self, Env},
@@ -8,7 +8,7 @@ use crate::{
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{self, BufReader, Read},
     path::{Path, PathBuf},
@@ -163,7 +163,8 @@ pub struct State {
 
 #[derive(Debug, Default)]
 pub struct Found {
-    /// Read from the rollout files. Every note also blocks every session.
+    /// Read from the rollout files, plus the sessions that only the databases know. Every note
+    /// also blocks every session.
     pub inventory: Inventory,
     /// Side chats that must be deleted before the session in their `forked_from`.
     pub side_chats: Vec<String>,
@@ -185,6 +186,7 @@ pub fn inventory(roots: &[Root]) -> Found {
             .push("the Codex home is missing or cannot be read"),
     }
     read_databases(roots, &mut found);
+    add_without_files(&mut found);
 
     let inventory = &mut found.inventory;
     for session in &mut inventory.sessions {
@@ -192,6 +194,60 @@ pub fn inventory(roots: &[Root]) -> Found {
         session.blocked.extend(&inventory.notes);
     }
     found
+}
+
+/// Lists the sessions whose rollout file is gone. Codex can still delete their rows.
+fn add_without_files(found: &mut Found) {
+    let inventory = &mut found.inventory;
+    let mut known: HashSet<_> = inventory.sessions.iter().map(|s| s.id.clone()).collect();
+    for thread in &found.state.threads {
+        if !is_id(&thread.id) {
+            inventory
+                .notes
+                .push("the Codex state database has a session with an unknown kind of ID");
+            continue;
+        }
+        if !known.insert(thread.id.clone()) {
+            continue;
+        }
+        let mut session = new_session(thread.id.clone());
+        session.cwd = Some(thread.cwd.clone());
+        session.archived = thread.archived;
+        session.forked_from = thread.attached_to.clone();
+        if thread.attached_to.is_some() {
+            found.side_chats.push(thread.id.clone());
+        }
+        let mut packed = thread.rollout_path.clone().into_os_string();
+        packed.push(".zst");
+        if [thread.rollout_path.as_path(), Path::new(&packed)]
+            .iter()
+            .any(|path| !matches!(path.try_exists(), Ok(false)))
+        {
+            session
+                .blocked
+                .push("its session file is not in the listed folders or cannot be checked");
+        }
+        let links = found.state.links.iter();
+        let links = links.filter(|link| link.child_id == thread.id);
+        inventory.links.extend(links.cloned());
+        inventory.sessions.push(session);
+    }
+}
+
+fn new_session(id: String) -> Session {
+    Session {
+        provider: Provider::Codex,
+        id,
+        name: None,
+        cwd: None,
+        archived: false,
+        forked_from: None,
+        files: Vec::new(),
+        folders: Vec::new(),
+        kept: Vec::new(),
+        blocked: Vec::new(),
+        state: RunState::Unknown,
+    }
 }
 
 fn read_rollouts(home: &Path, found: &mut Found) {
@@ -232,16 +288,8 @@ fn read_rollouts(home: &Path, found: &mut Found) {
             mismatched.extend([id.to_owned(), name_id.to_owned()]);
         }
         let session = sessions.entry(id.to_owned()).or_insert_with(|| Session {
-            provider: Provider::Codex,
-            id: id.to_owned(),
-            name: None,
-            cwd: None,
             archived: true,
-            forked_from: None,
-            files: Vec::new(),
-            folders: Vec::new(),
-            kept: Vec::new(),
-            blocked: Vec::new(),
+            ..new_session(id.to_owned())
         });
         session.archived &= archived;
         session.files.push(file);
@@ -405,10 +453,15 @@ const STATE_VERSION: u32 = 5;
 
 fn read_databases(roots: &[Root], found: &mut Found) {
     let notes = &mut found.inventory.notes;
-    let mut folders = Vec::new();
+    let mut folders: Vec<&PathBuf> = Vec::new();
     for root in roots.iter().filter(|r| r.kind == RootKind::CodexSqlite) {
         match &root.state {
-            RootState::Ready(folder) if folders.contains(&folder) => {}
+            // Two spellings of one folder must not list its files twice.
+            RootState::Ready(folder)
+                if folders.iter().any(|known| {
+                    known == &folder
+                        || fs::canonicalize(known).ok() == fs::canonicalize(folder).ok()
+                }) => {}
             RootState::Ready(folder) => folders.push(folder),
             // Codex creates the folder when it needs it.
             RootState::Missing(_) => {}
@@ -572,7 +625,7 @@ fn database_uri(path: &Path, mode: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::tests::env;
+    use crate::store::tests::{env, listed, measured};
     use std::{
         io::BufRead,
         process::{Command, Stdio},
@@ -758,6 +811,18 @@ mod tests {
         roots
     }
 
+    /// Lists the sessions and checks that every file is counted, and only once.
+    fn checked(home: &Path, sqlite_folders: &[&Path]) -> Found {
+        let found = inventory(&codex_roots(home, sqlite_folders));
+        let mut places: Vec<_> = ["sessions", "archived_sessions"]
+            .map(|name| home.join(name))
+            .into();
+        places.extend(sqlite_folders.iter().map(|f| f.join("state_4.sqlite")));
+        let total = places.iter().map(|place| measured(place)).sum::<u64>();
+        assert_eq!(listed(&found.inventory), total);
+        found
+    }
+
     fn session<'a>(found: &'a Found, id: &str) -> &'a Session {
         let sessions = &found.inventory.sessions;
         sessions.iter().find(|session| session.id == id).unwrap()
@@ -790,7 +855,7 @@ mod tests {
             ),
         );
 
-        let found = inventory(&codex_roots(home, &[home]));
+        let found = checked(home, &[home]);
         let inventory = &found.inventory;
         assert!(inventory.notes.is_empty(), "{:?}", inventory.notes);
         assert!(inventory.sessions.iter().all(|s| s.blocked.is_empty()));
@@ -812,15 +877,44 @@ mod tests {
         );
         assert_eq!(inventory.unassigned.len(), 1);
         assert_eq!(inventory.unassigned[0].size, Some(2));
+    }
 
-        let mut total = 0;
-        for folder in [DAY, "sessions/2025/01/02", "archived_sessions"] {
-            for entry in fs::read_dir(home.join(folder)).unwrap() {
-                total += entry.unwrap().metadata().unwrap().len();
-            }
-        }
-        let sizes = inventory.sessions.iter().map(Session::size).sum::<u64>();
-        assert_eq!(sizes + 2, total);
+    #[test]
+    fn sessions_without_a_rollout_file_are_listed() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let elsewhere = temp.path().join("elsewhere.jsonl");
+        let add = |id: &str, path: &Path| {
+            let connection = Connection::open(home.join("state_5.sqlite")).unwrap();
+            let row = "INSERT INTO threads VALUES (?1, ?2, 'C:\\p', 'secret', 0, NULL)";
+            connection
+                .execute(row, [id, path.to_str().unwrap()])
+                .unwrap();
+        };
+        drop(database(home, "state_5.sqlite"));
+        add(C, &temp.path().join("gone.jsonl"));
+        write(home, &rollout(DAY, 1, A), meta(A, ""));
+
+        let found = checked(home, &[home]);
+        assert!(found.inventory.notes.is_empty());
+        assert_eq!(found.inventory.sessions.len(), 3);
+        assert_eq!(session(&found, A).files.len(), 1);
+        let b = session(&found, B);
+        assert!(b.files.is_empty() && b.blocked.is_empty() && b.archived);
+        assert_eq!(b.cwd.as_deref(), Some(Path::new("C:\\p")));
+        assert_eq!(b.forked_from.as_deref(), Some(A));
+        assert_eq!(found.side_chats, [B]);
+        assert_eq!(found.inventory.links, found.state.links);
+        assert!(!format!("{found:?}").contains("secret"));
+
+        // Its file still exists, but not where MASKL looks.
+        write(home, "elsewhere.jsonl.zst", "x");
+        add(D, &elsewhere);
+        assert_eq!(session(&checked(home, &[home]), D).blocked.len(), 1);
+        add("not an id", &elsewhere);
+        let found = checked(home, &[home]);
+        assert_eq!(found.inventory.sessions.len(), 4);
+        assert_eq!(found.inventory.notes.len(), 1);
     }
 
     #[test]
@@ -839,7 +933,7 @@ mod tests {
         );
         write(home, &rollout(DAY, 5, E), meta(E, &spawn));
 
-        let found = inventory(&codex_roots(home, &[]));
+        let found = checked(home, &[]);
         let forks: Vec<_> = found
             .inventory
             .sessions
@@ -871,7 +965,7 @@ mod tests {
         write(home, &rollout(DAY, 4, C), meta(C, ""));
         write(home, &rollout(DAY, 5, E), meta(E, r#","forked_from_id":7"#));
 
-        let found = inventory(&codex_roots(home, &[home]));
+        let found = checked(home, &[home]);
         assert!(found.inventory.notes.is_empty());
         assert_eq!(session(&found, A).blocked, ["a session file is empty"]);
         for id in [B, E] {
@@ -987,8 +1081,8 @@ mod tests {
         let home = temp.path().join("home");
         write(&home, &rollout(DAY, 1, A), meta(A, ""));
         let blocked = |sqlite: &[&Path]| {
-            let found = inventory(&codex_roots(&home, sqlite));
-            assert_eq!(found.inventory.sessions.len(), 1);
+            let found = checked(&home, sqlite);
+            assert_eq!(found.inventory.sessions[0].id, A);
             found.inventory.sessions[0].blocked.clone()
         };
         let [good, logs, column, table, newer, damaged] =
@@ -1001,7 +1095,7 @@ mod tests {
         assert_eq!(blocked(&[&logs]), ["no Codex state database was found"]);
 
         drop(database(&good, "state_4.sqlite"));
-        let found = inventory(&codex_roots(&home, &[&good]));
+        let found = checked(&home, &[&good]);
         assert!(found.inventory.notes.is_empty());
         assert_eq!(found.inventory.unassigned.len(), 1);
 
@@ -1039,7 +1133,7 @@ mod tests {
         fs::create_dir(&home).unwrap();
         drop(database(&first, "state_5.sqlite"));
         drop(database(&second, "state_5.sqlite"));
-        let read = |folders: &[&Path]| inventory(&codex_roots(&home, folders)).state.threads.len();
+        let read = |folders: &[&Path]| checked(&home, folders).state.threads.len();
         assert_eq!(read(&[&first, &first]), 2);
         assert_eq!(read(&[&first, &second]), 4);
     }

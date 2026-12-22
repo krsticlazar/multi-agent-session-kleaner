@@ -11,6 +11,8 @@ rfd = "0.18"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Reads the process list.
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 # Codex compresses older session files to .jsonl.zst.
 zstd = { version = "0.14", default-features = false }
 
@@ -26,6 +28,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globali
 
 [target.'cfg(windows)'.dependencies]
 window-vibrancy = "0.8"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
