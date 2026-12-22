@@ -431,7 +431,11 @@ impl Lab {
             .filter(|(_, path)| {
                 // A side chat may start with a copy of its parent.
                 let text = self.read(path);
-                text.contains(&prompt) && !text.contains(SIDE_PROMPT)
+                let header: serde_json::Value =
+                    serde_json::from_str(text.lines().next().unwrap()).unwrap();
+                let source = &header["payload"]["forked_from_id"];
+                let new_fork = added.iter().any(|(id, _)| source == id.as_str());
+                text.contains(&prompt) && !text.contains(SIDE_PROMPT) && !new_fork
             })
             .collect();
         let [(id, _)] = own.as_slice() else {
@@ -443,6 +447,11 @@ impl Lab {
 
     /// Types `lines` into one interactive session, waiting for the answer to each, then `/exit`.
     fn terminal(&self, folder: &Path, lines: &[&str]) {
+        self.terminal_before_exit(folder, lines, || {});
+    }
+
+    fn terminal_before_exit(&self, folder: &Path, lines: &[&str], before_exit: impl FnOnce()) {
+        let mut before_exit = Some(before_exit);
         let args = ["--no-daemon", "--sandbox", "read-only"];
         println!(
             "\ninteractive: codex {args:?}\nin: {}\ntyped: {lines:?}",
@@ -480,6 +489,9 @@ impl Lab {
                     // The first Enter may only have picked the command from the menu.
                     (_, None) => waited(5).then_some("\r"),
                 }?;
+                if step == lines.len() * 3 {
+                    before_exit.take().unwrap()();
+                }
                 (step, mark, since) = (step + 1, screen.len(), Instant::now());
                 Some(keys.to_owned())
             },
@@ -990,6 +1002,139 @@ fn codex_delete_with_nested_subagents() {
     print_list("spawn edges of P", edges);
     lab.delete(&[0, 1, 2]);
     lab.assert_resumes(3);
+    lab.finish();
+}
+
+#[test]
+#[ignore]
+fn codex_delete_with_forked_subagent() {
+    const CHILD_PROMPT: &str = "Forked child proof.";
+    let spawned = AtomicBool::new(false);
+    let mut lab = Lab::new(
+        |_| "agents.max_depth = 1\n".to_owned(),
+        move |body| {
+            if !body.contains(r#""spawn_agent""#) || !body.contains("Session marker-P-") {
+                return None;
+            }
+            if !spawned.swap(true, Ordering::Relaxed) {
+                return Some(mock::function_call(
+                    "call_spawn_fork",
+                    "multi_agent_v1",
+                    "spawn_agent",
+                    &format!(r#"{{"message":"{CHILD_PROMPT}","fork_context":true}}"#),
+                ));
+            }
+            if body.contains("call_wait_fork") {
+                return None;
+            }
+            let (_, rest) = body.split_once(r#"agent_id\":\""#)?;
+            let id = rest.get(..36).filter(|id| is_session_id(id))?;
+            Some(mock::function_call(
+                "call_wait_fork",
+                "multi_agent_v1",
+                "wait_agent",
+                &format!(r#"{{"targets":["{id}"],"timeout_ms":60000}}"#),
+            ))
+        },
+    );
+    let threads = lab.create("P", "one", &[]);
+    let parent = &lab.sessions[0];
+    let children: Vec<_> = threads.iter().filter(|(id, _)| *id != parent.id).collect();
+    let [(id, path)] = children.as_slice() else {
+        panic!("expected one forked child, found {threads:?}");
+    };
+    let text = lab.read(path);
+    let header: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    let payload = &header["payload"];
+    assert_eq!(header["type"], "session_meta");
+    assert_eq!(payload["id"], id.as_str());
+    assert_eq!(payload["forked_from_id"], parent.id.as_str());
+    let nested = &payload["source"]["subagent"]["thread_spawn"]["parent_thread_id"];
+    let direct = &payload["parent_thread_id"];
+    assert!(nested == parent.id.as_str() || direct == parent.id.as_str());
+    for link in [nested, direct] {
+        assert!(link.is_null() || link == parent.id.as_str());
+    }
+    println!("forked child {id}: parent and fork source {}", parent.id);
+    lab.add(
+        "forked child",
+        id.clone(),
+        CHILD_PROMPT.into(),
+        parent.folder.clone(),
+    );
+    lab.create("B", "two", &[]);
+    lab.isolated();
+    let before = lab.state();
+    let output = lab.act("delete", 0);
+    let after = lab.state();
+    if output.status.success() {
+        lab.report("delete", &[0, 1], &before, &after);
+        lab.assert_gone(0, &before, &after);
+        lab.assert_gone(1, &before, &after);
+        lab.follow_leftovers(&[0, 1], &after);
+    } else {
+        lab.report("refused delete", &[0, 1], &before, &after);
+        lab.assert_untouched(0, &[], &before, &after);
+        lab.assert_untouched(1, &[], &before, &after);
+        println!("trying child first, then parent");
+        lab.delete(&[1]);
+        lab.delete(&[0]);
+    }
+    lab.assert_resumes(2);
+    lab.finish();
+}
+
+#[test]
+#[ignore]
+fn codex_dump_open_writer_lock() {
+    let mut lab = Lab::new(trust, |_| None);
+    let dump = |lab: &Lab, folder: &Path, id: &str| {
+        let output = process::run_in(
+            &lab.sandbox,
+            folder,
+            "maskl",
+            &["--dump"],
+            Duration::from_secs(30),
+            &[],
+        )
+        .unwrap();
+        assert!(!output.timed_out && output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        let prefix = format!("session {id}: ");
+        let lines: Vec<_> = text
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix(&prefix))
+            .collect();
+        let [line] = lines.as_slice() else {
+            panic!("expected one dump line for sandbox session {id}");
+        };
+        let state = line.split(',').next().unwrap();
+        println!("sandbox session {id}: {state}");
+        state.to_owned()
+    };
+    let mut open_id = None;
+    lab.record("A", "one", |lab, folder, prompt| {
+        lab.terminal_before_exit(folder, &[prompt], || {
+            assert!(lab.sent(prompt));
+            let locks = Path::new("codex/thread-writer-locks");
+            let (locks, _) = inside(&lab.sandbox, locks).unwrap();
+            let ids: Vec<_> = fs::read_dir(locks)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter_map(|name| name.strip_suffix(".lock").map(str::to_owned))
+                .filter(|id| is_session_id(id))
+                .collect();
+            let [id] = ids.as_slice() else {
+                panic!("expected one sandbox writer lock, found {ids:?}");
+            };
+            assert_eq!(dump(lab, folder, id), "alive");
+            open_id = Some(id.clone());
+        });
+    });
+    let session = &lab.sessions[0];
+    assert_eq!(open_id.as_deref(), Some(session.id.as_str()));
+    let closed = dump(&lab, &session.folder, &session.id);
+    assert!(matches!(closed.as_str(), "dead" | "unknown"));
     lab.finish();
 }
 

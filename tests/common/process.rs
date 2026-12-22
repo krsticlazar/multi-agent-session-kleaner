@@ -8,6 +8,7 @@ use std::{
         io::AsRawHandle,
         process::{CommandExt, ExitStatusExt},
     },
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     sync::{Arc, Mutex},
@@ -374,10 +375,12 @@ fn prepare(
             return Err(refused());
         }
     }
-    // Anything but these two is treated as a provider.
-    let provider = !["cmd", "powershell"].contains(&name);
+    // MASKL's dump can run while a provider holds files open. Its output is filtered by UUID
+    // by the calling test, and isolation is checked after the provider exits.
+    let dump = name == "maskl" && args == ["--dump"] && !terminal;
+    let provider = !["cmd", "powershell"].contains(&name) && !dump;
     let home = PathBuf::from(env::var_os("USERPROFILE").ok_or_else(refused)?);
-    if provider {
+    if provider || dump {
         isolated(&root, &resolve(&home)?)?;
     }
     let current = resolve(&env::current_dir()?)?;
@@ -387,7 +390,11 @@ fn prepare(
     for (_, path) in extra.iter().filter(|(key, _)| *key == GIT_BASH) {
         trusted(Path::new(path), &forbidden)?;
     }
-    let mut executable = program(name, &dirs, &forbidden)?;
+    let mut executable = if dump {
+        PathBuf::from(env!("CARGO_BIN_EXE_maskl"))
+    } else {
+        program(name, &dirs, &forbidden)?
+    };
     if terminal {
         executable = native(executable, &forbidden)?;
     }
@@ -632,24 +639,31 @@ pub fn run_terminal(
     drop((console_input, console_output));
     confine(&job, process.0, pid)?;
     let start = Instant::now();
-    let status = loop {
-        if let Some(status) = exited(process.0)? {
-            break Some(status);
+    // A driver can assert while the provider is still holding sandbox files open.
+    let status = catch_unwind(AssertUnwindSafe(|| -> io::Result<Option<ExitStatus>> {
+        loop {
+            if let Some(status) = exited(process.0)? {
+                break Ok(Some(status));
+            }
+            if start.elapsed() >= timeout {
+                break Ok(None);
+            }
+            let mut text = visible(&output.lock().unwrap());
+            text.retain(|c| !c.is_whitespace());
+            if let Some(text) = drive(&text) {
+                keys.write_all(text.as_bytes())?;
+            }
+            thread::sleep(Duration::from_millis(100));
         }
-        if start.elapsed() >= timeout {
-            break None;
-        }
-        let mut text = visible(&output.lock().unwrap());
-        text.retain(|c| !c.is_whitespace());
-        if let Some(text) = drive(&text) {
-            keys.write_all(text.as_bytes())?;
-        }
-        thread::sleep(Duration::from_millis(100));
-    };
+    }));
     let exit = stop_job(&job, process.0)?;
     // Closing the console flushes the last output and ends the reader.
     drop(console);
     reader.join().unwrap();
+    let status = match status {
+        Ok(result) => result?,
+        Err(panic) => resume_unwind(panic),
+    };
     let raw = std::mem::take(&mut *output.lock().unwrap());
     let stdout = visible(&raw).into_bytes();
     // A terminal has no stderr, so its place in the check takes the raw output.
