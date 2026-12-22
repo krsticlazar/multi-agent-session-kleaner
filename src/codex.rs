@@ -1,8 +1,19 @@
 use crate::{
-    model::{Origin, Root, RootKind},
+    model::{
+        Inventory, Kept, Origin, OwnedFile, Provider, Root, RootKind, RootState, Session,
+        SubagentLink,
+    },
     store::{self, Env},
 };
-use std::path::{Path, PathBuf};
+use rusqlite::{Connection, OpenFlags};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    io::{self, BufReader, Read},
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 /// The Codex home first, then every folder that can hold its databases.
 // shortcut: reads only `config.toml` in the home; read the other layers (profiles, managed and
@@ -131,11 +142,441 @@ fn string_value(text: &str) -> Option<String> {
     (rest.is_empty() || rest.starts_with('#')).then_some(value)
 }
 
+/// One row of Codex's own list. It can name a session whose rollout file is gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thread {
+    pub id: String,
+    /// Keeps the `.jsonl` name after Codex compresses the file.
+    pub rollout_path: PathBuf,
+    pub cwd: PathBuf,
+    pub archived: bool,
+    /// The session that this side chat is attached to.
+    pub attached_to: Option<String>,
+}
+
+/// What Codex's databases say, kept apart from the rollout files so the two can be compared.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct State {
+    pub threads: Vec<Thread>,
+    pub links: Vec<SubagentLink>,
+}
+
+#[derive(Debug, Default)]
+pub struct Found {
+    /// Read from the rollout files. Every note also blocks every session.
+    pub inventory: Inventory,
+    /// Side chats that must be deleted before the session in their `forked_from`.
+    pub side_chats: Vec<String>,
+    pub state: State,
+}
+
+/// Lists the sessions below the given `roots`.
+pub fn inventory(roots: &[Root]) -> Found {
+    let mut found = Found::default();
+    match roots
+        .iter()
+        .find(|root| root.kind == RootKind::CodexHome)
+        .and_then(Root::ready)
+    {
+        Some(home) => read_rollouts(home, &mut found),
+        None => found
+            .inventory
+            .notes
+            .push("the Codex home is missing or cannot be read"),
+    }
+    read_databases(roots, &mut found);
+
+    let inventory = &mut found.inventory;
+    for session in &mut inventory.sessions {
+        // Whatever was not seen can be a subagent, a fork or a side chat of any session.
+        session.blocked.extend(&inventory.notes);
+    }
+    found
+}
+
+fn read_rollouts(home: &Path, found: &mut Found) {
+    let inventory = &mut found.inventory;
+    let names = names(home).unwrap_or_else(|_| {
+        inventory.notes.push("session_index.jsonl cannot be read");
+        HashMap::new()
+    });
+    let mut files = Vec::new();
+    for (folder, archived) in [("sessions", false), ("archived_sessions", true)] {
+        if list_files(home, home.join(folder), archived, &mut files).is_err() {
+            inventory
+                .notes
+                .push("a folder with Codex sessions cannot be read completely");
+        }
+    }
+    // The names start with a time, so the newest file of a session has the last word.
+    files.sort_by(|(a, _), (b, _)| a.path.file_name().cmp(&b.path.file_name()));
+
+    let mut sessions = BTreeMap::<String, Session>::new();
+    let mut mismatched = Vec::new();
+    for (file, archived) in files {
+        let Some(name_id) = file
+            .path
+            .file_name()
+            .and_then(|name| thread_id(name.to_str()?))
+        else {
+            inventory.unassigned.push(Kept {
+                path: file.path,
+                size: Some(file.size),
+                reason: "not a session file that Codex recognizes",
+            });
+            continue;
+        };
+        let header = read_header(home, &file.path);
+        let id = header.as_ref().map_or(name_id, |header| &header.id);
+        if id != name_id {
+            mismatched.extend([id.to_owned(), name_id.to_owned()]);
+        }
+        let session = sessions.entry(id.to_owned()).or_insert_with(|| Session {
+            provider: Provider::Codex,
+            id: id.to_owned(),
+            name: None,
+            cwd: None,
+            archived: true,
+            forked_from: None,
+            files: Vec::new(),
+            folders: Vec::new(),
+            kept: Vec::new(),
+            blocked: Vec::new(),
+        });
+        session.archived &= archived;
+        session.files.push(file);
+        match header {
+            Ok(header) => {
+                session.name = header.nickname.or(session.name.take());
+                session.cwd = header.cwd.or(session.cwd.take());
+                session.forked_from = header.forked_from.or(session.forked_from.take());
+                if header.side_chat && !found.side_chats.contains(&header.id) {
+                    found.side_chats.push(header.id.clone());
+                }
+                if let Some(parent_id) = header.parent {
+                    let link = SubagentLink {
+                        parent_id,
+                        child_id: header.id,
+                    };
+                    if !inventory.links.contains(&link) {
+                        inventory.links.push(link);
+                    }
+                }
+            }
+            Err(reason) => session.blocked.push(reason),
+        }
+    }
+    for id in mismatched {
+        if let Some(session) = sessions.get_mut(&id) {
+            session
+                .blocked
+                .push("a file name and its first record name different sessions");
+        }
+    }
+    for (id, name) in names {
+        if let Some(session) = sessions.get_mut(&id) {
+            session.name = Some(name);
+        }
+    }
+    inventory.sessions = sessions.into_values().collect();
+}
+
+/// Adds every file below `folder`, at any depth, as Codex does. Lists what it can on an error.
+fn list_files(
+    home: &Path,
+    folder: PathBuf,
+    archived: bool,
+    files: &mut Vec<(OwnedFile, bool)>,
+) -> io::Result<()> {
+    match store::entry_metadata(&folder) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        metadata => metadata?,
+    };
+    let mut result = Ok(());
+    for entry in fs::read_dir(folder)? {
+        let add = || {
+            let path = entry?.path();
+            if store::entry_metadata(&path)?.is_dir() {
+                return list_files(home, path, archived, files);
+            }
+            let size = store::file_metadata(home, &path)?.len();
+            files.push((OwnedFile { path, size }, archived));
+            Ok(())
+        };
+        result = add().and(result);
+    }
+    result
+}
+
+/// The session ID in `rollout-<time>-<id>.jsonl` or `.jsonl.zst`. After a revert, `_<file id>`
+/// follows the session ID.
+fn thread_id(name: &str) -> Option<&str> {
+    let name = name.strip_suffix(".zst").unwrap_or(name);
+    let name = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
+    let ids = name.get("2026-01-01T00-00-00".len()..)?.strip_prefix('-')?;
+    let (id, file_id) = ids.split_once('_').unwrap_or((ids, ids));
+    (is_id(id) && is_id(file_id)).then_some(id)
+}
+
+/// A UUID as Codex writes it.
+fn is_id(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(i, byte)| match i {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
+        })
+}
+
+struct Header {
+    id: String,
+    cwd: Option<PathBuf>,
+    nickname: Option<String>,
+    parent: Option<String>,
+    forked_from: Option<String>,
+    side_chat: bool,
+}
+
+/// Only the first record describes the file: a fork repeats the header of its source after it.
+fn read_header(home: &Path, path: &Path) -> Result<Header, &'static str> {
+    const UNREADABLE: &str = "the first record of a session file cannot be read";
+    let file = store::open(home, path).map_err(|_| UNREADABLE)?;
+    let reader: Box<dyn Read> = if path.extension().is_some_and(|extension| extension == "zst") {
+        Box::new(zstd::Decoder::new(file).map_err(|_| UNREADABLE)?)
+    } else {
+        Box::new(file)
+    };
+    let mut first = None;
+    store::read_lines(BufReader::new(reader), |line| {
+        first = Some(line.and_then(parse_header));
+        false
+    })
+    .map_err(|_| UNREADABLE)?;
+    first.ok_or("a session file is empty")?.ok_or(UNREADABLE)
+}
+
+fn parse_header(line: &str) -> Option<Header> {
+    let row: Value = serde_json::from_str(line).ok()?;
+    if row["type"] != "session_meta" {
+        return None;
+    }
+    let payload = &row["payload"];
+    // A present but unexpected reference makes the whole header unknown.
+    let id = |value: &Value| match value {
+        Value::Null => Some(None),
+        value => Some(Some(value.as_str().filter(|id| is_id(id))?.to_owned())),
+    };
+    let spawn = &payload["source"]["subagent"]["thread_spawn"];
+    let nickname = payload["agent_nickname"]
+        .as_str()
+        .or(spawn["agent_nickname"].as_str());
+    Some(Header {
+        id: id(&payload["id"])??,
+        cwd: payload["cwd"].as_str().map(PathBuf::from),
+        nickname: nickname.map(str::to_owned),
+        parent: id(&payload["parent_thread_id"])?.or(id(&spawn["parent_thread_id"])?),
+        forked_from: id(&payload["forked_from_id"])?,
+        side_chat: payload["attached_thread"] == true,
+    })
+}
+
+/// Codex only appends to this file, so the last usable name of a session wins.
+fn names(home: &Path) -> io::Result<HashMap<String, String>> {
+    let mut names = HashMap::new();
+    let file = match store::open(home, &home.join("session_index.jsonl")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(names),
+        file => file?,
+    };
+    store::read_lines(BufReader::new(file), |line| {
+        let row: Value = line
+            .and_then(|line| serde_json::from_str(line).ok())
+            .unwrap_or_default();
+        if let (Some(id), Some(name)) = (row["id"].as_str(), row["thread_name"].as_str())
+            && !name.trim().is_empty()
+        {
+            names.insert(id.to_owned(), name.trim().to_owned());
+        }
+        true
+    })?;
+    Ok(names)
+}
+
+/// The version of Codex's state database that MASKL was tested with.
+const STATE_VERSION: u32 = 5;
+
+fn read_databases(roots: &[Root], found: &mut Found) {
+    let notes = &mut found.inventory.notes;
+    let mut folders = Vec::new();
+    for root in roots.iter().filter(|r| r.kind == RootKind::CodexSqlite) {
+        match &root.state {
+            RootState::Ready(folder) if folders.contains(&folder) => {}
+            RootState::Ready(folder) => folders.push(folder),
+            // Codex creates the folder when it needs it.
+            RootState::Missing(_) => {}
+            RootState::Unreadable(_) | RootState::Unknown(_) => {
+                notes.push("a folder with Codex databases is unknown or cannot be read");
+            }
+        }
+    }
+    let mut any = false;
+    for folder in folders {
+        let Ok(entries) = fs::read_dir(folder).and_then(Iterator::collect::<io::Result<Vec<_>>>)
+        else {
+            notes.push("a folder with Codex databases is unknown or cannot be read");
+            continue;
+        };
+        for entry in entries {
+            let name = entry.file_name();
+            let version = name.to_str().and_then(|name| {
+                let version = name.strip_prefix("state_")?.strip_suffix(".sqlite")?;
+                version.parse::<u32>().ok()
+            });
+            let path = entry.path();
+            match version {
+                Some(STATE_VERSION) => {
+                    any = true;
+                    match read_state(folder, &path) {
+                        Ok(state) => {
+                            found.state.threads.extend(state.threads);
+                            found.state.links.extend(state.links);
+                        }
+                        Err(reason) => notes.push(reason),
+                    }
+                }
+                Some(version) if version > STATE_VERSION => {
+                    notes.push("the Codex state database has a newer, unknown version");
+                }
+                Some(_) => found.inventory.unassigned.push(Kept {
+                    size: store::file_metadata(folder, &path).ok().map(|m| m.len()),
+                    path,
+                    reason: "a state database of an older Codex version",
+                }),
+                None => {}
+            }
+        }
+    }
+    if !any {
+        notes.push("no Codex state database was found");
+    }
+}
+
+fn read_state(folder: &Path, path: &Path) -> Result<State, &'static str> {
+    let mut result = Err("the Codex state database is changing");
+    // Codex can start or stop between the check and the read.
+    for _ in 0..3 {
+        let before = DatabaseFiles::check(folder, path)?;
+        let state = query_state(path, before.wal);
+        let after = DatabaseFiles::check(folder, path)?;
+        // With a WAL, SQLite itself gives one consistent view.
+        if before.wal || before == after {
+            result = state;
+            if result.is_ok() {
+                break;
+            }
+        }
+    }
+    result
+}
+
+#[derive(PartialEq)]
+struct DatabaseFiles {
+    size: u64,
+    modified: Option<SystemTime>,
+    wal: bool,
+}
+
+impl DatabaseFiles {
+    fn check(folder: &Path, path: &Path) -> Result<Self, &'static str> {
+        const UNREADABLE: &str = "the files of the Codex state database cannot be read";
+        let metadata = store::file_metadata(folder, path).map_err(|_| UNREADABLE)?;
+        let exists = |suffix| {
+            let mut path = path.as_os_str().to_owned();
+            path.push(suffix);
+            match store::file_metadata(folder, Path::new(&path)) {
+                Ok(_) => Ok(true),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(_) => Err(UNREADABLE),
+            }
+        };
+        let wal = exists("-wal")?;
+        // SQLite would need to create the `-shm` file to read this WAL.
+        if exists("-journal")? || (wal && !exists("-shm")?) {
+            return Err("the Codex state database has an unfinished change");
+        }
+        Ok(Self {
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+            wal,
+        })
+    }
+}
+
+/// Reads without changing or creating any file. A plain read-only connection is not enough: it
+/// can still create and write the `-wal` and `-shm` files.
+// shortcut: if Codex closes the database right after `DatabaseFiles::check`, SQLite can leave these
+// two files behind, empty and harmless; read a copy in memory if that ever matters.
+fn query_state(path: &Path, wal: bool) -> Result<State, &'static str> {
+    let mode = if wal { "readonly_shm=1" } else { "immutable=1" };
+    let uri = database_uri(path, mode).ok_or("the Codex state database has an unusual path")?;
+    let read = || {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut connection = Connection::open_with_flags(uri, flags)?;
+        // One transaction, so both tables come from the same moment.
+        let transaction = connection.transaction()?;
+        // A missing table or column is an error here.
+        let threads = transaction
+            .prepare(
+                "SELECT id, rollout_path, cwd, archived, attached_thread_parent_id FROM threads",
+            )?
+            .query_map([], |row| {
+                Ok(Thread {
+                    id: row.get(0)?,
+                    rollout_path: row.get::<_, String>(1)?.into(),
+                    cwd: row.get::<_, String>(2)?.into(),
+                    archived: row.get(3)?,
+                    attached_to: row.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let links = transaction
+            .prepare("SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges")?
+            .query_map([], |row| {
+                Ok(SubagentLink {
+                    parent_id: row.get(0)?,
+                    child_id: row.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(State { threads, links })
+    };
+    read().map_err(|error: rusqlite::Error| match error.sqlite_error_code() {
+        // SQLite's general error: here, a table or column that does not exist.
+        None | Some(rusqlite::ErrorCode::Unknown) => {
+            "the Codex state database has an unknown structure"
+        }
+        Some(_) => "the Codex state database cannot be read",
+    })
+}
+
+fn database_uri(path: &Path, mode: &str) -> Option<String> {
+    let mut path = path.to_str()?.replace('%', "%25");
+    if cfg!(windows) {
+        path = path.replace('\\', "/");
+    }
+    let path = path.replace('?', "%3f").replace('#', "%23");
+    let slash = if path.starts_with('/') { "" } else { "/" };
+    Some(format!("file://{slash}{path}?mode=ro&{mode}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{model::RootState, store::tests::env};
-    use std::fs;
+    use crate::store::tests::env;
+    use std::{
+        io::BufRead,
+        process::{Command, Stdio},
+    };
 
     fn sqlite(kind: Origin, state: RootState) -> Root {
         Root {
@@ -258,5 +699,348 @@ mod tests {
         ] {
             assert!(read(config).is_err(), "{config}");
         }
+    }
+
+    const A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    const B: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+    const C: &str = "cccccccc-0000-4000-8000-000000000003";
+    const D: &str = "dddddddd-0000-4000-8000-000000000004";
+    const E: &str = "eeeeeeee-0000-4000-8000-000000000005";
+    const DAY: &str = "sessions/2026/12/13";
+
+    fn meta(id: &str, more: &str) -> String {
+        format!(
+            r#"{{"type":"session_meta","payload":{{"id":"{id}","cwd":"C:\\p\\{}"{more}}}}}"#,
+            &id[..1]
+        ) + "\n"
+    }
+
+    fn write(home: &Path, path: &str, content: impl AsRef<[u8]>) {
+        let path = home.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn rollout(folder: &str, second: u8, ids: &str) -> String {
+        format!("{folder}/rollout-2026-12-13T12-00-{second:02}-{ids}.jsonl")
+    }
+
+    const SCHEMA: &str = "
+        CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, cwd TEXT NOT NULL,
+            title TEXT, archived INTEGER NOT NULL DEFAULT 0, attached_thread_parent_id TEXT);
+        CREATE TABLE thread_spawn_edges (parent_thread_id TEXT NOT NULL,
+            child_thread_id TEXT NOT NULL PRIMARY KEY, status TEXT NOT NULL);";
+
+    /// A database in WAL mode, still open, whose rows are only in the WAL.
+    fn database(folder: &Path, name: &str) -> Connection {
+        fs::create_dir_all(folder).unwrap();
+        let connection = Connection::open(folder.join(name)).unwrap();
+        connection
+            .execute_batch(&format!(
+                "PRAGMA journal_mode = WAL; {SCHEMA} PRAGMA wal_checkpoint(TRUNCATE);
+                 INSERT INTO threads VALUES ('{A}', 'a.jsonl', 'C:\\p', 'secret', 0, NULL),
+                    ('{B}', 'b.jsonl', 'C:\\p', NULL, 1, '{A}');
+                 INSERT INTO thread_spawn_edges VALUES ('{A}', '{C}', 'open');"
+            ))
+            .unwrap();
+        connection
+    }
+
+    fn codex_roots(home: &Path, sqlite_folders: &[&Path]) -> Vec<Root> {
+        let mut roots = vec![store::root(
+            RootKind::CodexHome,
+            Origin::Default,
+            home.into(),
+        )];
+        roots.extend(sqlite_folders.iter().map(|folder| {
+            store::root(RootKind::CodexSqlite, Origin::Default, folder.to_path_buf())
+        }));
+        roots
+    }
+
+    fn session<'a>(found: &'a Found, id: &str) -> &'a Session {
+        let sessions = &found.inventory.sessions;
+        sessions.iter().find(|session| session.id == id).unwrap()
+    }
+
+    #[test]
+    fn lists_active_archived_and_compressed_sessions() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        drop(database(home, "state_5.sqlite"));
+        let zstd = |text: String| zstd::encode_all(text.as_bytes(), 1).unwrap();
+        // A is reverted: its second file has a file ID of its own. Later content is not read.
+        write(home, &rollout(DAY, 1, A), meta(A, "") + "not json\n");
+        write(home, &rollout(DAY, 9, &format!("{A}_{E}")), meta(A, ""));
+        // While Codex compresses B, both forms exist.
+        write(home, &rollout("archived_sessions", 2, B), meta(B, ""));
+        let packed = rollout("archived_sessions", 2, B) + ".zst";
+        write(home, &packed, zstd(meta(B, "")));
+        write(
+            home,
+            &(rollout("sessions/2025/01/02", 3, C) + ".zst"),
+            zstd(meta(C, r#","agent_nickname":"Nick""#) + "later\n"),
+        );
+        write(home, &format!("{DAY}/rollout-compress-locked-x.tmp"), "xy");
+        write(
+            home,
+            "session_index.jsonl",
+            format!(
+                "{{\"id\":\"{A}\",\"thread_name\":\"old\"}}\nbad\n{{\"id\":\"{A}\",\"thread_name\":\"new \"}}\n{{\"id\":\"{A}\",\"thread_name\":\" \"}}\n{{\"id\":\"{E}\",\"thread_name\":\"gone\"}}\n"
+            ),
+        );
+
+        let found = inventory(&codex_roots(home, &[home]));
+        let inventory = &found.inventory;
+        assert!(inventory.notes.is_empty(), "{:?}", inventory.notes);
+        assert!(inventory.sessions.iter().all(|s| s.blocked.is_empty()));
+        assert_eq!(inventory.sessions.len(), 3);
+        let summary = |id| {
+            let session = session(&found, id);
+            (
+                session.name.as_deref(),
+                session.archived,
+                session.files.len(),
+            )
+        };
+        assert_eq!(summary(A), (Some("new"), false, 2));
+        assert_eq!(summary(B), (None, true, 2));
+        assert_eq!(summary(C), (Some("Nick"), false, 1));
+        assert_eq!(
+            session(&found, C).cwd.as_deref(),
+            Some(Path::new(r"C:\p\c"))
+        );
+        assert_eq!(inventory.unassigned.len(), 1);
+        assert_eq!(inventory.unassigned[0].size, Some(2));
+
+        let mut total = 0;
+        for folder in [DAY, "sessions/2025/01/02", "archived_sessions"] {
+            for entry in fs::read_dir(home.join(folder)).unwrap() {
+                total += entry.unwrap().metadata().unwrap().len();
+            }
+        }
+        let sizes = inventory.sessions.iter().map(Session::size).sum::<u64>();
+        assert_eq!(sizes + 2, total);
+    }
+
+    #[test]
+    fn forks_side_chats_and_subagents_keep_their_own_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        write(home, &rollout(DAY, 1, A), meta(A, ""));
+        let from_a = format!(r#","forked_from_id":"{A}""#);
+        write(home, &rollout(DAY, 2, B), meta(B, &from_a) + &meta(A, ""));
+        let side = format!(r#"{from_a},"attached_thread":true"#);
+        write(home, &rollout(DAY, 3, C), meta(C, &side) + &meta(A, ""));
+        let parent = format!(r#","parent_thread_id":"{A}""#);
+        write(home, &rollout(DAY, 4, D), meta(D, &parent));
+        let spawn = format!(
+            r#","source":{{"subagent":{{"thread_spawn":{{"parent_thread_id":"{D}","agent_nickname":"Nick"}}}}}}"#
+        );
+        write(home, &rollout(DAY, 5, E), meta(E, &spawn));
+
+        let found = inventory(&codex_roots(home, &[]));
+        let forks: Vec<_> = found
+            .inventory
+            .sessions
+            .iter()
+            .map(|session| (session.id.as_str(), session.forked_from.as_deref()))
+            .collect();
+        assert_eq!(
+            forks,
+            [(A, None), (B, Some(A)), (C, Some(A)), (D, None), (E, None)]
+        );
+        assert_eq!(found.side_chats, [C]);
+        let link = |parent: &str, child: &str| SubagentLink {
+            parent_id: parent.into(),
+            child_id: child.into(),
+        };
+        assert_eq!(found.inventory.links, [link(A, D), link(D, E)]);
+        assert_eq!(session(&found, E).name.as_deref(), Some("Nick"));
+    }
+
+    #[test]
+    fn files_without_a_clear_owner_block_their_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        drop(database(home, "state_5.sqlite"));
+        write(home, &rollout(DAY, 1, A), "");
+        write(home, &(rollout(DAY, 2, B) + ".zst"), "not zstd");
+        // The name says C, the first record says D.
+        write(home, &rollout(DAY, 3, C), meta(D, ""));
+        write(home, &rollout(DAY, 4, C), meta(C, ""));
+        write(home, &rollout(DAY, 5, E), meta(E, r#","forked_from_id":7"#));
+
+        let found = inventory(&codex_roots(home, &[home]));
+        assert!(found.inventory.notes.is_empty());
+        assert_eq!(session(&found, A).blocked, ["a session file is empty"]);
+        for id in [B, E] {
+            assert_eq!(
+                session(&found, id).blocked,
+                ["the first record of a session file cannot be read"]
+            );
+        }
+        for id in [C, D] {
+            assert_eq!(session(&found, id).files.len(), 1);
+            assert_eq!(
+                session(&found, id).blocked,
+                ["a file name and its first record name different sessions"]
+            );
+        }
+
+        for (name, valid) in [
+            (rollout("", 1, A), true),
+            (rollout("", 1, &format!("{A}_{B}")) + ".zst", true),
+            (rollout("", 1, &format!("{A}_x")), false),
+            (rollout("", 1, &A.to_uppercase()), false),
+            (rollout("", 1, "x"), false),
+            (rollout("", 1, A) + ".tmp", false),
+        ] {
+            assert_eq!(thread_id(&name[1..]).is_some(), valid, "{name}");
+        }
+    }
+
+    /// Name, time and content of every file. A live `-shm` is locked, so it has no content here.
+    fn listing(folder: &Path) -> Vec<(PathBuf, SystemTime, Option<Vec<u8>>)> {
+        let mut files: Vec<_> = fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let modified = fs::metadata(&path).unwrap().modified().unwrap();
+                let content = fs::read(&path).ok();
+                (path, modified, content)
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    const DATABASE_FOLDER: &str = "MASKL_TEST_DATABASE_FOLDER";
+
+    /// Not a test by itself: the next one starts it as a second process.
+    #[test]
+    fn database_process() {
+        if let Some(folder) = std::env::var_os(DATABASE_FOLDER) {
+            let _connection = database(Path::new(&folder), "state_5.sqlite");
+            println!("database is open");
+            // Ends by itself if the parent is gone.
+            let _ = io::stdin().read(&mut [0]);
+        }
+    }
+
+    #[test]
+    fn reading_the_state_changes_no_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("a #1 100%41 š");
+        let path = folder.join("state_5.sqlite");
+        let read = |files: usize| {
+            let before = listing(&folder);
+            assert_eq!(before.len(), files);
+            let state = read_state(&folder, &path);
+            assert!(listing(&folder) == before, "{files} files");
+            state
+        };
+        let expected = |state: State| {
+            assert_eq!(state.threads.len(), 2);
+            assert_eq!(state.threads[1].id, B);
+            assert!(state.threads[1].archived && !state.threads[0].archived);
+            assert_eq!(state.threads[1].attached_to.as_deref(), Some(A));
+            assert_eq!(state.links[0].child_id, C);
+        };
+
+        // Codex is running, in a process of its own: SQLite shares its files within a process.
+        let mut codex = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "codex::tests::database_process", "--nocapture"])
+            .env(DATABASE_FOLDER, &folder)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(codex.stdout.take().unwrap()).lines();
+        assert!(output.any(|line| line.unwrap().contains("database is open")));
+        let live = read(3);
+        // Codex ended without cleaning up: the rows are still only in the WAL.
+        codex.kill().unwrap();
+        codex.wait().unwrap();
+        expected(live.unwrap());
+        expected(read(3).unwrap());
+        let shm = folder.join("state_5.sqlite-shm");
+        let saved = fs::read(&shm).unwrap();
+        fs::remove_file(&shm).unwrap();
+        assert!(read(2).is_err());
+        fs::write(&shm, saved).unwrap();
+        // Codex ended normally.
+        drop(Connection::open(&path).unwrap().query_row(
+            "SELECT count(*) FROM threads",
+            [],
+            |row| row.get::<_, i64>(0),
+        ));
+        expected(read(1).unwrap());
+
+        fs::write(folder.join("state_5.sqlite-journal"), "x").unwrap();
+        assert!(read(2).is_err());
+    }
+
+    #[test]
+    fn unknown_databases_block_every_session_but_keep_the_list() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        write(&home, &rollout(DAY, 1, A), meta(A, ""));
+        let blocked = |sqlite: &[&Path]| {
+            let found = inventory(&codex_roots(&home, sqlite));
+            assert_eq!(found.inventory.sessions.len(), 1);
+            found.inventory.sessions[0].blocked.clone()
+        };
+        let [good, logs, column, table, newer, damaged] =
+            ["good", "logs", "column", "table", "newer", "damaged"]
+                .map(|name| temp.path().join(name));
+        drop(database(&good, "state_5.sqlite"));
+        fs::create_dir(&logs).unwrap();
+        let missing = temp.path().join("missing");
+        assert!(blocked(&[&good, &logs, &missing]).is_empty());
+        assert_eq!(blocked(&[&logs]), ["no Codex state database was found"]);
+
+        drop(database(&good, "state_4.sqlite"));
+        let found = inventory(&codex_roots(&home, &[&good]));
+        assert!(found.inventory.notes.is_empty());
+        assert_eq!(found.inventory.unassigned.len(), 1);
+
+        let unknown = ["the Codex state database has an unknown structure"];
+        for (folder, change) in [
+            (&column, "ALTER TABLE threads DROP COLUMN archived"),
+            (&table, "DROP TABLE thread_spawn_edges"),
+        ] {
+            let connection = database(folder, "state_5.sqlite");
+            connection.execute_batch(change).unwrap();
+            drop(connection);
+            // The second root is read too, not only the first.
+            assert_eq!(blocked(&[&good, folder]), unknown);
+        }
+        drop(database(&newer, "state_6.sqlite"));
+        assert_eq!(
+            blocked(&[&good, &newer]),
+            ["the Codex state database has a newer, unknown version"]
+        );
+        write(
+            &damaged,
+            "state_5.sqlite",
+            "not a database, but long enough",
+        );
+        assert_eq!(
+            blocked(&[&damaged]),
+            ["the Codex state database cannot be read"]
+        );
+    }
+
+    #[test]
+    fn every_sqlite_folder_is_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let [home, first, second] = ["home", "first", "second"].map(|name| temp.path().join(name));
+        fs::create_dir(&home).unwrap();
+        drop(database(&first, "state_5.sqlite"));
+        drop(database(&second, "state_5.sqlite"));
+        let read = |folders: &[&Path]| inventory(&codex_roots(&home, folders)).state.threads.len();
+        assert_eq!(read(&[&first, &first]), 2);
+        assert_eq!(read(&[&first, &second]), 4);
     }
 }

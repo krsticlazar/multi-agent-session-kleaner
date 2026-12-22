@@ -61,7 +61,8 @@ pub fn file_metadata(root: &Path, path: &Path) -> io::Result<Metadata> {
     Err(refused("unexpected path"))
 }
 
-/// The only way MASKL opens a provider file. Credentials are refused by name.
+/// The only way MASKL opens a provider file, except for SQLite's own reads of a Codex database.
+/// Credentials are refused by name.
 pub fn open(root: &Path, path: &Path) -> io::Result<File> {
     let relative = path
         .strip_prefix(root)
@@ -214,7 +215,7 @@ pub mod tests {
     }
 
     #[cfg(windows)]
-    fn junction(link: &Path, target: &Path) {
+    pub fn junction(link: &Path, target: &Path) {
         let status = std::process::Command::new("cmd")
             .args(["/c", "mklink", "/J"])
             .args([link, target])

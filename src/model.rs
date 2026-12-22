@@ -58,6 +58,27 @@ pub struct OwnedFile {
     pub size: u64,
 }
 
+/// Data that stays on disk and is shown to the user, with the reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kept {
+    pub path: PathBuf,
+    /// `None` if it could not be measured completely.
+    pub size: Option<u64>,
+    pub reason: &'static str,
+}
+
+/// Everything read from one provider's storage.
+#[derive(Debug, Clone, Default)]
+pub struct Inventory {
+    /// Sessions and subagents.
+    pub sessions: Vec<Session>,
+    pub links: Vec<SubagentLink>,
+    /// Data that belongs to no listed session.
+    pub unassigned: Vec<Kept>,
+    /// What the inventory could not see.
+    pub notes: Vec<&'static str>,
+}
+
 /// A session or a subagent. `SubagentLink` tells them apart.
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -69,6 +90,11 @@ pub struct Session {
     pub archived: bool,
     pub forked_from: Option<String>,
     pub files: Vec<OwnedFile>,
+    /// Owned folders, each after its parent. They may go only once they are empty.
+    pub folders: Vec<PathBuf>,
+    pub kept: Vec<Kept>,
+    /// Why nothing may be done with this session. Empty means that no obstacle was found.
+    pub blocked: Vec<&'static str>,
 }
 
 impl Session {
