@@ -452,6 +452,10 @@ fn delete_interactive_session(shell: bool) {
     print_shell_paths("before the delete", &files);
     let owned = owned_paths(a, [b, c], &files);
     assert_produced(a, &files, &owned);
+    if shell {
+        let env = std::path::Path::new("claude/session-env").join(&a.id);
+        assert!(owned.contains(&env), "A has no {env:?}");
+    }
     for needle in [&a.id, marker_a] {
         print_list(
             &format!("other paths that mention {needle}, before the delete"),

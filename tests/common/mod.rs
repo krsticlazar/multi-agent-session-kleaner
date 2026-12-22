@@ -32,6 +32,21 @@ fn resolve(path: &Path) -> io::Result<PathBuf> {
     path.canonicalize()
 }
 
+/// Like `resolve`, but a protected folder that does not exist yet stays protected by its name.
+fn resolve_protected(path: &Path) -> io::Result<PathBuf> {
+    let missing = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+    match resolve(path) {
+        // A dangling link also resolves to NotFound, and it must still refuse.
+        Err(error) if missing(&error) && fs::symlink_metadata(path).is_err_and(|e| missing(&e)) => {
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                return Err(error);
+            };
+            Ok(resolve(parent)?.join(name))
+        }
+        result => result,
+    }
+}
+
 #[cfg(windows)]
 fn same(a: Component<'_>, b: Component<'_>) -> bool {
     use std::os::windows::ffi::OsStrExt;
@@ -94,7 +109,7 @@ impl Guard {
             return Err(refused());
         }
         for protected in &self.protected {
-            let protected = resolve(protected)?;
+            let protected = resolve_protected(protected)?;
             if contains(&protected, &path) || contains(&path, &protected) {
                 return Err(refused());
             }
@@ -129,7 +144,7 @@ impl Sandbox {
         guard.protected.extend(extra);
         let temp = resolve(&guard.temp)?;
         for protected in &guard.protected {
-            if contains(&resolve(protected)?, &temp) {
+            if contains(&resolve_protected(protected)?, &temp) {
                 return Err(refused());
             }
         }

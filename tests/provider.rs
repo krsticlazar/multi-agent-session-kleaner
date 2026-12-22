@@ -39,6 +39,19 @@ fn guard_rejects_unsafe_paths() {
 }
 
 #[test]
+fn guard_protects_missing_folders() {
+    let sandbox = Sandbox::new().unwrap();
+    let profile = sandbox.root().join("profile");
+    let project = sandbox.root().join("project");
+    let guard = Guard::new(env::temp_dir(), vec![profile.join(".claude")]);
+    assert!(guard.check(&project).is_ok());
+    assert!(guard.check(&profile).is_err(), "accepted the parent");
+    // A missing parent is still an error, so the guard refuses everything.
+    let guard = Guard::new(env::temp_dir(), vec![profile.join("missing/.claude")]);
+    assert!(guard.check(&project).is_err());
+}
+
+#[test]
 fn guard_rejects_configured_homes() {
     let sandbox = Sandbox::new().unwrap();
     let home = sandbox.root().join("profile");
