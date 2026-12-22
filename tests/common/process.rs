@@ -172,6 +172,7 @@ fn read_capture(mut file: File) -> io::Result<Vec<u8>> {
 }
 
 pub struct RunOutput {
+    pub program: PathBuf,
     pub status: ExitStatus,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
@@ -184,6 +185,30 @@ pub fn run(
     args: &[&str],
     timeout: Duration,
 ) -> io::Result<RunOutput> {
+    run_with_env(sandbox, name, args, timeout, &[])
+}
+
+pub fn run_with_env(
+    sandbox: &Sandbox,
+    name: &str,
+    args: &[&str],
+    timeout: Duration,
+    extra: &[(&str, &str)],
+) -> io::Result<RunOutput> {
+    for (key, _) in extra {
+        if ![
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_API_KEY",
+            "MASKL_MOCK_API_KEY",
+            "DISABLE_TELEMETRY",
+            "DISABLE_AUTOUPDATER",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        ]
+        .contains(key)
+        {
+            return Err(refused());
+        }
+    }
     let root = sandbox.guard().check(sandbox.root())?;
     for folder in FOLDERS {
         let path = sandbox.guard().check(&sandbox.root().join(folder))?;
@@ -199,7 +224,7 @@ pub fn run(
     // Regular temporary files avoid pipe readers hanging on inherited handles.
     let stdout = tempfile::tempfile_in(sandbox.root().join("temp"))?;
     let stderr = tempfile::tempfile_in(sandbox.root().join("temp"))?;
-    let mut command = Command::new(executable);
+    let mut command = Command::new(&executable);
     command
         .args(args)
         .env_clear()
@@ -231,6 +256,7 @@ pub fn run(
         .env("HTTP_PROXY", "http://127.0.0.1:1")
         .env("HTTPS_PROXY", "http://127.0.0.1:1")
         .env("NO_PROXY", "127.0.0.1,localhost");
+    command.envs(extra.iter().copied());
 
     let job = job()?;
     let mut child = command.spawn()?;
@@ -254,6 +280,7 @@ pub fn run(
     let status = wait_for_exit(&mut child, timeout)?;
     let exit = stop_job(&job, &mut child)?;
     Ok(RunOutput {
+        program: executable,
         timed_out: status.is_none(),
         status: status.unwrap_or(exit),
         stdout: read_capture(stdout)?,

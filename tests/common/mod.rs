@@ -9,6 +9,8 @@ use std::{
 };
 
 #[cfg(windows)]
+pub mod mock;
+#[cfg(windows)]
 pub mod process;
 
 fn refused() -> io::Error {
@@ -187,23 +189,24 @@ impl Drop for Sandbox {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct FileState {
-    size: u64,
-    hash: [u8; 32],
+pub enum Entry {
+    Dir,
+    Link,
+    File { size: u64, hash: [u8; 32] },
 }
 
-pub type Snapshot = BTreeMap<PathBuf, FileState>;
+pub type Snapshot = BTreeMap<PathBuf, Entry>;
 
 pub fn snapshot(root: &Path) -> io::Result<Snapshot> {
-    fn walk(root: &Path, path: &Path, files: &mut Snapshot) -> io::Result<()> {
+    fn walk(root: &Path, path: &Path, entries: &mut Snapshot) -> io::Result<()> {
         let metadata = fs::symlink_metadata(path)?;
-        if link(&metadata) {
-            return Ok(());
-        }
-        if metadata.is_dir() {
+        let state = if link(&metadata) {
+            Entry::Link
+        } else if metadata.is_dir() {
             for entry in fs::read_dir(path)? {
-                walk(root, &entry?.path(), files)?;
+                walk(root, &entry?.path(), entries)?;
             }
+            Entry::Dir
         } else if metadata.is_file() {
             let mut file = fs::File::open(path)?;
             let mut hasher = Sha256::new();
@@ -215,19 +218,21 @@ pub fn snapshot(root: &Path) -> io::Result<Snapshot> {
                 }
                 hasher.update(&buffer[..count]);
             }
-            files.insert(
-                path.strip_prefix(root).unwrap().into(),
-                FileState {
-                    size: metadata.len(),
-                    hash: hasher.finalize().into(),
-                },
-            );
+            Entry::File {
+                size: metadata.len(),
+                hash: hasher.finalize().into(),
+            }
+        } else {
+            return Err(io::Error::other("unsupported entry type"));
+        };
+        if path != root {
+            entries.insert(path.strip_prefix(root).unwrap().into(), state);
         }
         Ok(())
     }
-    let mut files = Snapshot::new();
-    walk(root, root, &mut files)?;
-    Ok(files)
+    let mut entries = Snapshot::new();
+    walk(root, root, &mut entries)?;
+    Ok(entries)
 }
 
 #[derive(Debug, PartialEq, Eq)]

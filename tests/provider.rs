@@ -1,6 +1,6 @@
 mod common;
 
-use common::{Guard, Sandbox, diff, snapshot};
+use common::{Entry, Guard, Sandbox, diff, snapshot};
 use std::{env, fs, path::PathBuf};
 
 #[test]
@@ -127,10 +127,9 @@ fn guard_rejects_junction() {
     create_junction(&sandbox, &junction, &protected);
     let guard = Guard::new(env::temp_dir(), vec![protected]);
     assert!(guard.check(&junction).is_err());
-    assert!(
-        snapshot(&sandbox.root().join("project"))
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        snapshot(&sandbox.root().join("project")).unwrap(),
+        [(PathBuf::from("junction"), Entry::Link)].into()
     );
     sandbox.guard().check(sandbox.root()).unwrap();
     fs::remove_dir(junction).unwrap();
@@ -169,13 +168,29 @@ fn snapshot_detects_changes() {
     fs::write(project.join("changed"), b"old").unwrap();
     fs::write(project.join("removed"), b"data").unwrap();
     fs::write(project.join("unchanged"), b"data").unwrap();
+    fs::create_dir(project.join("removed_dir")).unwrap();
+    #[cfg(windows)]
+    let junction = project.join("junction");
+    #[cfg(windows)]
+    create_junction(&sandbox, &junction, &sandbox.root().join("profile"));
     let before = snapshot(&project).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(junction).unwrap();
+    fs::remove_dir(project.join("removed_dir")).unwrap();
+    fs::create_dir(project.join("added_dir")).unwrap();
     fs::write(project.join("changed"), b"new").unwrap();
     fs::remove_file(project.join("removed")).unwrap();
     fs::write(project.join("added"), b"data").unwrap();
     let result = diff(&before, &snapshot(&project).unwrap());
-    assert_eq!(result.added, vec![PathBuf::from("added")]);
-    assert_eq!(result.removed, vec![PathBuf::from("removed")]);
+    assert_eq!(result.added, ["added", "added_dir"].map(PathBuf::from));
+    let mut removed = vec!["removed", "removed_dir"];
+    if cfg!(windows) {
+        removed.insert(0, "junction");
+    }
+    assert_eq!(
+        result.removed,
+        removed.into_iter().map(PathBuf::from).collect::<Vec<_>>()
+    );
     assert_eq!(result.changed, vec![PathBuf::from("changed")]);
 }
 
@@ -212,6 +227,13 @@ fn harness_environment() {
             variables.get(key).copied(),
             sandbox.root().join(folder).to_str()
         );
+    }
+    for (key, value) in [
+        ("HTTP_PROXY", "http://127.0.0.1:1"),
+        ("HTTPS_PROXY", "http://127.0.0.1:1"),
+        ("NO_PROXY", "127.0.0.1,localhost"),
+    ] {
+        assert_eq!(variables.get(key).copied(), Some(value));
     }
     for key in variables.keys() {
         assert!(
@@ -311,6 +333,12 @@ fn version(name: &str) {
         std::time::Duration::from_secs(30),
     )
     .unwrap();
+    println!(
+        "program: {}\nversion:\n{}{}",
+        output.program.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(!output.timed_out && output.status.success());
     assert!(!output.stdout.is_empty() || !output.stderr.is_empty());
 }
@@ -327,4 +355,159 @@ fn codex_version() {
 #[ignore]
 fn claude_version() {
     version("claude");
+}
+
+#[cfg(windows)]
+fn model_turn(
+    sandbox: &Sandbox,
+    mock: &common::mock::Mock,
+    name: &str,
+    args: &[&str],
+    extra: &[(&str, &str)],
+) -> common::Snapshot {
+    version(name);
+    println!("command: {name} {args:?}");
+    let output = common::process::run_with_env(
+        sandbox,
+        name,
+        args,
+        std::time::Duration::from_secs(90),
+        extra,
+    )
+    .unwrap();
+    println!(
+        "exit: {} (timeout: {})\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        output.timed_out,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    println!("mock requests: {:?}", mock.requests());
+    let files = snapshot(sandbox.root()).unwrap();
+    for (path, state) in &files {
+        match state {
+            Entry::File { size, .. } => println!("{} ({size} bytes)", path.display()),
+            _ => println!("{} ({state:?})", path.display()),
+        }
+    }
+    assert!(!output.timed_out && output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Hello from mock."));
+    files
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore]
+fn claude_creates_session() {
+    let sandbox = Sandbox::new().unwrap();
+    let mock = common::mock::Mock::start().unwrap();
+    let files = model_turn(
+        &sandbox,
+        &mock,
+        "claude",
+        &[
+            "-p",
+            "--model",
+            "claude-sonnet-4-6",
+            "--max-turns",
+            "1",
+            "Say hello.",
+        ],
+        &[
+            ("ANTHROPIC_BASE_URL", &mock.url()),
+            ("ANTHROPIC_API_KEY", "mock-key"),
+            ("DISABLE_TELEMETRY", "1"),
+            ("DISABLE_AUTOUPDATER", "1"),
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+        ],
+    );
+    assert!(mock.requests().contains(&"POST /v1/messages".to_owned()));
+    assert!(files.iter().any(|(path, state)| {
+        path.starts_with("claude/projects")
+            && path.extension().is_some_and(|ext| ext == "jsonl")
+            && matches!(state, Entry::File { size, .. } if *size > 0)
+    }));
+}
+
+#[cfg(windows)]
+fn configure_codex_mock(sandbox: &Sandbox, mock: &common::mock::Mock) {
+    fs::write(
+        sandbox.root().join("codex/config.toml"),
+        format!(
+            r#"model = "gpt-5"
+model_provider = "mock"
+approval_policy = "never"
+check_for_update_on_startup = false
+cli_auth_credentials_store = "file"
+
+[analytics]
+enabled = false
+
+[model_providers.mock]
+name = "Disposable mock"
+base_url = "{}/v1"
+env_key = "MASKL_MOCK_API_KEY"
+wire_api = "responses"
+supports_websockets = false
+requires_openai_auth = false
+"#,
+            mock.url()
+        ),
+    )
+    .unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore]
+fn codex_creates_session() {
+    let sandbox = Sandbox::new().unwrap();
+    let mock = common::mock::Mock::start().unwrap();
+    configure_codex_mock(&sandbox, &mock);
+    let files = model_turn(
+        &sandbox,
+        &mock,
+        "codex",
+        &[
+            "exec",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "read-only",
+            "Say hello.",
+        ],
+        &[("MASKL_MOCK_API_KEY", "mock-key")],
+    );
+    assert!(mock.requests().contains(&"POST /v1/responses".to_owned()));
+    assert!(files.iter().any(|(path, state)| {
+        path.starts_with("codex/sessions")
+            && path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("rollout-"))
+            && path.extension().is_some_and(|ext| ext == "jsonl")
+            && matches!(state, Entry::File { size, .. } if *size > 0)
+    }));
+}
+
+#[cfg(windows)]
+#[test]
+fn harness_rejects_isolation_overrides() {
+    let sandbox = Sandbox::new().unwrap();
+    for key in [
+        "HOME",
+        "codex_home",
+        "CLAUDE_CONFIG_DIR",
+        "PATH",
+        "HTTPS_PROXY",
+    ] {
+        let result = common::process::run_with_env(
+            &sandbox,
+            "cmd",
+            &[],
+            std::time::Duration::ZERO,
+            &[(key, "invalid")],
+        );
+        assert!(
+            matches!(result, Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied)
+        );
+    }
 }
