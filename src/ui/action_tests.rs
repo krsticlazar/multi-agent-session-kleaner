@@ -164,7 +164,7 @@ fn a_large_purge_needs_two_acknowledgements_and_unknown_is_no_success() {
     drop(go);
     harness.get_by_label_contains("Details of my app").click();
     harness.run_steps(3);
-    click(&mut harness, "Purge with memory");
+    click(&mut harness, "Purge project data");
     wait_for(&mut harness, "Program");
     let memory = harness.query_all_by_label_contains("The project's memory is deleted.");
     assert_eq!(memory.count(), 1);
@@ -172,7 +172,9 @@ fn a_large_purge_needs_two_acknowledgements_and_unknown_is_no_success() {
     let large = harness.get_by_label_contains("I accept this large deletion: 22 sessions");
     let large = large.accesskit_node().label().unwrap();
     let confirm = |harness: &mut Harness<App>| {
-        let button = harness.get_all_by_label("Purge project my app").last();
+        let button = harness
+            .get_all_by_label("Purge Claude Code data of my app")
+            .last();
         button.unwrap().click();
         harness.run_steps(3);
     };

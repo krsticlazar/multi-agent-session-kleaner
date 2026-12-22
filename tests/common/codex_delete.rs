@@ -461,7 +461,7 @@ impl Lab {
             folder.display()
         );
         // Each line takes three steps: type it, press Enter, wait.
-        let (mut step, mut mark, mut since) = (0, 0, Instant::now());
+        let (mut step, mut mark, mut since, mut retries) = (0, 0, Instant::now(), 0);
         let output = process::run_terminal(
             &self.sandbox,
             folder,
@@ -487,6 +487,11 @@ impl Lab {
                     // Goes on without an answer too, so that the session always ends by itself.
                     (_, Some(line)) => {
                         let sent = self.sent(line.trim_start_matches("/side "));
+                        // Enter can be lost, and the next line must not join this one.
+                        if !sent && waited(5 * (retries + 1)) && !waited(30) {
+                            retries += 1;
+                            return Some("\r".to_owned());
+                        }
                         (waited(8) && sent || waited(30)).then_some("")
                     }
                     // The first Enter may only have picked the command from the menu.
@@ -495,7 +500,7 @@ impl Lab {
                 if step == lines.len() * 3 {
                     before_exit.take().unwrap()();
                 }
-                (step, mark, since) = (step + 1, screen.len(), Instant::now());
+                (step, mark, since, retries) = (step + 1, screen.len(), Instant::now(), 0);
                 Some(keys.to_owned())
             },
         )

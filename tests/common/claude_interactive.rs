@@ -198,7 +198,7 @@ fn interactive(
     let earlier = replies(root);
     let mut dialogs = DIALOGS.to_vec();
     let mut live = None;
-    let (mut stage, mut mark, mut since) = (0, 0, Instant::now());
+    let (mut stage, mut mark, mut since, mut retries) = (0, 0, Instant::now(), 0);
     let output = process::run_terminal(
         sandbox,
         folder,
@@ -226,7 +226,12 @@ fn interactive(
                         .then_some(prompt)
                 }
                 1 => echoed(prompt).then_some("\r"),
-                2 => (replies(root) > earlier).then_some(""),
+                2 if replies(root) > earlier => Some(""),
+                // Enter can be lost, and `/exit` must not join the prompt.
+                2 if waited(5 * (retries + 1)) => {
+                    retries += 1;
+                    return Some("\r".into());
+                }
                 // Let the turn finish.
                 3 if waited(2) => match snapshot(root) {
                     Ok(files) => {

@@ -256,7 +256,7 @@ impl App {
         }
     }
 
-    fn header(&mut self, ui: &mut Ui) {
+    fn header(&mut self, ui: &mut Ui, details_only: bool) {
         self.selectors(ui);
         ui.add_space(theme::S1);
         let mut refresh = false;
@@ -285,6 +285,10 @@ impl App {
                 theme::INTERRUPTED,
                 "The scan stopped unexpectedly. Press Refresh to try again.",
             );
+        }
+        // Where the details replace the list, they need the room of the notes and filters.
+        if details_only {
+            return;
         }
         let Some(all) = &self.loaded else { return };
         let loaded = &all[self.current];
@@ -344,7 +348,8 @@ impl App {
                 let count = count_text(tab.selected.len(), "session");
                 widgets::stat(ui, None, &count, "selected");
                 if more > 0 {
-                    ui.label(format!("+ {more} that go with them"));
+                    let s = if more == 1 { "" } else { "s" };
+                    ui.label(format!("+ {more} subagent{s} or side chat{s}"));
                 }
                 widgets::stat(ui, None, &size_text(size), "estimated");
                 if tab.hidden > 0 {
@@ -409,7 +414,7 @@ impl App {
                     request = Some(Request::DeleteProject);
                 }
                 if self.current == 1
-                    && widgets::danger_button(ui, trash, "Purge with memory").clicked()
+                    && widgets::danger_button(ui, trash, "Purge project data").clicked()
                 {
                     request = Some(Request::Purge);
                 }
@@ -595,7 +600,7 @@ impl App {
                     widgets::copy_button(
                         ui,
                         label,
-                        &format!("Copy {}", label.to_lowercase()),
+                        &format!("Copy {}", label.replace("Project", "project")),
                         value,
                     );
                 }
@@ -634,13 +639,14 @@ impl App {
             }
             return;
         }
+        let split = ui.available_width() >= SPLIT_WIDTH;
+        let details_only = !split && self.details.is_some();
         egui::Panel::top("header")
             .frame(frame)
-            .show(ui, |ui| self.header(ui));
+            .show(ui, |ui| self.header(ui, details_only));
         egui::Panel::bottom("footer")
             .frame(frame)
             .show(ui, |ui| self.footer(ui));
-        let split = ui.available_width() >= SPLIT_WIDTH;
         if split && self.details.is_some() {
             egui::Panel::right("details")
                 .frame(frame)

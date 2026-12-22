@@ -341,7 +341,18 @@ impl Action {
                 );
             }
             Stage::Confirm(preview, _) => {
-                title(ui, icon, color, &self.question(preview));
+                if preview.plan.operations.is_empty() {
+                    let done = match self.request {
+                        Request::Archive(_) => "archived",
+                        Request::Unarchive(_) => "unarchived",
+                        Request::Purge(_) => "purged",
+                        _ => "deleted",
+                    };
+                    let text = format!("Nothing can be {done}");
+                    title(ui, icons::ALERT, theme::WAITING, &text);
+                } else {
+                    title(ui, icon, color, &self.question(preview));
+                }
                 ui.label(summary(&self.request, preview));
             }
             Stage::Running {
@@ -354,6 +365,9 @@ impl Action {
                 let at = results.len().min(operations.len() - 1);
                 let text = format!("Working on item {} of {}", at + 1, operations.len());
                 title(ui, icon, color, &text);
+                // The list's "Working" line can be scrolled out of view.
+                let item = preview.label(Preview::item(&operations[at]));
+                ui.add(egui::Label::new(super::view::one_line(&item)).truncate());
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(if self.closing {
@@ -376,7 +390,12 @@ impl Action {
                 } else {
                     title(ui, icons::ALERT, theme::WAITING, "Not everything was done");
                 }
-                ui.label(totals(&self.request, results));
+                ui.label(totals(self.provider, &self.request, results));
+                let removed =
+                    |r: &ItemResult| matches!(r.status, Status::Deleted | Status::Partial);
+                if self.request.deletes() && results.iter().any(removed) {
+                    ui.label("Only data on this computer was deleted, not server copies.");
+                }
             }
         }
     }
@@ -396,7 +415,7 @@ impl Action {
             Request::DeleteProject(path) => {
                 format!("Permanently delete {sessions} of {}", project(path))
             }
-            Request::Purge(path) => format!("Purge project {}", project(path)),
+            Request::Purge(path) => format!("Purge Claude Code data of {}", project(path)),
         }
     }
 
@@ -409,6 +428,9 @@ impl Action {
         match &mut self.stage {
             Stage::Planning(_) => (widgets::button(ui, None, "Cancel").clicked(), false),
             Stage::Broken => (widgets::button(ui, None, "Back").clicked(), false),
+            Stage::Confirm(preview, _) if preview.plan.operations.is_empty() => {
+                (widgets::button(ui, None, "Back").clicked(), false)
+            }
             Stage::Done(_) => (
                 widgets::button(ui, None, "Back to sessions").clicked(),
                 false,
@@ -421,7 +443,7 @@ impl Action {
                 });
                 (false, false)
             }
-            Stage::Confirm(preview, accepts) => {
+            Stage::Confirm(_, accepts) => {
                 for accept in accepts.iter_mut() {
                     ui.scope(|ui| {
                         // The theme's outline is too faint for a box this small.
@@ -430,8 +452,7 @@ impl Action {
                         ui.checkbox(&mut accept.accepted, &accept.text);
                     });
                 }
-                let ready = !preview.plan.operations.is_empty()
-                    && accepts.iter().all(|accept| accept.accepted);
+                let ready = accepts.iter().all(|accept| accept.accepted);
                 let deletes = self.request.deletes();
                 egui::Sides::new().show(
                     ui,
@@ -498,6 +519,9 @@ fn prepare(world: &World, provider: Provider, request: &Request, cache: &mut Cac
 
 fn accepts(request: &Request, preview: &Preview) -> Vec<Accept> {
     let plan = &preview.plan;
+    if plan.operations.is_empty() {
+        return Vec::new();
+    }
     let mut accepts: Vec<_> = plan
         .acknowledgements
         .iter()
@@ -534,11 +558,12 @@ fn accepts(request: &Request, preview: &Preview) -> Vec<Accept> {
 
 fn summary(request: &Request, preview: &Preview) -> String {
     let plan = &preview.plan;
+    let provider = name(plan.provider);
     if plan.operations.is_empty() {
-        return "There is nothing to do. The reasons are below.".into();
+        return format!("{provider} · There is nothing to do. The reasons are below.");
     }
     let (sessions, subagents) = preview.counts();
-    let mut parts = vec![count_text(sessions, "session")];
+    let mut parts = vec![provider.to_owned(), count_text(sessions, "session")];
     if subagents > 0 {
         parts.push(count_text(subagents, "subagent"));
     }
@@ -555,12 +580,15 @@ fn summary(request: &Request, preview: &Preview) -> String {
 fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
     let plan: &Contents = &preview.plan;
     let mut lines = Vec::new();
+    let note = |text| Line::note(icons::INBOX, theme::TEXT_SECONDARY, text);
     match request {
-        Request::Archive(_) => lines.push(Line::text(
+        // Nothing will happen, so there is nothing to explain or to warn about.
+        _ if plan.operations.is_empty() => {}
+        Request::Archive(_) => lines.push(note(
             "Archiving is not deletion. The sessions stay on this computer, can be unarchived, and \
              usually use the same space.",
         )),
-        Request::Unarchive(_) => lines.push(Line::text(
+        Request::Unarchive(_) => lines.push(note(
             "The sessions move from Codex's archive back to its list. Nothing is deleted.",
         )),
         _ => {
@@ -703,8 +731,7 @@ fn result_line(result: &ItemResult, label: &str) -> Line {
         _ if is_clean(result) => (icons::CHECK, theme::RUNNING),
         Status::Skipped | Status::Unsupported => (icons::X, theme::TEXT_SECONDARY),
         Status::Failed => (icons::ALERT, theme::INTERRUPTED),
-        Status::Unknown => (icons::ALERT, theme::UNKNOWN),
-        // Also something that is done, but not as planned.
+        // Also an unknown result, and something that is done, but not as planned.
         _ => (icons::ALERT, theme::WAITING),
     };
     Line::note(
@@ -714,9 +741,9 @@ fn result_line(result: &ItemResult, label: &str) -> Line {
     )
 }
 
-fn totals(request: &Request, results: &[ItemResult]) -> String {
+fn totals(provider: Provider, request: &Request, results: &[ItemResult]) -> String {
     use Status::*;
-    let mut parts = Vec::new();
+    let mut parts = vec![name(provider).to_owned()];
     for status in [
         Deleted,
         Archived,
@@ -747,7 +774,10 @@ fn totals(request: &Request, results: &[ItemResult]) -> String {
 /// Every result with its reason and what was found afterwards.
 fn outcome(request: &Request, preview: &Preview, results: &[ItemResult]) -> Vec<Line> {
     let mut lines = Vec::new();
-    for result in results {
+    // What needs attention comes first; `results` itself stays in the order of the operations.
+    let mut ordered: Vec<_> = results.iter().collect();
+    ordered.sort_by_key(|r| (is_clean(r), r.status == Status::Skipped));
+    for result in ordered {
         lines.push(result_line(result, &preview.label(&result.item)));
         if !result.reason.is_empty() {
             lines.push(Line::text(&result.reason));

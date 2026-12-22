@@ -851,7 +851,7 @@ fn claude_purge_running_session() {
         TOOLS,
     ];
     println!("\ninteractive: claude {args:?}");
-    let (mut stage, mut since) = (0, Instant::now());
+    let (mut stage, mut since, mut retries) = (0, Instant::now(), 0);
     let mut outcome = None;
     let output = process::run_terminal(
         sandbox,
@@ -866,7 +866,12 @@ fn claude_purge_running_session() {
             let keys = match stage {
                 0 => screen.contains("accepteditson").then_some("Say hello."),
                 1 | 4 => waited(3).then_some("\r"),
-                2 => answered().then_some(""),
+                2 if answered() => Some(""),
+                // Enter can be lost, and `/exit` must not join the prompt.
+                2 if waited(5 * (retries + 1)) => {
+                    retries += 1;
+                    return Some("\r".into());
+                }
                 3 if waited(2) => {
                     // A failure waits until the session is closed, so the sandbox can be removed.
                     outcome = Some(catch_unwind(AssertUnwindSafe(|| {

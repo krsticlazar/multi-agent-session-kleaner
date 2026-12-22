@@ -85,9 +85,9 @@ pub fn operate(
         press(window, |label| {
             label.starts_with("Details of ") && label.contains(&row)
         });
-        click(window, "Purge with memory");
+        click(window, "Purge project data");
         let name = project.file_name().unwrap().to_str().unwrap();
-        format!("Purge project {name}")
+        format!("Purge Claude Code data of {name}")
     } else {
         expand(window);
         for id in targets {
