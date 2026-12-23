@@ -219,6 +219,7 @@ The tests ran on Windows 11 with the real programs, disposable sessions and a lo
 - Programs that run in WSL, in a container or on another computer are not seen. Do not delete while they use the same folder.
 - Sizes are estimates before a deletion. Large batches can take minutes, because each item is checked before and after.
 - Windows can show a SmartScreen warning when you start MASKL. It [warns about downloaded programs that are not well known](https://learn.microsoft.com/en-us/windows/security/operating-system-security/virus-and-threat-protection/microsoft-defender-smartscreen/), and MASKL has no code signing certificate.
+- Put MASKL in a folder of its own, not in Downloads. Windows can load some system libraries from the folder of a program, so a harmful DLL file next to MASKL would run with it.
 
 ## Privacy and network use
 
