@@ -617,9 +617,9 @@ fn deletes_one_session(driver: Driver) {
         let output = claude(&sandbox, folder, &url, &resume, "Continue.");
         let sent = bodies.lock().unwrap();
         let deleted = targets.contains(&session.id.as_str());
-        // No request carries the prompt of another, deleted session.
+        // No request carries the prompt of a deleted session.
         for (other, (_, gone)) in sessions.iter().zip(&places) {
-            if other.id != session.id && targets.contains(&other.id.as_str()) {
+            if targets.contains(&other.id.as_str()) {
                 assert!(!sent.iter().any(|body| body.contains(gone.as_str())));
             }
         }
