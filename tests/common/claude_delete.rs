@@ -229,7 +229,7 @@ pub(super) fn owned_paths(a: &Session, others: [&Session; 2], files: &Snapshot) 
         .filter(|path| list.iter().any(|candidate| path.starts_with(candidate)))
         .cloned()
         .collect();
-    print_list("delete list for A", &owned);
+    print_list(&format!("delete list for {}", a.label), &owned);
     for path in &owned {
         assert!(carries(path, &a.id), "{path:?} does not carry A's ID");
         assert!(!others.iter().any(|other| carries(path, &other.id)));
@@ -590,27 +590,40 @@ fn deletes_one_session(driver: Driver) {
     let [a, b, c] = sessions.as_slice() else {
         unreachable!()
     };
-    let owned = owned_paths(a, [b, c], &files);
+    let mut owned = owned_paths(a, [b, c], &files);
     assert_produced(a, &files, &owned);
+    // The executor deletes A and C in one plan, from two project folders. B shares A's and stays.
+    let mut targets = vec![a.id.as_str()];
+    if driver == Driver::Executor {
+        targets.push(&c.id);
+        owned.extend(owned_paths(c, [a, b], &files));
+        owned.sort();
+    }
     let url = mock.url();
     let env = crate::claude_env(&url);
-    let answer = executor::run(&sandbox, driver, "claude", &[&a.id], Mode::Execute, &env);
+    let answer = executor::run(&sandbox, driver, "claude", &targets, Mode::Execute, &env);
     let after = snapshot(sandbox.root()).unwrap();
     print_diff("executor", &files, &after);
-    answer.assert_deleted(1);
+    answer.assert_deleted(targets.len());
     let result = diff(&files, &after);
     assert_eq!(result.removed, owned);
     assert_eq!(result.added, Vec::<PathBuf>::new());
     assert_eq!(result.changed, Vec::<PathBuf>::new());
 
-    let marker_a = &places[0].1;
+    // B first: it survives. Every deleted session fails to resume.
     for (session, (folder, marker)) in [(b, &places[1]), (c, &places[2]), (a, &places[0])] {
         bodies.lock().unwrap().clear();
         let resume = ["--resume", session.id.as_str()];
         let output = claude(&sandbox, folder, &url, &resume, "Continue.");
         let sent = bodies.lock().unwrap();
-        assert!(!sent.iter().any(|body| body.contains(marker_a.as_str())));
-        if session.id == a.id {
+        let deleted = targets.contains(&session.id.as_str());
+        // No request carries the prompt of another, deleted session.
+        for (other, (_, gone)) in sessions.iter().zip(&places) {
+            if other.id != session.id && targets.contains(&other.id.as_str()) {
+                assert!(!sent.iter().any(|body| body.contains(gone.as_str())));
+            }
+        }
+        if deleted {
             assert!(!output.status.success(), "the deleted session resumed");
         } else {
             assert_answered(&output);
@@ -618,7 +631,7 @@ fn deletes_one_session(driver: Driver) {
         }
     }
     let files = snapshot(sandbox.root()).unwrap();
-    crate::assert_isolated(&sandbox, &files, &[&a.id]);
+    crate::assert_isolated(&sandbox, &files, &targets);
 }
 
 fn can_link(root: &Path) -> bool {

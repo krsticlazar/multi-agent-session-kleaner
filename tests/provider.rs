@@ -484,6 +484,11 @@ fn assert_isolated(sandbox: &Sandbox, files: &common::Snapshot, deleted: &[&str]
     }
     let traces = common::traces(&home, &ids).unwrap();
     assert!(traces.is_empty(), "found in the real home: {traces:?}");
+    println!(
+        "isolation checked: {} sandbox entries, {} session IDs, no real-home traces",
+        files.len(),
+        ids.len()
+    );
 }
 
 #[test]

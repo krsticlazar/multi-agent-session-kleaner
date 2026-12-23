@@ -347,6 +347,23 @@ fn target_path(sandbox: &Sandbox, folder: &Path) -> String {
     folder.to_str().unwrap().to_owned()
 }
 
+/// Removes a project folder that holds only files.
+fn remove_folder(sandbox: &Sandbox, folder: &Path) {
+    let relative = folder.strip_prefix(sandbox.root()).unwrap();
+    // Refuses a link on the way before anything is listed.
+    inside(sandbox, relative).unwrap();
+    let names: Vec<_> = fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    for name in names {
+        // `remove_file` fails on a folder, so nothing unexpected goes.
+        let (file, _) = inside(sandbox, &relative.join(name)).unwrap();
+        fs::remove_file(file).unwrap();
+    }
+    fs::remove_dir(inside(sandbox, relative).unwrap().0).unwrap();
+}
+
 /// An open session can hold or remove a file while we read.
 fn settled(root: &Path) -> Snapshot {
     let start = Instant::now();
@@ -698,21 +715,33 @@ fn similar(names: [&str; 3]) {
 #[test]
 #[ignore]
 fn claude_executor_purges_a_project() {
-    purges_a_project(Driver::Executor);
+    purges_a_project(Driver::Executor, false);
+}
+
+#[test]
+#[ignore]
+fn claude_executor_purges_a_missing_project() {
+    purges_a_project(Driver::Executor, true);
 }
 
 #[test]
 #[ignore]
 fn claude_gui_purges_a_project() {
-    purges_a_project(Driver::Window);
+    purges_a_project(Driver::Window, false);
 }
 
-fn purges_a_project(driver: Driver) {
+/// With `missing`, the project's folder is gone before the purge.
+fn purges_a_project(driver: Driver, missing: bool) {
     let case = setup(["first", "second", "third"], false);
     let [target, others @ ..] = &case.projects;
     let root = case.sandbox.root();
+    assert_end(&case);
+    if missing {
+        remove_folder(&case.sandbox, &target.folder);
+    }
     let path = target_path(&case.sandbox, &target.folder);
     let before = settled(root);
+    assert_end(&case);
     let url = case.mock.url();
     let mut env = crate::claude_env(&url);
     // Purge must see auto memory as it would for a user.
@@ -742,6 +771,11 @@ fn purges_a_project(driver: Driver) {
     // For the record: what the executor's last check has to understand.
     println!("\ndry run of the purged project:");
     run_purge(&case.sandbox, &path, "--dry-run", &url);
+    if missing {
+        assert!(!target.folder.exists(), "the purge made the folder again");
+        // A resume needs a folder to run in.
+        fs::create_dir(&target.folder).unwrap();
+    }
     assert!(!resumes(&case, 0), "the purged session resumed");
     assert!(resumes(&case, 1), "another project lost its session");
     assert_end(&case);
@@ -764,17 +798,7 @@ fn claude_purge_spaces_and_unicode() {
 fn claude_purge_missing_folder() {
     let case = setup(["gone_app", "kept_app", "other"], false);
     let folder = &case.projects[0].folder;
-    let relative = folder.strip_prefix(case.sandbox.root()).unwrap();
-    let names: Vec<_> = fs::read_dir(folder)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect();
-    for name in names {
-        // `remove_file` fails on a folder, so nothing unexpected goes.
-        let (file, _) = inside(&case.sandbox, &relative.join(name)).unwrap();
-        fs::remove_file(file).unwrap();
-    }
-    fs::remove_dir(inside(&case.sandbox, relative).unwrap().0).unwrap();
+    remove_folder(&case.sandbox, folder);
     assert_eq!(purge(&case, 0, None), NONE);
     assert!(!folder.exists());
     assert_end(&case);
