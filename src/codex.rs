@@ -227,7 +227,7 @@ fn add_without_files(found: &mut Found) {
         packed.push(".zst");
         if [thread.rollout_path.as_path(), Path::new(&packed)]
             .iter()
-            .any(|path| !matches!(path.try_exists(), Ok(false)))
+            .any(|path| !store::on_local_drive(path) || !matches!(path.try_exists(), Ok(false)))
         {
             session
                 .blocked
@@ -1190,9 +1190,13 @@ mod tests {
         write(home, "elsewhere.jsonl.zst", "x");
         add(D, &elsewhere);
         assert_eq!(session(&checked(home, &[home]), D).blocked.len(), 1);
+        // Not looked at, so it must not count as gone.
+        add(E, Path::new(r"\\192.0.2.1\share\gone.jsonl"));
+        #[cfg(windows)]
+        assert_eq!(session(&checked(home, &[home]), E).blocked.len(), 1);
         add("not an id", &elsewhere);
         let found = checked(home, &[home]);
-        assert_eq!(found.inventory.sessions.len(), 4);
+        assert_eq!(found.inventory.sessions.len(), 5);
         assert_eq!(found.inventory.notes.len(), 1);
     }
 

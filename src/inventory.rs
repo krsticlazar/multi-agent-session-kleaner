@@ -7,7 +7,7 @@ use crate::{
         ready_root,
     },
     proc::{self, LiveRecord, Processes},
-    store::{Env, Memo},
+    store::{self, Env, Memo},
 };
 use std::{
     collections::BTreeMap,
@@ -161,10 +161,13 @@ fn group(sessions: Vec<Session>) -> Vec<Project> {
             .entry((key.is_none(), key))
             .or_insert_with(|| Project {
                 // A missing path only proves the folder is gone if its root is available.
-                folder_missing: path.as_deref().is_some_and(|path| {
-                    fs::metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-                        && path.ancestors().last().is_some_and(|root| root.is_dir())
-                }),
+                folder_missing: match path.as_deref() {
+                    None => Some(false),
+                    Some(path) => store::on_local_drive(path).then(|| {
+                        fs::metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                            && path.ancestors().last().is_some_and(|root| root.is_dir())
+                    }),
+                },
                 path,
                 sessions: Vec::new(),
             })
@@ -233,7 +236,11 @@ mod tests {
             .collect();
         assert_eq!(
             projects,
-            [(true, false, 3), (true, true, 1), (false, false, 1)]
+            [
+                (true, Some(false), 3),
+                (true, Some(true), 1),
+                (false, Some(false), 1)
+            ]
         );
         let archived = codex.projects[0].sessions.iter().filter(|s| s.archived);
         assert_eq!(archived.count(), 1);
@@ -242,14 +249,20 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn unavailable_drive_does_not_make_project_missing() {
+    fn an_unavailable_or_network_folder_is_not_checked() {
         let root = ('D'..='Z')
             .map(|letter| std::path::PathBuf::from(format!("{letter}:\\")))
             .find(|root| !root.exists())
             .expect("an unused drive letter");
-        let mut session = Session::new("session".into());
-        session.cwd = Some(root.join("project"));
-        assert!(!group(vec![session])[0].folder_missing);
+        for path in [
+            root.join("project"),
+            r"\\192.0.2.1\share\project".into(),
+            r"\\?\UNC\192.0.2.1\share\project".into(),
+        ] {
+            let mut session = Session::new("session".into());
+            session.cwd = Some(path);
+            assert_eq!(group(vec![session])[0].folder_missing, None);
+        }
     }
 
     #[test]

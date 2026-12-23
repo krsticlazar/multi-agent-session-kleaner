@@ -225,7 +225,7 @@ The tests ran on Windows 11 with the real programs, disposable sessions and a lo
 
 - The update check is the only network use that MASKL starts itself. The section "Updates" says what it sends. MASKL has no account, telemetry or upload, and lists, archives and deletes sessions offline.
 - A link in this guide opens in your browser, and only when you click it.
-- To list sessions, MASKL reads their files on this computer. It shows names, paths, dates and sizes, not conversations. A session name can be the text of your first prompt.
+- To list sessions, MASKL reads their files on this computer. It shows names, paths, dates and sizes, not conversations. It does not check project folders on network drives, because that would contact the server. A session name can be the text of your first prompt.
 - It keeps no log and no copy of deleted data. Results are gone when you close it.
 - It starts your installed `codex` and `claude` programs for the commands above and for their version. It turns off Codex's plugins and asks Claude Code to skip nonessential traffic and updates. What these programs send is up to them.
 
@@ -253,4 +253,4 @@ These print text and change nothing. No command line option can delete.
 
 Build with Rust using `cargo build --release`. The executable is in `target/release/maskl.exe`.
 
-MASKL is licensed under the MIT License.
+MASKL is licensed under the MIT License. `THIRD-PARTY-NOTICES.txt` has the licenses of the code and fonts by others in the program. In MASKL they are in Information, under "Third-party notices".

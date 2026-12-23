@@ -35,6 +35,34 @@ fn refused(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, reason)
 }
 
+/// Whether a path from session data may be looked at. Anything that is not surely on a drive of this
+/// computer may not: only looking would make Windows contact a server that the data names.
+#[cfg(windows)]
+pub fn on_local_drive(path: &Path) -> bool {
+    use std::path::Prefix;
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    // Works on the text only.
+    let Ok(path) = std::path::absolute(path) else {
+        return false;
+    };
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+        return false;
+    };
+    let root = [letter.into(), b':'.into(), b'\\'.into(), 0];
+    // SAFETY: the string ends with a zero and lives until the call returns.
+    let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+    // Removable, fixed, CD and RAM disk. Not unknown, no such drive or network.
+    matches!(kind, 2 | 3 | 5 | 6)
+}
+
+#[cfg(not(windows))]
+pub fn on_local_drive(_: &Path) -> bool {
+    true
+}
+
 /// Checks every component of `path` below `root` and that it ends in a regular file.
 pub fn file_metadata(root: &Path, path: &Path) -> io::Result<Metadata> {
     let metadata = metadata_below(root, path)?;
@@ -376,6 +404,27 @@ pub mod tests {
         fs::remove_dir(&target).unwrap();
         let dangling = root(RootKind::CodexHome, Origin::Default, link.clone());
         assert_eq!(dangling.state, RootState::Unreadable(link));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_paths_on_drives_of_this_computer_are_local() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("missing").display().to_string();
+        for local in [&path, &path.replace('\\', "/"), &format!(r"\\?\{path}")] {
+            assert!(on_local_drive(Path::new(local)), "{local}");
+        }
+        // 192.0.2.1 is reserved for documentation, so nothing answers there.
+        for remote in [
+            r"\\192.0.2.1\share\x",
+            "//192.0.2.1/share/x",
+            r"\\192.0.2.1",
+            r"\\?\UNC\192.0.2.1\share\x",
+            r"\\.\UNC\192.0.2.1\share\x",
+            r"\\?\GLOBALROOT\Device\Mup\192.0.2.1\share\x",
+        ] {
+            assert!(!on_local_drive(Path::new(remote)), "{remote}");
+        }
     }
 
     #[test]

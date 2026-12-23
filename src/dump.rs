@@ -98,10 +98,10 @@ fn write_provider(out: &mut String, data: &ProviderData) -> fmt::Result {
     }
     for project in &data.projects {
         let path = project.path.as_deref().map_or("unknown".into(), shown);
-        let missing = if project.folder_missing {
-            " (folder is missing)"
-        } else {
-            ""
+        let missing = match project.folder_missing {
+            Some(true) => " (folder is missing)",
+            Some(false) => "",
+            None => " (folder is not checked)",
         };
         let (count, size) = (project.sessions.len(), project.size());
         writeln!(out, "  project: {path}{missing}")?;

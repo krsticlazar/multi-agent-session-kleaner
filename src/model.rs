@@ -180,7 +180,8 @@ pub struct SubagentLink {
 pub struct Project {
     /// `None` groups the sessions whose project is unknown.
     pub path: Option<PathBuf>,
-    pub folder_missing: bool,
+    /// `None` if the folder is not on a drive of this computer, because then it is not checked.
+    pub folder_missing: Option<bool>,
     /// Active and archived sessions, and subagents.
     pub sessions: Vec<Session>,
 }

@@ -271,7 +271,7 @@ fn five_thousand_rows_draw_only_what_is_visible_and_then_rest() {
         .collect();
     codex.projects = vec![Project {
         path: None,
-        folder_missing: false,
+        folder_missing: Some(false),
         sessions,
     }];
     let mut app = app([codex, claude]);
@@ -298,7 +298,7 @@ fn many_sessions() -> App {
         .collect();
     codex.projects = vec![Project {
         path: None,
-        folder_missing: false,
+        folder_missing: Some(false),
         sessions,
     }];
     codex.notes = vec!["a note takes a line too"];
@@ -424,13 +424,20 @@ fn information_and_server_guide_open_links_only_on_a_click_and_lead_back() {
 
     harness.get_by_label("Information").click();
     harness.run();
-    for title in ["What MASKL deletes", "Tested versions", "Updates", "Limits"] {
+    for title in [
+        "What MASKL deletes",
+        "Tested versions",
+        "Updates",
+        "Limits",
+        "Third-party notices",
+    ] {
         // In the list on the left, and above the text once it is chosen.
         assert_eq!(harness.get_all_by_label(title).count(), 1, "{title}");
         harness.get_by_label(title).click();
         harness.run();
         assert_eq!(harness.get_all_by_label(title).count(), 2, "{title}");
     }
+    harness.get_by_label_contains("TERMS AND CONDITIONS FOR USE");
     harness.key_press(egui::Key::Escape);
     harness.run();
     assert!(harness.query_by_label("Tested versions").is_none());

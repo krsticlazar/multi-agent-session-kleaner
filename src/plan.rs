@@ -1592,7 +1592,7 @@ pub mod tests {
         // An independent session in the same folder.
         fixture.codex(C, false, "", "");
         let [data, _] = fixture.collect();
-        assert!(data.projects[0].folder_missing);
+        assert_eq!(data.projects[0].folder_missing, Some(true));
 
         let both = ids(&[A, B, A]);
         let plan = tested(&data, Request::Delete(&both));

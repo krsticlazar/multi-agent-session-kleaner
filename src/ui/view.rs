@@ -597,10 +597,13 @@ fn project_details(loaded: &Loaded, at: usize) -> Details {
         Some(path) => details.copies.push(("Project path", path_text(path))),
         None => details.properties.push(("Project path", "unknown".into())),
     }
-    if project.folder_missing {
-        details
-            .properties
-            .push(("Project folder", "missing from disk".into()));
+    let folder = match project.folder_missing {
+        Some(true) => Some("missing from disk"),
+        Some(false) => None,
+        None => Some("not checked, because it is not on a drive of this computer"),
+    };
+    if let Some(folder) = folder {
+        details.properties.push(("Project folder", folder.into()));
     }
     let newest = sessions.iter().filter_map(|s| s.last_activity()).max();
     details.properties.extend([

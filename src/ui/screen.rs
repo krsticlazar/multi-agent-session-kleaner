@@ -501,8 +501,10 @@ impl App {
                                 .path
                                 .as_deref()
                                 .map_or("Project folder is not known".into(), path_text);
-                            if found.folder_missing {
-                                path = format!("Folder is missing · {path}");
+                            match found.folder_missing {
+                                Some(true) => path = format!("Folder is missing · {path}"),
+                                Some(false) => {}
+                                None => path = format!("Folder is not checked · {path}"),
                             }
                             let selected = matching.iter().filter(|id| tab.selected.contains(*id));
                             let all_of_them =

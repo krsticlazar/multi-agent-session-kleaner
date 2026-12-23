@@ -1,5 +1,6 @@
 //! The Information and "Delete on server" pages. Both show parts of the README, which is embedded,
-//! so there is no second text that could differ from it.
+//! so there is no second text that could differ from it. Information also shows the third-party
+//! notices, because an update replaces only the exe.
 
 use std::collections::HashSet;
 
@@ -8,6 +9,7 @@ use eframe::egui::{self, FontId, RichText, Stroke, Ui, vec2};
 use super::{fonts, screen::problem, theme, widgets};
 
 const README: &str = include_str!("../../README.md");
+const NOTICES: &str = include_str!("../../THIRD-PARTY-NOTICES.txt");
 const SERVER: &str = "Delete on server";
 /// Longer lines are hard to read.
 const TEXT_WIDTH: f32 = 620.0;
@@ -90,6 +92,18 @@ fn parse(text: &str) -> Vec<Section> {
     sections
 }
 
+/// The notices as they are, not read as Markdown.
+fn notices() -> Section {
+    let text = NOTICES.replace("\r\n", "\n");
+    let paragraphs = text.split("\n\n");
+    Section {
+        title: "Third-party notices".into(),
+        blocks: paragraphs
+            .map(|text| Block::Text(vec![Span::Text(text.trim_end().into())]))
+            .collect(),
+    }
+}
+
 fn spans(mut text: &str) -> Vec<Span> {
     let mut spans = Vec::new();
     while let Some(at) = text.find(['`', '[']) {
@@ -139,8 +153,10 @@ pub struct Help {
 
 impl Help {
     pub fn new() -> Self {
+        let mut sections = parse(README);
+        sections.push(notices());
         Self {
-            sections: parse(README),
+            sections,
             page: None,
             section: 0,
             claude: false,
@@ -433,6 +449,40 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn every_dependency_and_font_has_a_license_text() {
+        let named: HashSet<_> = NOTICES
+            .lines()
+            .filter_map(|line| line.strip_prefix("Applies to: "))
+            .flat_map(|names| names.split(", "))
+            .collect();
+        // Cargo.lock does not say which packages are only for tests or other systems.
+        let tree = std::process::Command::new(env!("CARGO"))
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args(["tree", "--locked", "--offline", "--edges", "normal"])
+            .args(["--target", "x86_64-pc-windows-msvc", "--prefix", "none"])
+            .output()
+            .unwrap();
+        assert!(tree.status.success(), "{tree:?}");
+        let tree = String::from_utf8(tree.stdout).unwrap();
+        let crates = tree.lines().filter_map(|line| line.split(' ').next());
+        let mut used: Vec<String> = crates.map(Into::into).collect();
+        assert!(used.len() > 100, "{used:?}");
+        let fonts = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/fonts");
+        for file in std::fs::read_dir(fonts).unwrap() {
+            let name = file.unwrap().file_name().into_string().unwrap();
+            if name.ends_with(".ttf") {
+                used.push(name);
+            }
+        }
+        for name in used {
+            assert!(
+                name == "maskl" || named.contains(name.as_str()),
+                "add the license of {name} to THIRD-PARTY-NOTICES.txt"
+            );
         }
     }
 
