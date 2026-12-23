@@ -621,12 +621,27 @@ fn deletes_one_session(driver: Driver) {
     crate::assert_isolated(&sandbox, &files, &[&a.id]);
 }
 
+fn can_link(root: &Path) -> bool {
+    let probe = root.join("link-probe");
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file("target", &probe);
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink("target", &probe);
+    let linked = made.is_ok();
+    if linked {
+        fs::remove_file(&probe).unwrap();
+    }
+    linked
+}
+
 #[test]
 #[ignore]
 fn claude_single_session_delete() {
     // 1. Create the sessions.
     let sandbox = Sandbox::new().unwrap();
     let root = sandbox.root();
+    // Claude makes debug/latest only where Windows lets this process create a file symlink.
+    let links = can_link(root);
     let Trio {
         mock,
         bodies,
@@ -670,17 +685,25 @@ fn claude_single_session_delete() {
     let store = Path::new("claude/plugins/store");
     let latest = debug.join("latest");
     let log_a = debug.join(format!("{}.txt", a.id));
-    let Some(Entry::Link(target)) = files.get(&latest) else {
-        panic!("debug/latest is not a link");
+    let newest = if links {
+        let Some(Entry::Link(target)) = files.get(&latest) else {
+            panic!("debug/latest is not a link");
+        };
+        println!("\ndebug/latest before the delete: {}", target.display());
+        // The resume logs under A's ID and under a second ID; the link may name either log.
+        let newest = debug.join(target.file_name().unwrap());
+        assert!(
+            newest == log_a || resumed.contains(&newest),
+            "debug/latest does not point to A's resume"
+        );
+        Some(newest)
+    } else {
+        assert!(
+            !files.contains_key(&latest),
+            "debug/latest without symlinks"
+        );
+        None
     };
-    println!("\ndebug/latest before the delete: {}", target.display());
-    // The resume logs under A's ID and under a second ID; the link may name either log.
-    let newest = debug.join(target.file_name().unwrap());
-    assert!(
-        newest == log_a || resumed.contains(&newest),
-        "debug/latest does not point to A's resume"
-    );
-
     // 3. Report who owns what.
     print_candidates(&sessions, &files);
     let owned = owned_paths(a, [b, c], &files);
@@ -714,14 +737,18 @@ fn claude_single_session_delete() {
         &resumed,
         [&a.id, marker_a],
     );
-    let Entry::Link(target) = &deleted[&latest] else {
-        unreachable!("the delete changed nothing else")
-    };
-    println!(
-        "\ndebug/latest after the delete: {} (target exists: {})",
-        target.display(),
-        deleted.contains_key(&newest)
-    );
+    if let Some(newest) = &newest {
+        let Entry::Link(target) = &deleted[&latest] else {
+            unreachable!("the delete changed nothing else")
+        };
+        println!(
+            "\ndebug/latest after the delete: {} (target exists: {})",
+            target.display(),
+            deleted.contains_key(newest)
+        );
+    } else {
+        assert!(!deleted.contains_key(&latest));
+    }
     // A built-in plugin's shared file records the last session's ID, never its conversation.
     let known = |path: &Path, place: &str, needle: &str| {
         place == "content" && path.parent() == Some(store) && needle == a.id
