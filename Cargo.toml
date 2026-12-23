@@ -38,6 +38,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 
 # Keeps `target` small. A panic names its line without debug info; a backtrace needs these lines.
 [profile.dev]
+# Without optimization, the first scan of a few hundred sessions takes several seconds.
+opt-level = 1
 debug = "line-tables-only"
 
 [profile.dev.package."*"]

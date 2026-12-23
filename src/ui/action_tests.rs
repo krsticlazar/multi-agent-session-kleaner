@@ -53,10 +53,11 @@ fn window<'a>(lab: &Lab) -> (Harness<'a, App>, Sender<()>) {
     };
     let mut app = App::new(false, world);
     app.current = usize::from(lab.version.get().0 == 2);
-    app.loaded = Some(lab.fixture.collect().map(Loaded::new));
-    let loaded = app.loaded.as_ref().unwrap();
-    for (tab, loaded) in app.tabs.iter_mut().zip(loaded) {
-        tab.arrange(loaded);
+    app.picked = true;
+    for (i, data) in lab.fixture.collect().into_iter().enumerate() {
+        let loaded = Loaded::new(data);
+        app.tabs[i].arrange(&loaded);
+        app.loaded[i] = Some(loaded);
     }
     // High, because only visible lines can be found.
     let mut harness = harness(app, 680.0);
@@ -204,6 +205,44 @@ fn the_plan_holds_the_selected_sessions_after_sorting() {
         assert_eq!(shows(&harness, id), planned, "{id}");
     }
     assert_eq!(lab.log(), [""; 0]);
+}
+
+#[test]
+fn nothing_is_planned_while_either_provider_is_read() {
+    for (lab, current) in [(Lab::codex(&[A]), 0), (claude(), 1)] {
+        let (mut harness, _go) = window(&lab);
+        click(&mut harness, "Select all");
+        for scanned in [0, 1] {
+            let (sender, receiver) = channel();
+            harness.state_mut().scans[scanned] = Some(receiver);
+            harness.run_steps(3);
+            assert!(shows(&harness, "Reading session data"));
+            click(&mut harness, "Delete selected");
+            assert!(harness.state().action.is_none());
+            // Not by another way either.
+            let ctx = harness.ctx.clone();
+            let path = lab.fixture.path("my app");
+            for request in [
+                Request::Delete(ids(&[A])),
+                Request::Archive(ids(&[A])),
+                Request::Unarchive(ids(&[A])),
+                Request::DeleteProject(path.clone()),
+                Request::Purge(path.clone()),
+            ] {
+                harness.state_mut().request(request, &ctx);
+                assert!(harness.state().action.is_none());
+            }
+            // It ends.
+            let mut data = lab.fixture.collect().into_iter();
+            let loaded = Loaded::new(data.nth(scanned).unwrap());
+            assert!(sender.send((Cache::default(), loaded)).is_ok());
+            harness.run_steps(3);
+            assert!(!shows(&harness, "Reading session data"));
+        }
+        assert_eq!(harness.state().current, current);
+        click(&mut harness, "Delete selected");
+        wait_for(&mut harness, "Program");
+    }
 }
 
 #[test]

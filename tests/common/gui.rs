@@ -75,6 +75,8 @@ pub fn operate(
     let window = &mut window;
     click(window, "Refresh");
     wait_for(window, "Select all");
+    // The other provider may still be being read.
+    wait_for_scan(window);
     let tab = format!("{}: ", name(provider));
     press(window, |label| label.starts_with(&tab));
 

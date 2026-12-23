@@ -56,7 +56,9 @@ const RIGHT: f32 = 100.0;
 /// More lines than this in one list of the details are only counted.
 const LINES: usize = 200;
 
-type Scan = (Cache, [Loaded; 2]);
+type Scan = (Cache, Loaded);
+
+const PROVIDERS: [Provider; 2] = [Provider::Codex, Provider::Claude];
 
 type Lookup = dyn Fn(&str) -> Option<OsString> + Send + Sync;
 #[cfg(windows)]
@@ -100,13 +102,15 @@ pub struct App {
     /// Shown instead of the main screen from the request until its results are closed.
     #[cfg(windows)]
     action: Option<Action>,
-    /// Codex and Claude Code, or `None` before the first scan ends.
-    loaded: Option<[Loaded; 2]>,
+    /// Codex and Claude Code, like all pairs here. `None` before the first scan of a provider ends,
+    /// and if its last scan failed.
+    loaded: [Option<Loaded>; 2],
     tabs: [Tab; 2],
     current: usize,
-    scan: Option<Receiver<Scan>>,
-    cache: Cache,
-    failed: bool,
+    /// The user or the first inventories decided which provider is shown.
+    picked: bool,
+    scans: [Option<Receiver<Scan>>; 2],
+    caches: [Cache; 2],
     chosen: Option<Chosen>,
     details: Option<Details>,
     help: Help,
@@ -141,12 +145,12 @@ impl App {
             world: Arc::new(world),
             #[cfg(windows)]
             action: None,
-            loaded: None,
+            loaded: Default::default(),
             tabs: Default::default(),
             current: 0,
-            scan: None,
-            cache: Cache::default(),
-            failed: false,
+            picked: false,
+            scans: Default::default(),
+            caches: Default::default(),
             chosen: None,
             details: None,
             help: Help::new(),
@@ -164,12 +168,11 @@ impl App {
     /// Makes a plan. Nothing changes before the user confirms it.
     #[cfg(windows)]
     fn request(&mut self, request: Request, ctx: &egui::Context) {
-        // A scan has the cache.
-        if self.scan.is_some() || self.action.is_some() {
+        if self.scanning() || self.action.is_some() {
             return;
         }
-        let provider = [Provider::Codex, Provider::Claude][self.current];
-        let cache = std::mem::take(&mut self.cache);
+        let provider = PROVIDERS[self.current];
+        let cache = std::mem::take(&mut self.caches[self.current]);
         self.action = Some(Action::plan(&self.world, provider, request, cache, ctx));
     }
 
@@ -180,66 +183,82 @@ impl App {
         self.updater.tick(ctx);
         #[cfg(windows)]
         match self.action.as_mut().and_then(|action| action.tick(ctx)) {
-            Some(Event::Planned(cache)) => self.cache = cache,
+            Some(Event::Planned(cache)) => self.caches[self.current] = cache,
             Some(Event::Finished) => self.refresh(ctx),
             None => {}
         }
     }
 
-    /// Reads both providers again, away from the interface thread.
+    /// Either provider is still being read. Until both are, nothing may be planned.
+    fn scanning(&self) -> bool {
+        self.scans.iter().any(Option::is_some)
+    }
+
+    /// The provider that is shown has nothing to show yet.
+    fn first_scan(&self) -> bool {
+        self.loaded[self.current].is_none() && self.scans[self.current].is_some()
+    }
+
+    /// Reads both providers again, each in its own thread.
     fn refresh(&mut self, ctx: &egui::Context) {
-        if self.scan.is_some() {
+        if self.scanning() {
             return;
         }
-        let (sender, receiver) = channel();
-        let mut cache = std::mem::take(&mut self.cache);
-        let ctx = ctx.clone();
-        let world = self.world.clone();
-        self.failed = false;
-        self.scan = Some(receiver);
-        thread::spawn(move || {
-            let data = inventory::collect_cached(&*world.env, &mut cache, world.processes);
-            let _ = sender.send((cache, data.map(Loaded::new)));
-            ctx.request_repaint();
-        });
+        for (i, provider) in PROVIDERS.into_iter().enumerate() {
+            let (sender, receiver) = channel();
+            let mut cache = std::mem::take(&mut self.caches[i]);
+            let ctx = ctx.clone();
+            let world = self.world.clone();
+            self.scans[i] = Some(receiver);
+            thread::spawn(move || {
+                let data =
+                    inventory::collect_one(&*world.env, provider, &mut cache, world.processes);
+                let _ = sender.send((cache, Loaded::new(data)));
+                ctx.request_repaint();
+            });
+        }
     }
 
     fn receive(&mut self) {
-        let Some(scan) = &self.scan else { return };
-        match scan.try_recv() {
-            Ok((cache, loaded)) => {
-                self.cache = cache;
-                self.scan = None;
-                self.show(loaded);
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => {
-                self.scan = None;
-                self.failed = true;
+        for i in 0..self.scans.len() {
+            let Some(scan) = &self.scans[i] else { continue };
+            match scan.try_recv() {
+                Ok((cache, loaded)) => {
+                    self.caches[i] = cache;
+                    self.scans[i] = None;
+                    self.show(i, loaded);
+                }
+                Err(TryRecvError::Empty) => {}
+                // The thread panicked. An old list must not look like the current one.
+                Err(TryRecvError::Disconnected) => {
+                    self.scans[i] = None;
+                    self.loaded[i] = None;
+                    self.describe();
+                }
             }
         }
     }
 
     /// Takes a new inventory and keeps what the user chose, as far as it is still listed.
-    fn show(&mut self, loaded: [Loaded; 2]) {
-        // On the first scan, open Claude Code if there is nothing of Codex to show, not even an
-        // error.
-        if self.loaded.is_none() {
-            let [codex, claude] = [&loaded[0], &loaded[1]].map(|l| l.home().map(|r| &r.state));
+    fn show(&mut self, i: usize, loaded: Loaded) {
+        self.tabs[i].keep_listed(&loaded);
+        self.loaded[i] = Some(loaded);
+        // At first, open Claude Code if there is nothing of Codex to show, not even an error.
+        if let [Some(codex), Some(claude)] = &self.loaded
+            && !self.picked
+        {
+            let [codex, claude] = [codex, claude].map(|l| l.home().map(|r| &r.state));
             let only_claude = matches!(codex, Some(RootState::Missing(_)))
                 && matches!(claude, Some(RootState::Ready(_)));
             self.current = usize::from(only_claude);
+            self.picked = true;
         }
-        for (tab, loaded) in self.tabs.iter_mut().zip(&loaded) {
-            tab.keep_listed(loaded);
-        }
-        self.loaded = Some(loaded);
         self.describe();
     }
 
     fn describe(&mut self) {
         self.details = self.chosen.as_ref().and_then(|chosen| {
-            let loaded = &self.loaded.as_ref()?[self.current];
+            let loaded = self.loaded[self.current].as_ref()?;
             details(loaded, chosen)
         });
         if self.details.is_none() {
@@ -255,14 +274,11 @@ impl App {
     fn selectors(&mut self, ui: &mut Ui) {
         let mut pick = None;
         ui.columns(2, |columns| {
-            for (i, (ui, provider)) in columns
-                .iter_mut()
-                .zip([Provider::Codex, Provider::Claude])
-                .enumerate()
-            {
-                let loaded = self.loaded.as_ref().map(|all| &all[i]);
+            for (i, (ui, provider)) in columns.iter_mut().zip(PROVIDERS).enumerate() {
+                let loaded = self.loaded[i].as_ref();
                 let (summary, problem) = match loaded.map(|l| (l, l.home().map(|r| &r.state))) {
-                    None => ("Scanning…".into(), false),
+                    None if self.scans[i].is_some() => ("Scanning…".into(), false),
+                    None => ("Could not be read".into(), true),
                     Some((l, Some(RootState::Ready(_)))) => {
                         let count = l.nodes.iter().filter(|n| !n.subagent).count();
                         let size = l.data.projects.iter().map(|p| p.size()).sum();
@@ -278,11 +294,12 @@ impl App {
                 }
             }
         });
-        if let Some(i) = pick
-            && i != self.current
-        {
-            self.current = i;
-            self.choose(None);
+        if let Some(i) = pick {
+            self.picked = true;
+            if i != self.current {
+                self.current = i;
+                self.choose(None);
+            }
         }
     }
 
@@ -290,18 +307,20 @@ impl App {
         self.selectors(ui);
         ui.add_space(theme::S1);
         let (mut refresh, mut information, mut server) = (false, false, false);
+        let (first_scan, scanning) = (self.first_scan(), self.scanning());
         egui::Sides::new().shrink_left().show(
             ui,
             |ui| {
-                if self.scan.is_some() {
-                    ui.spinner();
-                    ui.label("Reading session data…");
-                } else if let Some(loaded) = &self.loaded {
-                    totals(ui, &loaded[self.current]);
+                if first_scan {
+                    // The empty list says it.
+                } else if scanning {
+                    reading(ui);
+                } else if let Some(loaded) = &self.loaded[self.current] {
+                    totals(ui, loaded);
                 }
             },
             |ui| {
-                ui.add_enabled_ui(self.scan.is_none(), |ui| {
+                ui.add_enabled_ui(!scanning, |ui| {
                     refresh = widgets::button(ui, Some(icons::REFRESH), "Refresh").clicked();
                 });
                 server = widgets::button(ui, None, "Delete on server").clicked();
@@ -320,19 +339,13 @@ impl App {
         if server {
             self.help.open_server(self.current == 1);
         }
-        if self.failed {
-            problem(
-                ui,
-                theme::INTERRUPTED,
-                "The scan stopped unexpectedly. Press Refresh to try again.",
-            );
-        }
         // Where the details replace the list, they need the room of the notes and filters.
         if details_only {
             return;
         }
-        let Some(all) = &self.loaded else { return };
-        let loaded = &all[self.current];
+        let Some(loaded) = &self.loaded[self.current] else {
+            return;
+        };
         problems(ui, loaded);
 
         let tab = &mut self.tabs[self.current];
@@ -386,8 +399,9 @@ impl App {
     }
 
     fn footer(&mut self, ui: &mut Ui) {
-        let Some(loaded) = &self.loaded else { return };
-        let loaded = &loaded[self.current];
+        let Some(loaded) = &self.loaded[self.current] else {
+            return;
+        };
         let tab = &self.tabs[self.current];
         let (more, size) = tab.selected_size(loaded);
         // With nothing selected there is nothing to count, and the list gets the room.
@@ -413,7 +427,7 @@ impl App {
     #[cfg(windows)]
     fn selection_actions(&mut self, ui: &mut Ui) {
         let mut request: Option<fn(Vec<String>) -> Request> = None;
-        let ready = self.scan.is_none() && !self.tabs[self.current].selected.is_empty();
+        let ready = !self.scanning() && !self.tabs[self.current].selected.is_empty();
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(ready, |ui| {
                 if widgets::danger_button(ui, Some(icons::TRASH), "Delete selected").clicked() {
@@ -445,10 +459,11 @@ impl App {
     /// For the project in the details.
     #[cfg(windows)]
     fn project_actions(&mut self, ui: &mut Ui) {
-        let (Some(Chosen::Project(key)), Some(loaded)) = (&self.chosen, &self.loaded) else {
+        let (Some(Chosen::Project(key)), Some(loaded)) = (&self.chosen, &self.loaded[self.current])
+        else {
             return;
         };
-        let mut projects = loaded[self.current].data.projects.iter();
+        let mut projects = loaded.data.projects.iter();
         let Some(path) = projects
             .find(|project| project_key(project) == *key)
             .and_then(|project| project.path.clone())
@@ -460,7 +475,7 @@ impl App {
         };
         let mut request: Option<fn(PathBuf) -> Request> = None;
         ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(self.scan.is_none(), |ui| {
+            ui.add_enabled_ui(!self.scanning(), |ui| {
                 let trash = Some(icons::TRASH);
                 if widgets::danger_button(ui, trash, "Delete all its sessions").clicked() {
                     request = Some(Request::DeleteProject);
@@ -478,8 +493,16 @@ impl App {
     }
 
     fn list(&mut self, ui: &mut Ui) {
-        let Some(all) = &self.loaded else { return };
-        let loaded = &all[self.current];
+        let Some(loaded) = &self.loaded[self.current] else {
+            if self.first_scan() {
+                ui.horizontal(reading);
+            } else {
+                let title = format!("{} data could not be read", name(PROVIDERS[self.current]));
+                let detail = "The scan stopped unexpectedly. Press Refresh to try again.";
+                widgets::empty_state(ui, icons::ALERT, &title, Some(detail));
+            }
+            return;
+        };
         let tab = &mut self.tabs[self.current];
         if tab.rows.is_empty() {
             empty(ui, loaded, tab.filter.is_on());
@@ -962,6 +985,11 @@ impl RowText<'_> {
         );
         act
     }
+}
+
+fn reading(ui: &mut Ui) {
+    ui.spinner();
+    ui.label("Reading session data…");
 }
 
 fn totals(ui: &mut Ui, loaded: &Loaded) {

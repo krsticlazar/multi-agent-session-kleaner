@@ -42,21 +42,13 @@ pub struct Cache {
 
 /// `processes` is called after the live records are read, see `Processes::set_claude_states`.
 pub fn collect(env: Env, processes: impl FnOnce() -> Processes) -> [ProviderData; 2] {
-    collect_cached(env, &mut Cache::default(), processes)
-}
-
-/// The same, without reading unchanged session files again.
-pub fn collect_cached(
-    env: Env,
-    cache: &mut Cache,
-    processes: impl FnOnce() -> Processes,
-) -> [ProviderData; 2] {
-    let found = [Provider::Codex, Provider::Claude].map(|p| Found::read(env, p, cache));
+    let mut cache = Cache::default();
+    let found = [Provider::Codex, Provider::Claude].map(|p| Found::read(env, p, &mut cache));
     let processes = processes();
     found.map(|found| found.finish(&processes))
 }
 
-/// The same for one provider. Everything but unchanged session files is read again.
+/// The same for one provider, without reading unchanged session files again.
 pub fn collect_one(
     env: Env,
     provider: Provider,

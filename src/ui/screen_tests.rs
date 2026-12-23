@@ -28,8 +28,14 @@ fn nowhere() -> World {
 
 fn app(data: [ProviderData; 2]) -> App {
     let mut app = App::new(false, nowhere());
-    app.show(data.map(Loaded::new));
+    show(&mut app, data);
     app
+}
+
+fn show(app: &mut App, data: [ProviderData; 2]) {
+    for (i, data) in data.into_iter().enumerate() {
+        app.show(i, Loaded::new(data));
+    }
 }
 
 pub fn harness<'a>(app: App, width: f32) -> Harness<'a, App> {
@@ -183,14 +189,14 @@ fn selection_stays_with_its_provider_and_survives_refresh() {
     .unwrap();
     // C stays listed, because the database still has it; a removed session is dropped.
     let [mut codex, claude] = fixture.collect();
-    harness.state_mut().show([codex, claude].map(Loaded::new));
+    show(harness.state_mut(), [codex, claude]);
     assert_eq!(harness.state().tabs[0].selected, set(&[A, C]));
     [codex, _] = fixture.collect();
     for project in &mut codex.projects {
         project.sessions.retain(|s| s.id != C);
     }
     let [_, claude] = fixture.collect();
-    harness.state_mut().show([codex, claude].map(Loaded::new));
+    show(harness.state_mut(), [codex, claude]);
     assert_eq!(harness.state().tabs[0].selected, set(&[A]));
     assert!(harness.state().tabs[1].selected.is_empty());
 }
@@ -218,7 +224,7 @@ fn project_checkbox_expander_and_details_work_without_conversation_text() {
         .click();
     harness.run();
     harness.get_by_label("Close details");
-    let loaded = &harness.state().loaded.as_ref().unwrap()[1];
+    let loaded = harness.state().loaded[1].as_ref().unwrap();
     for chosen in [
         Chosen::Session(B.into()),
         Chosen::Session(A.into()),
@@ -343,7 +349,7 @@ fn five_thousand_rows_draw_only_what_is_visible_and_then_rest() {
         sessions,
     }];
     let mut app = app([codex, claude]);
-    let loaded = &app.loaded.as_ref().unwrap()[0];
+    let loaded = app.loaded[0].as_ref().unwrap();
     let key = view::open_key(&loaded.data.projects[0]);
     app.tabs[0].open.insert(key);
     app.tabs[0].arrange(loaded);
@@ -371,11 +377,75 @@ fn many_sessions() -> App {
     }];
     codex.notes = vec!["a note takes a line too"];
     let mut app = app([codex, claude]);
-    let loaded = &app.loaded.as_ref().unwrap()[0];
+    let loaded = app.loaded[0].as_ref().unwrap();
     let key = view::open_key(&loaded.data.projects[0]);
     app.tabs[0].open.insert(key);
     app.tabs[0].arrange(loaded);
     app
+}
+
+#[test]
+fn the_first_scan_shows_a_spinner_in_the_empty_list() {
+    let mut app = App::new(false, nowhere());
+    let [codex, claude] = [0, 1].map(|i| {
+        let (sender, receiver) = channel();
+        app.scans[i] = Some(receiver);
+        sender
+    });
+    let mut harness = harness(app, 680.0);
+    // Not `run`, because the spinner keeps asking for new frames.
+    harness.run_steps(3);
+    let below = |harness: &Harness<App>| {
+        let text = harness.get_by_label("Reading session data…").rect();
+        text.top() > harness.get_by_label("Refresh").rect().bottom()
+    };
+    assert!(below(&harness));
+    let mut data = fixture().collect().map(Loaded::new).into_iter();
+    // Codex is shown as soon as it is complete, and the other one is still being read.
+    let loaded = data.next().unwrap();
+    assert!(codex.send((Cache::default(), loaded)).is_ok());
+    harness.run_steps(3);
+    harness.get_by_label_contains("Codex: 2 sessions");
+    harness.get_by_label("Claude Code: Scanning…");
+    harness.get_by_label("Select all");
+    assert!(!below(&harness));
+    let loaded = data.next().unwrap();
+    assert!(claude.send((Cache::default(), loaded)).is_ok());
+    harness.run();
+    assert!(harness.query_by_label("Reading session data…").is_none());
+    harness.get_by_label_contains("Claude Code: 2 sessions");
+}
+
+#[test]
+fn a_failed_scan_is_not_an_empty_list() {
+    let fixture = fixture();
+    let env = fixture.env();
+    let mut world = nowhere();
+    world.env = Box::new(move |name| {
+        assert!(!name.starts_with("CODEX"), "this scan fails on purpose");
+        env(name)
+    });
+    let mut app = App::new(false, world);
+    // From an earlier scan. It would look like the current state.
+    show(&mut app, fixture.collect());
+    let mut harness = harness(app, 680.0);
+    let ctx = harness.ctx.clone();
+    harness.state_mut().refresh(&ctx);
+    while harness.state().scanning() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        harness.step();
+    }
+    harness.run();
+    harness.get_by_label("Codex: Could not be read");
+    harness.get_by_label("Codex data could not be read");
+    assert!(harness.query_by_label_contains("sessions found").is_none());
+    assert!(harness.query_by_label("Delete selected").is_none());
+    // The other provider is not affected.
+    harness
+        .get_by_label_contains("Claude Code: 2 sessions")
+        .click();
+    harness.run();
+    harness.get_by_label_contains("Details of my app");
 }
 
 #[test]
@@ -486,7 +556,7 @@ fn information_and_delete_on_server_open_links_only_on_a_click_and_lead_back() {
         false
     });
     let mut app = App::new(false, world);
-    app.show(Fixture::new().collect().map(Loaded::new));
+    show(&mut app, Fixture::new().collect());
     let mut harness = harness(app, 960.0);
     harness.run();
 
