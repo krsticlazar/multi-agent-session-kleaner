@@ -23,6 +23,8 @@ use std::{
 };
 
 const CONFIG: &str = "claude/.claude.json";
+/// Claude Code holds this folder for a moment whenever it writes its config file.
+const CONFIG_LOCK: &str = "claude/.claude.json.lock";
 const HISTORY: &str = "claude/history.jsonl";
 const BACKUP: &str = "claude/backups/.claude.json.backup.";
 /// Purge adds this folder, with files named by a SHA-256.
@@ -452,6 +454,7 @@ fn purge(case: &Case, n: usize, live: Option<&Session>) -> Vec<String> {
             path.to_string_lossy().contains(&session.id)
                 || path.starts_with("claude/sessions")
                 || path == Path::new("claude/debug/latest")
+                || path == Path::new(CONFIG_LOCK)
         })
     };
     // Expected with any command: Claude Code may rewrite its config file and back it up first.
@@ -904,6 +907,7 @@ fn claude_purge_running_session() {
         .unwrap_or_else(|panic| resume_unwind(panic));
     let after = snapshot(root).unwrap();
     print_diff("after the session closed", &purged, &after);
+    assert!(!after.contains_key(Path::new(CONFIG_LOCK)), "a lock stayed");
     print_shared("after the session closed", &shared(root), target);
     print_leftovers(root, &after, target, &[&target.session.id, &live.id]);
     for other in &case.projects[1..] {

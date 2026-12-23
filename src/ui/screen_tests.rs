@@ -212,6 +212,14 @@ fn both_widths_fit_with_zero_one_and_both_providers() {
             let claude = harness.get_by_label_contains("Claude Code:").rect();
             assert_eq!(codex.width(), claude.width());
             assert!(claude.right() <= width);
+
+            let tab = &mut harness.state_mut().tabs[0];
+            tab.filter.text = "x".into();
+            harness.run();
+            for label in ["Clear filters", "Select all shown", "Deselect all"] {
+                let right = harness.get_by_label(label).rect().right();
+                assert!(right <= width, "{label} at {width}: {right}");
+            }
         }
     }
 }
@@ -328,6 +336,38 @@ fn tab_and_page_keys_reach_rows_below_the_window() {
         furthest = furthest.max(number.unwrap_or(0));
     }
     assert!(furthest > 30, "Tab stopped at session {furthest}");
+}
+
+#[test]
+fn keys_in_the_search_field_do_not_scroll_the_list() {
+    let mut harness = harness(many_sessions(), 680.0);
+    harness.run();
+    let search = "Search project, session name or ID";
+    let shows = |harness: &Harness<App>, number: &str| {
+        let label = format!("Details of Unnamed session, session-{number}");
+        harness.query_by_label_contains(&label).is_some()
+    };
+    harness.get_by_label(search).focus();
+    harness.run();
+    for key in [egui::Key::End, egui::Key::PageDown] {
+        harness.key_press(key);
+        harness.run();
+        assert!(shows(&harness, "000"), "{key:?} scrolled down");
+    }
+    // Without the field, the same key scrolls.
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    harness.key_press(egui::Key::End);
+    harness.run();
+    assert!(shows(&harness, "099") && !shows(&harness, "000"));
+
+    harness.get_by_label(search).focus();
+    harness.run();
+    for key in [egui::Key::Home, egui::Key::PageUp] {
+        harness.key_press(key);
+        harness.run();
+        assert!(shows(&harness, "099"), "{key:?} scrolled up");
+    }
 }
 
 #[test]

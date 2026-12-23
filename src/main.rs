@@ -17,8 +17,6 @@ mod proc;
 #[cfg(windows)]
 mod run;
 mod store;
-// Shared design components will be used as the application grows.
-#[allow(dead_code)]
 mod ui;
 
 use eframe::egui;

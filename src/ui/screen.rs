@@ -72,9 +72,8 @@ impl World {
             processes: Processes::read,
             #[cfg(windows)]
             find: Box::new(run::find),
-            // Not the temp folder: it is inside the home folder, which can itself be a project.
             #[cfg(windows)]
-            folder: std::env::var_os("SystemRoot").map_or_else(std::env::temp_dir, PathBuf::from),
+            folder: run::neutral_folder(),
         }
     }
 }
@@ -314,23 +313,22 @@ impl App {
                 tab.arrange(loaded);
             }
             let all_selected = tab.matching.iter().all(|id| tab.selected.contains(id));
-            ui.add_enabled_ui(!all_selected, |ui| {
-                let label = if tab.filter.is_on() {
-                    "Select all shown"
-                } else {
-                    "Select all"
-                };
-                if widgets::button(ui, Some(icons::LIST_CHECKS), label).clicked() {
-                    tab.selected.extend(tab.matching.iter().cloned());
-                    changed = true;
-                }
-            });
-            ui.add_enabled_ui(!tab.selected.is_empty(), |ui| {
-                if widgets::button(ui, None, "Deselect all").clicked() {
-                    tab.selected.clear();
-                    changed = true;
-                }
-            });
+            let label = if tab.filter.is_on() {
+                "Select all shown"
+            } else {
+                "Select all"
+            };
+            // Not `add_enabled_ui`: what is in its scope does not wrap.
+            let select = |ui: &mut Ui| widgets::button(ui, Some(icons::LIST_CHECKS), label);
+            if ui.add_enabled(!all_selected, select).clicked() {
+                tab.selected.extend(tab.matching.iter().cloned());
+                changed = true;
+            }
+            let deselect = |ui: &mut Ui| widgets::button(ui, None, "Deselect all");
+            if ui.add_enabled(!tab.selected.is_empty(), deselect).clicked() {
+                tab.selected.clear();
+                changed = true;
+            }
         });
         if changed {
             tab.arrange(loaded);

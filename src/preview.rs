@@ -68,7 +68,9 @@ fn make(arguments: &[String]) -> Option<Plan> {
 /// Runs the provider's program with `--version`, and never with anything else.
 #[cfg(windows)]
 fn version(provider: Provider) -> Option<Version> {
-    crate::run::find(provider, &env::temp_dir()).ok()?.version
+    crate::run::find(provider, &crate::run::neutral_folder())
+        .ok()?
+        .version
 }
 
 #[cfg(not(windows))]

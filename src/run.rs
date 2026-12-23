@@ -53,6 +53,12 @@ pub struct Program {
     pub version: Option<Version>,
 }
 
+/// Where the providers run.
+pub fn neutral_folder() -> PathBuf {
+    // Not the temp folder: it is inside the home folder, which can itself be a project.
+    env::var_os("SystemRoot").map_or_else(env::temp_dir, PathBuf::from)
+}
+
 /// Finds the provider's program on `PATH` and asks for its version, in the neutral `folder`.
 pub fn find(provider: Provider, folder: &Path) -> io::Result<Program> {
     let search = env::var_os("PATH").unwrap_or_default();
@@ -365,8 +371,7 @@ use std::{env, fs, io::{Read, Write}, process::Command, thread::sleep, time::Dur
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let child = || {
-        let child = Command::new(env::current_exe().unwrap()).arg("child").spawn().unwrap();
-        fs::write("pid", child.id().to_string()).unwrap();
+        Command::new(env::current_exe().unwrap()).arg("child").spawn().unwrap();
         while fs::metadata("started").is_err() {
             sleep(Duration::from_millis(10));
         }
@@ -393,7 +398,9 @@ fn main() {
         "child" => {
             // Windows needs a while to end a process with this much memory.
             let _memory = std::hint::black_box(vec![1u8; 200 << 20]);
-            fs::write("started", "").unwrap();
+            // Renamed, so that nobody reads the file before the PID is in it.
+            fs::write("starting", std::process::id().to_string()).unwrap();
+            fs::rename("starting", "started").unwrap();
             sleep(Duration::from_secs(3));
             fs::write("survived", "").unwrap();
         }
@@ -461,7 +468,7 @@ fn main() {
             assert!(hang.try_wait().unwrap().is_none(), "no child started");
             thread::sleep(Duration::from_millis(10));
         }
-        let pid = fs::read_to_string(folder.join("pid")).unwrap();
+        let pid = fs::read_to_string(folder.join("started")).unwrap();
         let child = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid.parse().unwrap()) };
         assert!(!child.is_null());
         let child = unsafe { OwnedHandle::from_raw_handle(child) };

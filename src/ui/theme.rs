@@ -17,7 +17,6 @@ pub const CANVAS: Color32 = Color32::from_rgb(0x0F, 0x10, 0x13);
 pub const BACKDROP_TOP: Color32 = Color32::from_rgb(0x18, 0x1A, 0x20);
 pub const GLASS: Color32 = wa(9);
 pub const GLASS_STROKE: Color32 = wa(18);
-pub const GLASS_HIGHLIGHT: Color32 = wa(14);
 pub const CONTROL: Color32 = wa(10);
 pub const CONTROL_HOVER: Color32 = wa(18);
 pub const CONTROL_ACTIVE: Color32 = wa(26);
@@ -41,7 +40,6 @@ pub const DANGER: Color32 = Color32::from_rgb(0xBE, 0x33, 0x40);
 
 // Status lamps: with DANGER, the only hues in the chrome.
 pub const RUNNING: Color32 = Color32::from_rgb(0x6F, 0xD0, 0x8C);
-pub const COMPLETED: Color32 = Color32::from_rgb(0x6C, 0xC9, 0xB9);
 pub const WAITING: Color32 = Color32::from_rgb(0xE3, 0xC2, 0x6D);
 pub const FAILED: Color32 = Color32::from_rgb(0xF2, 0x87, 0x8F);
 pub const INTERRUPTED: Color32 = Color32::from_rgb(0xF0, 0xA1, 0x74);
@@ -52,7 +50,6 @@ pub const S1: f32 = 4.0;
 pub const S2: f32 = 8.0;
 pub const S3: f32 = 12.0;
 pub const S4: f32 = 16.0;
-pub const S6: f32 = 24.0;
 pub const M2: i8 = 8;
 pub const M3: i8 = 12;
 pub const M4: i8 = 16;
@@ -62,15 +59,7 @@ pub const ROW_HEIGHT: f32 = 44.0;
 pub const R_SM: CornerRadius = CornerRadius::same(6);
 pub const R_MD: CornerRadius = CornerRadius::same(8);
 pub const R_LG: CornerRadius = CornerRadius::same(12);
-/// Larger than any half height: epaint clamps it to a full pill.
-pub const R_PILL: CornerRadius = CornerRadius::same(255);
 
-pub const SHADOW_PANEL: Shadow = Shadow {
-    offset: [0, 6],
-    blur: 20,
-    spread: 0,
-    color: Color32::from_black_alpha(77),
-};
 pub const SHADOW_POPUP: Shadow = Shadow {
     offset: [0, 10],
     blur: 28,
@@ -79,18 +68,11 @@ pub const SHADOW_POPUP: Shadow = Shadow {
 };
 
 // Type sizes in points.
-pub const DISPLAY: f32 = 28.0;
 pub const TITLE: f32 = 18.0;
 pub const HEADING: f32 = 13.0;
 pub const BODY: f32 = 13.0;
 pub const SMALL: f32 = 11.5;
 pub const MONO: f32 = 12.0;
-
-/// The status color at 12%: the fill of a status pill.
-pub fn status_tint(color: Color32) -> Color32 {
-    let [r, g, b, _] = color.to_array();
-    Color32::from_rgba_unmultiplied(r, g, b, 31)
-}
 
 pub fn apply(ctx: &egui::Context) {
     fonts::install(ctx);
@@ -204,7 +186,6 @@ mod tests {
             ("TEXT_TERTIARY", TEXT_TERTIARY),
             ("ACCENT", ACCENT),
             ("RUNNING", RUNNING),
-            ("COMPLETED", COMPLETED),
             ("WAITING", WAITING),
             ("FAILED", FAILED),
             ("INTERRUPTED", INTERRUPTED),
@@ -215,10 +196,5 @@ mod tests {
                 assert!(ratio >= 4.5, "{name} on {surface}: {ratio:.2}");
             }
         }
-    }
-
-    #[test]
-    fn status_tint_is_twelve_percent() {
-        assert_eq!(status_tint(RUNNING).a(), 31);
     }
 }

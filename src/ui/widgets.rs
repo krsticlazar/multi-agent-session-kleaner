@@ -45,6 +45,10 @@ pub fn focus_ring(painter: &Painter, rect: Rect, radius: egui::CornerRadius) {
 /// Lets the keyboard scroll the scroll area that `ui` is in.
 // shortcut: with the details beside the list, a key scrolls both; give them focus if that annoys.
 pub fn scroll_keys(ui: &Ui) {
+    // These keys move the cursor in a text field.
+    if ui.ctx().text_edit_focused() {
+        return;
+    }
     // Once something has the focus, the arrows move it.
     let free = ui.memory(|memory| memory.focused().is_none());
     let line = if free { theme::ROW_HEIGHT } else { 0.0 };
@@ -92,30 +96,6 @@ pub fn paint_backdrop(painter: &Painter, rect: Rect, glass: bool) {
         Direction::TopDown,
         [tint(theme::BACKDROP_TOP), canvas],
     ));
-}
-
-pub fn glass_frame() -> egui::Frame {
-    egui::Frame::new()
-        .fill(theme::GLASS)
-        .stroke(Stroke::new(1.0, theme::GLASS_STROKE))
-        .corner_radius(theme::R_LG)
-        .shadow(theme::SHADOW_PANEL)
-}
-
-pub fn glass<R>(
-    ui: &mut Ui,
-    margin: impl Into<Margin>,
-    add: impl FnOnce(&mut Ui) -> R,
-) -> egui::InnerResponse<R> {
-    let out = glass_frame().inner_margin(margin).show(ui, add);
-    let r = out.response.rect;
-    let inset = f32::from(theme::R_LG.nw);
-    ui.painter().hline(
-        (r.left() + inset)..=(r.right() - inset),
-        r.top() + 1.5,
-        Stroke::new(1.0, theme::GLASS_HIGHLIGHT),
-    );
-    out
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -268,25 +248,6 @@ pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str) -> Response {
     response
 }
 
-/// Gives the controls in this scope the active-filter look.
-pub fn tint_active(ui: &mut Ui) {
-    let widgets = &mut ui.visuals_mut().widgets;
-    for (state, fill, stroke) in [
-        (&mut widgets.inactive, theme::ACCENT_SOFT, 0.45),
-        (
-            &mut widgets.hovered,
-            theme::ACCENT.gamma_multiply(0.22),
-            0.7,
-        ),
-        (&mut widgets.active, theme::ACCENT.gamma_multiply(0.3), 0.7),
-        (&mut widgets.open, theme::ACCENT.gamma_multiply(0.3), 0.7),
-    ] {
-        state.bg_fill = fill;
-        state.weak_bg_fill = fill;
-        state.bg_stroke = Stroke::new(1.0, theme::ACCENT.gamma_multiply(stroke));
-    }
-}
-
 pub fn paint_lamp(painter: &Painter, center: Pos2, color: Color32) {
     painter.circle_filled(center, 3.0, color);
 }
@@ -294,126 +255,6 @@ pub fn paint_lamp(painter: &Painter, center: Pos2, color: Color32) {
 pub fn lamp(ui: &mut Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
     paint_lamp(ui.painter(), rect.center(), color);
-}
-
-pub fn status_pill(ui: &mut Ui, label: &str, color: Color32) -> Response {
-    let text = galley(ui, label, FontId::proportional(12.0));
-    let size = vec2(8.0 + 6.0 + 6.0 + text.size().x + 8.0, 22.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
-    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, label));
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        painter.rect_filled(rect, theme::R_PILL, theme::status_tint(color));
-        paint_lamp(painter, pos2(rect.left() + 11.0, rect.center().y), color);
-        painter.galley(
-            pos2(rect.left() + 20.0, rect.center().y - text.size().y / 2.0),
-            text,
-            color,
-        );
-    }
-    response
-}
-
-pub fn status_text(ui: &mut Ui, label: &str, color: Color32) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = theme::S1;
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-        paint_lamp(ui.painter(), rect.center(), color);
-        ui.label(RichText::new(label).color(color));
-    });
-}
-
-pub fn tabs<T: PartialEq + Copy>(
-    ui: &mut Ui,
-    id_salt: &str,
-    current: &mut T,
-    items: &[(T, &str, &str)],
-) {
-    const INSET: f32 = 3.0;
-    let pad = theme::S3 + 2.0;
-    let cells: Vec<(Arc<Galley>, Arc<Galley>)> = items
-        .iter()
-        .map(|(_, icon, label)| {
-            (
-                galley(ui, icon, fonts::icon(ICON_SIZE)),
-                galley(ui, label, FontId::proportional(theme::BODY)),
-            )
-        })
-        .collect();
-    let widths: Vec<f32> = cells
-        .iter()
-        .map(|(i, l)| 2.0 * pad + i.size().x + 6.0 + l.size().x)
-        .collect();
-    let total = widths.iter().sum::<f32>() + 2.0 * INSET;
-    let (track, _) = ui.allocate_exact_size(vec2(total, theme::CONTROL_HEIGHT), Sense::hover());
-    let base = ui.make_persistent_id(id_salt);
-
-    let mut x = track.left() + INSET;
-    let segments: Vec<Rect> = widths
-        .iter()
-        .map(|w| {
-            let rect = Rect::from_min_size(
-                pos2(x, track.top() + INSET),
-                vec2(*w, theme::CONTROL_HEIGHT - 2.0 * INSET),
-            );
-            x += w;
-            rect
-        })
-        .collect();
-    let enabled = ui.is_enabled();
-    let responses: Vec<Response> = segments
-        .iter()
-        .enumerate()
-        .map(|(i, rect)| ui.interact(*rect, base.with(i), Sense::click()))
-        .collect();
-    for (response, (value, _, label)) in responses.iter().zip(items) {
-        if response.clicked() {
-            *current = *value;
-        }
-        let selected = *value == *current;
-        response.widget_info(|| WidgetInfo::selected(Role::Tab, enabled, selected, *label));
-    }
-
-    let ctx = ui.ctx().clone();
-    let active = items.iter().position(|(value, _, _)| value == current);
-    let indicator = active.map(|a| {
-        let x = motion::value(
-            &ctx,
-            base.with("x"),
-            segments[a].left() - track.left(),
-            motion::TAB,
-        );
-        let w = motion::value(&ctx, base.with("w"), segments[a].width(), motion::TAB);
-        Rect::from_min_size(
-            pos2(track.left() + x, segments[a].top()),
-            vec2(w, segments[a].height()),
-        )
-    });
-    let painter = ui.painter();
-    painter.rect_filled(track, theme::R_MD, theme::CONTROL);
-    painter.rect_stroke(
-        track,
-        theme::R_MD,
-        Stroke::new(1.0, theme::CONTROL_STROKE),
-        StrokeKind::Inside,
-    );
-    if let Some(rect) = indicator {
-        painter.rect_filled(rect, theme::R_SM, Color32::from_white_alpha(22));
-    }
-    for (i, (response, rect)) in responses.iter().zip(&segments).enumerate() {
-        let on = motion::value(
-            &ctx,
-            base.with(("on", i)),
-            f32::from(active == Some(i)),
-            motion::TAB,
-        );
-        let hover = motion::hover(&ctx, base.with(("hover", i)), response.hovered());
-        let color = theme::TEXT_SECONDARY.lerp_to_gamma(theme::TEXT_PRIMARY, on.max(hover * 0.6));
-        paint_parts(painter, *rect, &[&cells[i].0, &cells[i].1], 6.0, color);
-        if response.has_focus() {
-            focus_ring(painter, *rect, theme::R_SM);
-        }
-    }
 }
 
 pub fn stat(ui: &mut Ui, lamp_color: Option<Color32>, value: &str, label: &str) {
@@ -513,66 +354,5 @@ pub fn row_background(ui: &Ui, rect: Rect, id: Id, hovered: bool, selected: bool
             Stroke::new(1.5, theme::ACCENT),
             StrokeKind::Inside,
         );
-    }
-}
-
-/// Guides for a row at `depth`. `continues[l]` says the rail of column `l` runs on below this
-/// row: for an ancestor column, the ancestor has a later sibling; for the row's own column
-/// (`depth - 1`), the row has one. A row without a later sibling ends its rail in a rounded
-/// elbow; one with a later sibling gets a straight rail and a tick. The elbow or tick ends at
-/// `end` (an x position); rail column `l` sits at `x0 + (l + 0.5) * indent`.
-pub fn tree_guides(
-    painter: &Painter,
-    rect: Rect,
-    depth: usize,
-    indent: f32,
-    x0: f32,
-    end: f32,
-    continues: &[bool],
-) {
-    if depth == 0 {
-        return;
-    }
-    const R: f32 = 4.0;
-    let stroke = Stroke::new(1.0, Color32::from_white_alpha(28));
-    let column = |level: usize| painter.round_to_pixel_center(x0 + (level as f32 + 0.5) * indent);
-    for level in 0..depth - 1 {
-        if continues.get(level).copied().unwrap_or(false) {
-            let x = column(level);
-            painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], stroke);
-        }
-    }
-    let x = column(depth - 1);
-    let y = painter.round_to_pixel_center(rect.center().y);
-    if continues.get(depth - 1).copied().unwrap_or(false) {
-        painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], stroke);
-        painter.line_segment([pos2(x, y), pos2(end, y)], stroke);
-        return;
-    }
-    let mut path = vec![pos2(x, rect.top()), pos2(x, y - R)];
-    for step in 1..=4 {
-        let angle = std::f32::consts::FRAC_PI_2 * step as f32 / 4.0;
-        path.push(pos2(x + R - R * angle.cos(), y - R + R * angle.sin()));
-    }
-    path.push(pos2(end, y));
-    painter.add(Shape::line(path, stroke));
-}
-
-/// Stacked status bar: rounded segments with 2 pt gaps, sized by their share of the total.
-pub fn paint_bar(painter: &Painter, rect: Rect, segments: &[(f32, Color32)]) {
-    painter.rect_filled(rect, theme::R_PILL, theme::CONTROL);
-    let shown: Vec<&(f32, Color32)> = segments.iter().filter(|(f, _)| *f > 0.0).collect();
-    let sum: f32 = shown.iter().map(|(f, _)| *f).sum();
-    if sum <= 0.0 {
-        return;
-    }
-    let gaps = 2.0 * (shown.len() - 1) as f32;
-    let room = (rect.width() - gaps).max(0.0);
-    let mut x = rect.left();
-    for (fraction, color) in shown {
-        let width = room * fraction / sum;
-        let segment = Rect::from_min_size(pos2(x, rect.top()), vec2(width, rect.height()));
-        painter.rect_filled(segment, theme::R_PILL, *color);
-        x += width + 2.0;
     }
 }
