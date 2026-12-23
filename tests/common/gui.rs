@@ -100,6 +100,9 @@ pub fn operate(
             Some(false) => ("Unarchive selected", "Unarchive"),
             None => ("Delete selected", "Permanently delete"),
         };
+        if archive.is_some() {
+            click(window, "More");
+        }
         click(window, button);
         let plural = if targets.len() == 1 { "" } else { "s" };
         format!("{verb} {} session{plural}", targets.len())

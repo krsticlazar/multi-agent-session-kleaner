@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use eframe::egui::{self, FontId, RichText, Stroke, Ui, vec2};
 
-use super::{fonts, screen::problem, theme, widgets};
+use super::{fonts, icons, screen::problem, theme, widgets};
 
 const README: &str = include_str!("../../README.md");
 const NOTICES: &str = include_str!("../../THIRD-PARTY-NOTICES.txt");
@@ -31,6 +31,11 @@ enum Block {
     Quote(String),
     /// A step to tick off.
     Check(String),
+    /// A link alone on its line: the button that opens the provider's page.
+    Open {
+        text: String,
+        url: String,
+    },
 }
 
 struct Section {
@@ -86,7 +91,14 @@ fn parse(text: &str) -> Vec<Section> {
         } else if let Some(quote) = line.strip_prefix("> ") {
             blocks.push(Block::Quote(quote.into()));
         } else if !line.is_empty() && !line.starts_with("# ") {
-            blocks.push(Block::Text(spans(line)));
+            let mut spans = spans(line);
+            blocks.push(match spans.as_mut_slice() {
+                [Span::Link { text, url }] => Block::Open {
+                    text: std::mem::take(text),
+                    url: std::mem::take(url),
+                },
+                _ => Block::Text(spans),
+            });
         }
     }
     sections
@@ -143,7 +155,7 @@ pub struct Help {
     page: Option<Page>,
     /// The section that the Information page shows.
     section: usize,
-    /// Whether the server guide shows Claude Code.
+    /// Whether "Delete on server" shows Claude Code.
     claude: bool,
     /// The steps that are ticked off, by their text.
     ticked: HashSet<String>,
@@ -284,6 +296,12 @@ fn show_block<'a>(ui: &mut Ui, block: &'a Block, ticked: &mut HashSet<String>) -
             ui.indent(text, |ui| {
                 ui.add(egui::Label::new(RichText::new(text).color(theme::TEXT_SECONDARY)).wrap());
             });
+        }
+        Block::Open { text, url } => {
+            let button = widgets::primary_button(ui, Some(icons::EXTERNAL_LINK), text);
+            if button.on_hover_text(url).clicked() {
+                return Some(url);
+            }
         }
         Block::Check(text) => {
             let mut done = ticked.contains(text);
@@ -496,11 +514,21 @@ mod tests {
     }
 
     #[test]
-    fn the_server_guide_has_one_provider_and_no_command() {
+    fn delete_on_server_has_one_provider_one_button_and_no_command() {
         let sections = parse(README);
-        for (claude, own, other) in [
-            (false, "help.openai.com", "claude.ai"),
-            (true, "claude.ai/settings", "help.openai.com"),
+        for (claude, own, other, page) in [
+            (
+                false,
+                "help.openai.com",
+                "claude.ai",
+                "https://chatgpt.com/settings/archived-chats",
+            ),
+            (
+                true,
+                "code.claude.com",
+                "openai.com",
+                "https://claude.ai/settings/data-privacy-controls",
+            ),
         ] {
             let blocks = server_blocks(&sections, claude);
             let shown = text(&blocks);
@@ -508,7 +536,15 @@ mod tests {
             assert!(shown.contains("first") && shown.contains("Not confirmed"));
             assert!(!shown.contains("Code(\""), "{shown}");
             let steps = blocks.iter().filter(|b| matches!(b, Block::Check(_)));
-            assert!(steps.count() >= 4);
+            assert!((3..=4).contains(&steps.count()), "short steps");
+            let buttons = blocks.iter().filter_map(|block| match block {
+                Block::Open { url, .. } => Some(url.as_str()),
+                _ => None,
+            });
+            assert_eq!(buttons.collect::<Vec<_>>(), [page]);
+            // That button reaches further than one session.
+            let scope = ["all your Claude Code sessions", "Remote Control sessions"];
+            assert!(!claude || scope.iter().all(|text| shown.contains(text)));
         }
     }
 

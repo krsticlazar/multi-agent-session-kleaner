@@ -209,7 +209,7 @@ fn both_widths_fit_with_zero_one_and_both_providers() {
             harness.run();
             for label in [
                 "Information",
-                "Server guide",
+                "Delete on server",
                 "Refresh",
                 "Select all",
                 "Deselect all",
@@ -408,7 +408,7 @@ fn sizes_and_dates_are_readable() {
 }
 
 #[test]
-fn information_and_server_guide_open_links_only_on_a_click_and_lead_back() {
+fn information_and_delete_on_server_open_links_only_on_a_click_and_lead_back() {
     use std::sync::{Arc, Mutex};
     let opened = Arc::new(Mutex::new(Vec::new()));
     let log = opened.clone();
@@ -443,9 +443,9 @@ fn information_and_server_guide_open_links_only_on_a_click_and_lead_back() {
     assert!(harness.query_by_label("Tested versions").is_none());
     harness.get_by_label("Refresh");
 
-    harness.get_by_label("Server guide").click();
+    harness.get_by_label("Delete on server").click();
     harness.run();
-    let step = "Open Settings, then Archived chats.";
+    let step = "Quit the app fully and press Refresh in MASKL. Delete what is still listed.";
     harness.get_by_label(step).click();
     harness.run();
     use egui_kittest::kittest::NodeT;
@@ -455,15 +455,21 @@ fn information_and_server_guide_open_links_only_on_a_click_and_lead_back() {
         Some(egui::accesskit::Toggled::True)
     );
     assert_eq!(*opened.lock().unwrap(), [""; 0]);
-    // The link is below the visible part.
-    harness.key_press(egui::Key::End);
+    // The button of each provider is in view without scrolling.
+    let codex = "Open archived chats on chatgpt.com";
+    harness.get_by_label(codex).click();
     harness.run();
+    let mut urls = vec!["https://chatgpt.com/settings/archived-chats"];
+    assert_eq!(*opened.lock().unwrap(), urls);
+    harness.get_by_label("Claude Code").click();
+    harness.run();
+    assert!(harness.query_by_label(codex).is_none());
     harness
-        .get_by_label("OpenAI: archive and delete Codex chats")
+        .get_by_label("Open privacy settings on claude.ai")
         .click();
     harness.run();
-    let url = "https://help.openai.com/en/articles/20001333-archiving-and-deleting-codex-chats-in-the-chatgpt-app";
-    assert_eq!(*opened.lock().unwrap(), [url]);
+    urls.push("https://claude.ai/settings/data-privacy-controls");
+    assert_eq!(*opened.lock().unwrap(), urls);
     harness.get_by_label_contains("The browser did not open");
     harness.get_by_label("Back to sessions").click();
     harness.run();

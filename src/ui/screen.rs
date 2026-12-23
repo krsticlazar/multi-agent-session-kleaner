@@ -304,7 +304,7 @@ impl App {
                 ui.add_enabled_ui(self.scan.is_none(), |ui| {
                     refresh = widgets::button(ui, Some(icons::REFRESH), "Refresh").clicked();
                 });
-                server = widgets::button(ui, None, "Server guide").clicked();
+                server = widgets::button(ui, None, "Delete on server").clicked();
                 let icon = Some(icons::FILE_TEXT);
                 information = widgets::button(ui, icon, "Information").clicked();
                 #[cfg(windows)]
@@ -408,22 +408,26 @@ impl App {
         let ready = self.scan.is_none() && !self.tabs[self.current].selected.is_empty();
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(ready, |ui| {
-                if self.current == 0 {
+                if widgets::danger_button(ui, Some(icons::TRASH), "Delete selected").clicked() {
+                    request = Some(Request::Delete);
+                }
+            });
+            // Claude Code has no command to archive a session.
+            if self.current == 1 {
+                return;
+            }
+            let more = widgets::button(ui, Some(icons::CHEVRON_DOWN), "More");
+            egui::Popup::menu(&more).gap(theme::S1).show(|ui| {
+                ui.label("Archiving only hides a session. It frees no space.");
+                ui.add_enabled_ui(ready, |ui| {
                     if widgets::button(ui, Some(icons::INBOX), "Archive selected").clicked() {
                         request = Some(Request::Archive);
                     }
                     if widgets::button(ui, None, "Unarchive selected").clicked() {
                         request = Some(Request::Unarchive);
                     }
-                }
-                if widgets::danger_button(ui, Some(icons::TRASH), "Delete selected").clicked() {
-                    request = Some(Request::Delete);
-                }
+                });
             });
-            if self.current == 1 {
-                let reason = "Claude Code has no command to archive a session.";
-                ui.label(egui::RichText::new(reason).color(theme::TEXT_SECONDARY));
-            }
         });
         if let Some(request) = request {
             self.request(request(self.selection()), ui.ctx());

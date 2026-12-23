@@ -613,7 +613,8 @@ fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
             ));
             lines.push(Line::text(
                 "Only data on this computer is deleted, not copies on the provider's servers or in \
-                 your backups. Project folders and their code are not touched.",
+                 your backups. If the server copies should go too, cancel and use \"Delete on \
+                 server\" first. Project folders and their code are not touched.",
             ));
         }
     }

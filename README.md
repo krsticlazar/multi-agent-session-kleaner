@@ -25,11 +25,11 @@ Every action first shows a plan with the sessions, files, commands and known lef
 
 | Action | Codex | Claude Code |
 | --- | --- | --- |
-| Archive selected | Yes. Moves a session to Codex's archive, and Unarchive moves it back. This is not deletion and usually frees no space. | No. MASKL found no command that archives a local session. |
-| Delete selected | Yes, with subagents. Archiving first is not needed. | Yes, with subagents. Project memory stays. |
+| Delete selected | Yes, with subagents. Works for archived sessions too, and archiving first is not needed. | Yes, with subagents. Project memory stays. |
 | Delete all its sessions (one project) | Yes. The same as selecting every session of the project. | Yes. The same as selecting every session of the project. Project memory stays. |
 | Purge project data | No such command. | Yes. Also deletes project memory, typed prompts and the project's settings entry. Needs its own confirmation. |
-| Delete on server | Guide only. You do it yourself. | Guide only. You do it yourself. |
+| Delete on server | Shows the steps and opens the provider's page. You delete there yourself, before you delete in MASKL. | Shows the steps and opens the provider's page. You delete there yourself, before you delete in MASKL. |
+| Archive selected and Unarchive selected, under "More" | Yes. Archiving only hides a session. It moves the session to Codex's archive, deletes nothing and frees no space. Unarchive moves it back. | No. MASKL found no command that archives a local session. |
 
 ## Codex
 
@@ -148,49 +148,39 @@ Deleting sessions keeps project memory. Only a purge can remove it.
 
 ## Delete on server
 
-MASKL sends nothing to OpenAI or Anthropic and cannot see what they store. These are steps that you do yourself. Tick them off as you go. MASKL forgets the ticks when it closes.
+Do this first, before you delete in MASKL. You delete on the provider's page yourself: MASKL sends nothing to OpenAI or Anthropic and cannot see what they store.
 
-If you want both, delete on the server first and on this computer second. The way through the OpenAI app needs the chat on this computer. After a local delete you may no longer find it there.
+### OpenAI: Codex chats
 
-### OpenAI: Codex chats in the ChatGPT app
+[Open archived chats on chatgpt.com](https://chatgpt.com/settings/archived-chats)
 
-Not confirmed: these steps come from OpenAI's help article, read on 2026-12-23. The makers of MASKL have not seen these screens with a chat in them. Names and places can differ.
+- [ ] Delete the chat on that page, if it is listed. The page may not list Codex chats from this computer.
+- [ ] If it is not listed, open the ChatGPT desktop app on the computer that holds the chat and archive the chat there. Then open Settings, Archived chats and select Delete next to it.
+- [ ] Quit the app fully and press Refresh in MASKL. Delete what is still listed.
 
-Do this before you delete the session in MASKL.
+In the app, archiving stops a running chat and removes its scheduled task. Delete also takes attached side chats. Delete all can take every archived local chat on that computer. After a delete in MASKL you may no longer find the chat in the app.
 
-- [ ] Open the ChatGPT desktop app on the computer that holds the chat.
-- [ ] Let running work finish. Archiving stops a running chat and removes a scheduled task attached to it.
-- [ ] Point at the chat and select Archive chat, directly or in the menu with three dots.
-- [ ] Open Settings, then Archived chats.
-- [ ] Find the chat and select Delete next to it. Read the warning: attached side chats are deleted too.
-- [ ] Do not use Delete all, unless you want to delete every archived local chat on this computer.
-- [ ] Quit the app fully, open MASKL and press Refresh. Delete what is still listed, if you want it gone.
+OpenAI says that a chat deleted in the app is scheduled for permanent deletion from its systems within 30 days, with exceptions. It does not say this about the Codex command line, which is what MASKL uses.
 
-OpenAI says that a chat deleted this way is scheduled for permanent deletion from its systems within 30 days, with exceptions for data that is no longer linked to your account and for security, safety or legal duties. It does not say this about deleting with the Codex command line, which is what MASKL uses.
+Not confirmed: the steps in the app are from OpenAI's help article, read on 2026-12-23, and were not tried with a real chat. The article does not name the web page. Nothing shows that archiving in MASKL makes a chat appear there.
 
 - [OpenAI: archive and delete Codex chats](https://help.openai.com/en/articles/20001333-archiving-and-deleting-codex-chats-in-the-chatgpt-app)
 
 ### Anthropic: Claude Code sessions
 
-On 2026-12-22 the page Settings, Privacy on claude.ai showed this, with a Delete button:
+[Open privacy settings on claude.ai](https://claude.ai/settings/data-privacy-controls)
 
-> Delete sessions stored by Anthropic
+- [ ] Sign in with the account that you use in Claude Code and find "Delete sessions stored by Anthropic". If it is not there, search the settings for it.
+- [ ] Press Delete only if the server copies of all your Claude Code sessions should go. It can also remove your Remote Control sessions from claude.ai/code.
+- [ ] Check claude.ai/code for Remote Control and cloud sessions that remain. Delete those there, one by one.
+- [ ] Come back to MASKL and delete the local data.
+
+On 2026-12-22 the page said:
 
 > Permanently delete Anthropic's server-side copies of your Claude Code sessions. Sessions stored locally on your computer aren't affected. Cloud sessions are managed separately.
 
-Not confirmed: whether you can choose single sessions after pressing Delete. The text reads as if it covers all your Claude Code sessions. The button was not pressed. It is also not confirmed which accounts have this option.
+Not confirmed: whether you can choose single sessions after pressing Delete, and which accounts have this option. The button was not pressed. How long Anthropic keeps data depends on your plan and privacy settings, and there are exceptions.
 
-The page says that local sessions are not affected, so the order should not matter here. That was not tested. If you are unsure, do this before you delete in MASKL.
-
-- [ ] Sign in to claude.ai with the account that you use in Claude Code.
-- [ ] Open Settings, then Privacy, and find "Delete sessions stored by Anthropic". If it is not there, search the settings for it.
-- [ ] Press Delete only if you accept that it can remove the server copies of all your Claude Code sessions. It can also remove your Remote Control sessions from claude.ai/code. Read the next window before you confirm.
-- [ ] Check claude.ai/code for Remote Control and cloud sessions that remain. Delete those there, one by one.
-- [ ] Come back to MASKL to delete the local data.
-
-How long Anthropic keeps data depends on your plan and privacy settings, and there are exceptions.
-
-- [Claude privacy settings](https://claude.ai/settings/data-privacy-controls)
 - [Anthropic: Claude Code data and retention](https://code.claude.com/docs/en/data-usage)
 - [Anthropic: how long data is stored](https://privacy.claude.com/en/articles/10023548-how-long-do-you-store-my-data)
 - [Anthropic: delete cloud sessions](https://code.claude.com/docs/en/claude-code-on-the-web#delete-sessions)
@@ -211,7 +201,7 @@ The tests ran on Windows 11 with the real programs, disposable sessions and a lo
 ## Limits
 
 - The desktop apps may still list a session that was deleted. MASKL does not edit their private lists. No test ran with the desktop apps.
-- Chinese, Japanese and Korean text uses the fonts of Windows. If Windows does not have such a font, that text shows as boxes.
+- Chinese, Japanese and Korean text shows as boxes. MASKL's fonts do not have these characters.
 - MASKL needs `claude.exe` or `codex.exe` on PATH. It finds Codex installed with npm on x64, but not Claude Code that runs through `claude.cmd`.
 - Any running Claude program blocks all Claude Code sessions. Close every window, and quit the desktop app fully.
 - After you delete single sessions, `history.jsonl` still has their prompts, for both programs.
@@ -224,7 +214,7 @@ The tests ran on Windows 11 with the real programs, disposable sessions and a lo
 ## Privacy and network use
 
 - The update check is the only network use that MASKL starts itself. The section "Updates" says what it sends. MASKL has no account, telemetry or upload, and lists, archives and deletes sessions offline.
-- A link in this guide opens in your browser, and only when you click it.
+- A link in this guide, also one shown as a button, opens in your browser, and only when you click it.
 - To list sessions, MASKL reads their files on this computer. It shows names, paths, dates and sizes, not conversations. It does not check project folders on network drives, because that would contact the server. A session name can be the text of your first prompt.
 - It keeps no log and no copy of deleted data. Results are gone when you close it.
 - It starts your installed `codex` and `claude` programs for the commands above and for their version. It turns off Codex's plugins and asks Claude Code to skip nonessential traffic and updates. What these programs send is up to them.

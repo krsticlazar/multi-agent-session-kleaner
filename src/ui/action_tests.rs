@@ -355,10 +355,22 @@ fn blocked_items_have_their_whole_reason() {
 }
 
 #[test]
-fn archiving_does_not_look_like_deleting() {
+fn archiving_is_under_more_and_does_not_look_like_deleting() {
     let lab = Lab::codex(&[A]);
     let (mut harness, _go) = window(&lab);
-    select_and(&mut harness, "Archive selected");
+    assert!(shows(&harness, "Delete selected"));
+    assert!(!shows(&harness, "rchive selected"));
+    click(&mut harness, "More");
+    assert!(shows(
+        &harness,
+        "Archiving only hides a session. It frees no space."
+    ));
+    // Nothing is selected yet, so this does nothing.
+    click(&mut harness, "Archive selected");
+    click(&mut harness, "Select all");
+    click(&mut harness, "More");
+    click(&mut harness, "Archive selected");
+    wait_for(&mut harness, "Program");
     assert!(shows(&harness, "Archiving is not deletion."));
     assert!(shows(&harness, "Will be archived"));
     assert!(!shows(&harness, "cannot be undone"));
@@ -371,6 +383,16 @@ fn archiving_does_not_look_like_deleting() {
     let (mut harness, _go) = window(&lab);
     select_and(&mut harness, "Delete selected");
     assert!(shows(&harness, "Permanently delete 2 sessions"));
+}
+
+#[test]
+fn an_archived_session_can_be_deleted_and_the_plan_names_the_server_step() {
+    let lab = Lab::codex(&[]);
+    lab.fixture.codex(C, true, "", "");
+    let (mut harness, _go) = window(&lab);
+    select_and(&mut harness, "Delete selected");
+    assert!(shows(&harness, "Permanently delete 1 session"));
+    assert!(shows(&harness, "use \"Delete on server\" first"));
 }
 
 #[test]
