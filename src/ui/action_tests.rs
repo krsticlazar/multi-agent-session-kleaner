@@ -256,9 +256,9 @@ fn a_large_purge_needs_two_acknowledgements_and_unknown_is_no_success() {
     drop(go);
     harness.get_by_label_contains("Details of my app").click();
     harness.run_steps(3);
-    click(&mut harness, "Purge project data");
+    click(&mut harness, "Purge project data and memory");
     wait_for(&mut harness, "Program");
-    let memory = harness.query_all_by_label_contains("The project's memory is deleted.");
+    let memory = harness.query_all_by_label_contains("Project memory is DELETED.");
     assert_eq!(memory.count(), 1);
     let purge = "I accept that a purge removes more than sessions, as listed above.";
     let large = harness.get_by_label_contains("I accept this large deletion: 22 sessions");
@@ -286,9 +286,89 @@ fn a_large_purge_needs_two_acknowledgements_and_unknown_is_no_success() {
     click(&mut harness, &large);
     confirm(&mut harness);
     wait_for(&mut harness, "Not everything was done");
+    assert!(shows(
+        &harness,
+        "You confirmed: Purge Claude Code data of my app"
+    ));
     assert!(shows(&harness, "Result unknown: "));
     assert!(shows(&harness, "the result cannot be checked"));
     assert!(shows(&harness, "Left: the prompts and the settings entry"));
+}
+
+#[test]
+fn deleting_the_sessions_and_purging_cannot_be_confused() {
+    const KEPT: &str = "Project memory is KEPT.";
+    const DELETED: &str = "Project memory is DELETED";
+    const DELETE: &str = "Delete all sessions";
+    const PURGE: &str = "Purge project data and memory";
+    for size in [egui::vec2(680.0, 400.0), egui::vec2(960.0, 680.0)] {
+        let lab = purge_lab();
+        let (mut harness, go) = window(&lab);
+        drop(go);
+        harness.set_size(size);
+        harness.run_steps(3);
+        // The whole text is in the window and above what follows.
+        let ends = |harness: &Harness<App>, label: &str, below: &str| {
+            let rect = harness.get_by_label_contains(label).rect();
+            let next = harness.get_all_by_label(below).last().unwrap().rect();
+            assert!(rect.left() >= 0.0 && rect.right() <= size.x, "{label}");
+            assert!(rect.bottom() <= next.top(), "{label}: {rect} {next}");
+            assert!(next.bottom() <= size.y && next.right() <= size.x, "{below}");
+        };
+        let open = |harness: &mut Harness<App>, button: &str| {
+            harness.get_by_label_contains("Details of my app").click();
+            harness.run_steps(3);
+            for (label, below) in [
+                (DELETE, KEPT),
+                (KEPT, PURGE),
+                (PURGE, "Project path"),
+                (DELETED, "Project path"),
+                ("Project path", "Delete selected"),
+            ] {
+                // "Project path" is also in the name of its button.
+                let label = if label == "Project path" {
+                    "Copy project path"
+                } else {
+                    label
+                };
+                ends(harness, label, below);
+            }
+            click(harness, button);
+            wait_for(harness, "Cancel");
+            wait_for(harness, "(estimated)");
+        };
+
+        open(&mut harness, PURGE);
+        ends(&harness, DELETED, "Purge Claude Code data of my app");
+        assert!(!shows(&harness, "KEPT"));
+        click(&mut harness, "Cancel");
+        // The details are still open.
+        click(&mut harness, "Close details");
+
+        open(&mut harness, DELETE);
+        let confirm = "Permanently delete 2 sessions of my app";
+        ends(&harness, KEPT, confirm);
+        assert!(!shows(&harness, "DELETED"));
+        click_confirm(&mut harness, confirm);
+        wait_for(&mut harness, "Everything was done");
+        ends(
+            &harness,
+            &format!("You confirmed: {confirm}"),
+            "Back to sessions",
+        );
+        assert!(lab.fixture.home("projects/p/memory/MEMORY.md").exists());
+    }
+
+    // Nothing is known about the memory of Codex.
+    let lab = Lab::codex(&[A]);
+    let (mut harness, _go) = window(&lab);
+    harness.get_by_label_contains("Details of gone").click();
+    harness.run_steps(3);
+    assert!(!shows(&harness, "Purge") && !shows(&harness, "Project memory"));
+    click(&mut harness, DELETE);
+    wait_for(&mut harness, "Program");
+    assert!(shows(&harness, "Codex may keep memories"));
+    assert!(!shows(&harness, "Project memory"));
 }
 
 #[test]
@@ -427,7 +507,7 @@ fn blocked_items_have_their_whole_reason() {
     assert!(line.right() <= 680.0 && line.height() > 20.0, "{line}");
     for text in [
         "This cannot be undone",
-        "Project memory is kept.",
+        "Project memory is KEPT.",
         "Can stay behind",
         "Is kept",
         "File: ",

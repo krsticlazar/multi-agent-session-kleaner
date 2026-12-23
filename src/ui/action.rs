@@ -107,7 +107,8 @@ enum Stage {
         results: Vec<ItemResult>,
         stop: Arc<AtomicBool>,
     },
-    Done(Vec<ItemResult>),
+    /// What the user confirmed, and what came of it.
+    Done(String, Vec<ItemResult>),
     /// The planning thread ended without a plan.
     Broken,
 }
@@ -237,7 +238,7 @@ impl Action {
                 if self.closing && results.iter().all(expected) {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
-                self.stage = Stage::Done(results);
+                self.stage = Stage::Done(question(&self.request, preview), results);
                 Some(Event::Finished)
             }
             _ => None,
@@ -306,7 +307,7 @@ impl Action {
             Stage::Planning(_) | Stage::Broken => "action-planning",
             Stage::Confirm(..) => "action-confirm",
             Stage::Running { .. } => "action-running",
-            Stage::Done(_) => "action-done",
+            Stage::Done(..) => "action-done",
         };
         egui::Panel::top((stage, "top"))
             .frame(frame)
@@ -363,9 +364,12 @@ impl Action {
                     let text = format!("Nothing can be {done}");
                     title(ui, icons::ALERT, theme::WAITING, &text);
                 } else {
-                    title(ui, icon, color, &self.question(preview));
+                    title(ui, icon, color, &question(&self.request, preview));
                 }
                 ui.label(summary(&self.request, preview));
+                if self.request.deletes() {
+                    memory(ui, &self.request, preview);
+                }
             }
             Stage::Running {
                 preview,
@@ -396,12 +400,14 @@ impl Action {
                 ui.ctx()
                     .accesskit_node_builder(bar.id, |node| node.set_label("Progress"));
             }
-            Stage::Done(results) => {
+            Stage::Done(confirmed, results) => {
                 if results.iter().all(is_clean) {
                     title(ui, icons::CHECK, theme::RUNNING, "Everything was done");
                 } else {
                     title(ui, icons::ALERT, theme::WAITING, "Not everything was done");
                 }
+                let confirmed = RichText::new(format!("You confirmed: {confirmed}"));
+                ui.add(egui::Label::new(confirmed.color(theme::TEXT_PRIMARY)).wrap());
                 ui.label(totals(self.provider, &self.request, results));
                 let removed =
                     |r: &ItemResult| matches!(r.status, Status::Deleted | Status::Partial);
@@ -412,29 +418,10 @@ impl Action {
         }
     }
 
-    /// The action in words, for the title and the button.
-    fn question(&self, preview: &Preview) -> String {
-        let project = |path: &PathBuf| {
-            let name = path.file_name().unwrap_or(path.as_os_str());
-            super::view::one_line(&name.to_string_lossy())
-        };
-        // Not operations: a session and its side chat are one operation.
-        let sessions = count_text(preview.counts().0, "session");
-        match &self.request {
-            Request::Archive(_) => format!("Archive {sessions}"),
-            Request::Unarchive(_) => format!("Unarchive {sessions}"),
-            Request::Delete(_) => format!("Permanently delete {sessions}"),
-            Request::DeleteProject(path) => {
-                format!("Permanently delete {sessions} of {}", project(path))
-            }
-            Request::Purge(path) => format!("Purge Claude Code data of {}", project(path)),
-        }
-    }
-
     /// Whether the user leaves, and whether the plan is confirmed.
     fn buttons(&mut self, ui: &mut Ui) -> (bool, bool) {
         let question = match &self.stage {
-            Stage::Confirm(preview, _) => self.question(preview),
+            Stage::Confirm(preview, _) => question(&self.request, preview),
             _ => String::new(),
         };
         match &mut self.stage {
@@ -443,7 +430,7 @@ impl Action {
             Stage::Confirm(preview, _) if preview.plan.operations.is_empty() => {
                 (widgets::button(ui, None, "Back").clicked(), false)
             }
-            Stage::Done(_) => (
+            Stage::Done(..) => (
                 widgets::button(ui, None, "Back to sessions").clicked(),
                 false,
             ),
@@ -486,6 +473,44 @@ impl Action {
                 )
             }
         }
+    }
+}
+
+/// The action in words, for the title, the button and the results.
+fn question(request: &Request, preview: &Preview) -> String {
+    let project = |path: &PathBuf| {
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        super::view::one_line(&name.to_string_lossy())
+    };
+    // Not operations: a session and its side chat are one operation.
+    let sessions = count_text(preview.counts().0, "session");
+    match request {
+        Request::Archive(_) => format!("Archive {sessions}"),
+        Request::Unarchive(_) => format!("Unarchive {sessions}"),
+        Request::Delete(_) => format!("Permanently delete {sessions}"),
+        Request::DeleteProject(path) => {
+            format!("Permanently delete {sessions} of {}", project(path))
+        }
+        Request::Purge(path) => format!("Purge Claude Code data of {}", project(path)),
+    }
+}
+
+/// What the plan does to memory. Above the list, so that it cannot be scrolled away.
+fn memory(ui: &mut Ui, request: &Request, preview: &Preview) {
+    let (icon, color) = match request {
+        Request::Purge(_) => (icons::ALERT, theme::WAITING),
+        _ => (icons::INBOX, theme::TEXT_PRIMARY),
+    };
+    let operations = preview.plan.operations.iter();
+    let mut texts: Vec<_> = operations.map(|o| o.memory.as_str()).collect();
+    // All sessions of a provider say the same.
+    texts.dedup();
+    for text in texts {
+        ui.horizontal(|ui| {
+            widgets::icon(ui, icon, theme::BODY, color);
+            let text = RichText::new(text).font(fonts::semibold(theme::BODY));
+            ui.add(egui::Label::new(text.color(color)).wrap());
+        });
     }
 }
 
@@ -621,7 +646,10 @@ fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
     if plan.operations.len() > 1 {
         lines.push(Line::text(TAKES_TIME));
     }
-    lines.extend(plan.warnings.iter().map(Line::warning));
+    // The header has what a purge does to memory.
+    let in_header = |text: &String| plan.operations.iter().any(|o| o.memory == *text);
+    let warnings = plan.warnings.iter().filter(|text| !in_header(text));
+    lines.extend(warnings.map(Line::warning));
     let unseen = plan.notes.iter();
     lines.extend(unseen.map(|note| Line::warning(format!("Not everything was read: {note}"))));
 
@@ -643,8 +671,8 @@ fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
         }
     };
     // Before the sessions, which can be many.
-    // A purge says it in a warning above.
-    if !matches!(request, Request::Purge(_)) {
+    // For a deletion, the header says it.
+    if !request.deletes() {
         section(&mut lines, "Memory", |o| vec![o.memory.clone()]);
     }
     section(&mut lines, "Also changes", |o| o.shared_changes.clone());

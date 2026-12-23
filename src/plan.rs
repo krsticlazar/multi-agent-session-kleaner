@@ -807,7 +807,7 @@ fn session_operation(
             let beside = data.unassigned.iter();
             kept.extend(beside.filter(|k| k.path.starts_with(folder)).cloned());
             method = Method::DeleteFiles;
-            memory = "Project memory is kept.".into();
+            memory = "Project memory is KEPT.".into();
             leftovers = claude_leftovers(data, &main.id);
         }
         Provider::Codex => {
@@ -1276,11 +1276,11 @@ fn purge(
         leftovers.push("files in Claude Code's temp folder stay".into());
     }
     let memory = if memory_goes {
-        "The project's memory is deleted. If this is a Git repository, its subfolders and worktrees \
-         use the same memory and lose it too."
+        "Project memory is DELETED. If this is a Git repository, its subfolders and worktrees use \
+         the same memory and lose it too."
     } else {
-        "The purge keeps the memory in the project's folder. If this is a Git repository, its \
-         subfolders and worktrees use the same memory."
+        "Project memory is KEPT. If this is a Git repository, its subfolders and worktrees use the \
+         same memory."
     };
     Ok(Operation {
         sessions: planned(&members),
@@ -2092,7 +2092,7 @@ pub mod tests {
         // With the memory.
         assert_eq!(operation.files.len(), 6);
         assert_eq!(operation.shared_changes.len(), 2);
-        assert!(operation.memory.contains("is deleted") && operation.memory.contains("worktrees"));
+        assert!(operation.memory.contains("is DELETED") && operation.memory.contains("worktrees"));
         let files: u64 = operation.files.iter().map(|f| f.file.size).sum();
         assert_eq!(plan.reclaimed(), files);
         // The dry run does not mention these two.
@@ -2312,7 +2312,7 @@ pub mod tests {
         assert!(operation.sessions.iter().all(|session| session.id != C));
         let other = fixture.home(&format!("projects/p/{C}.jsonl"));
         assert!(operation.files.iter().all(|f| f.file.path != other));
-        assert!(operation.memory.contains("keeps"));
+        assert!(operation.memory.contains("is KEPT"));
         // Only what the plan does not say itself, from both outputs.
         assert_eq!(
             plan.warnings[1..],

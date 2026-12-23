@@ -26,8 +26,8 @@ Every action first shows a plan with the sessions, files, commands and known lef
 | Action | Codex | Claude Code |
 | --- | --- | --- |
 | Delete selected | Yes, with subagents. Works for archived sessions too, and archiving first is not needed. | Yes, with subagents. Project memory stays. |
-| Delete all its sessions (one project) | Yes. The same as selecting every session of the project. | Yes. The same as selecting every session of the project. Project memory stays. |
-| Purge project data | No such command. | Yes. Also deletes project memory, typed prompts and the project's settings entry. Needs its own confirmation. |
+| Delete all sessions (one project) | Yes. The same as selecting every session of the project. | Yes. The same as selecting every session of the project. Project memory stays. |
+| Purge project data and memory (one project) | No such command. | Yes. Deletes all sessions and also project memory, typed prompts and the project's settings entry. Shared memory can stay, and the plan says so. Needs its own confirmation. |
 | Delete on server | Shows the steps and opens the provider's page. You delete there yourself, before you delete in MASKL. | Shows the steps and opens the provider's page. You delete there yourself, before you delete in MASKL. |
 | Archive selected and Unarchive selected, under "More" | Yes. Archiving only hides a session. It moves the session to Codex's archive, deletes nothing and frees no space. Unarchive moves it back. | No. MASKL found no command that archives a local session. |
 
@@ -113,7 +113,7 @@ Subagents are deleted with their session. They cannot be deleted alone.
 
 ### Project memory
 
-Deleting sessions keeps project memory. Only a purge can remove it.
+Deleting sessions keeps project memory. Only "Purge project data and memory" can remove it. The confirmation says near the top whether memory is kept or deleted.
 
 ### What stays after deleting a session
 

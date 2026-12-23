@@ -474,19 +474,27 @@ impl App {
             return;
         };
         let mut request: Option<fn(PathBuf) -> Request> = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(!self.scanning(), |ui| {
-                let trash = Some(icons::TRASH);
-                if widgets::danger_button(ui, trash, "Delete all its sessions").clicked() {
-                    request = Some(Request::DeleteProject);
-                }
-                if self.current == 1
-                    && widgets::danger_button(ui, trash, "Purge project data").clicked()
-                {
-                    request = Some(Request::Purge);
-                }
-            });
+        let claude = self.current == 1;
+        ui.add_enabled_ui(!self.scanning(), |ui| {
+            if widgets::danger_button(ui, Some(icons::TRASH), "Delete all sessions").clicked() {
+                request = Some(Request::DeleteProject);
+            }
+            if !claude {
+                ui.label("Codex may keep memories that it made from them.");
+                return;
+            }
+            ui.label("Project memory is KEPT.");
+            ui.separator();
+            let purge = "Purge project data and memory";
+            if widgets::danger_button(ui, Some(icons::ALERT), purge).clicked() {
+                request = Some(Request::Purge);
+            }
+            ui.label(
+                "Project memory is DELETED, with all sessions, typed prompts and the settings \
+                 entry. If shared memory stays, the plan says so.",
+            );
         });
+        ui.separator();
         if let Some(request) = request {
             self.request(request(path), ui.ctx());
         }
