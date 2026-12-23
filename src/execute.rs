@@ -146,7 +146,7 @@ pub fn execute(plan: ConfirmedPlan, access: &Access) -> Vec<ItemResult> {
         .collect();
     let unseen = data.notes.iter().find(|note| !plan.notes.contains(note));
     // In another place, a session that is not listed proves nothing.
-    let certain = unseen.is_none() && same_roots(&plan, &data);
+    let certain = unseen.is_none() && same_roots(&plan, &data).is_ok();
     for (result, operation) in results.iter_mut().zip(&plan.operations) {
         if archives(&operation.method).is_some() {
             // Its files have moved, so they are measured where they are now.
@@ -251,21 +251,33 @@ fn parse_dry_run(output: &run::Output) -> Result<DryRun, String> {
 
 /// Whether the storage is where it was when the plan was made. A root can be a link, so its target
 /// counts too.
-fn same_roots(plan: &Contents, data: &ProviderData) -> bool {
+fn same_roots(plan: &Contents, data: &ProviderData) -> Result<(), String> {
+    let moved = || Err("the provider's data is in another place since the preview".to_owned());
+    if plan.roots.len() != data.roots.len() {
+        return moved();
+    }
     let planned = plan.roots.iter().zip(&plan.targets);
-    let mut both = planned.zip(data.roots.iter().zip(&data.targets));
-    plan.roots.len() == data.roots.len()
-        && both.all(|((old, old_target), (new, new_target))| {
-            old.kind == new.kind
-                && match (&old.state, &new.state) {
-                    (RootState::Ready(a), RootState::Ready(b)) => {
-                        a == b && old_target == new_target && new_target.is_some()
-                    }
-                    // Codex creates a folder when it needs it.
-                    (RootState::Missing(a), RootState::Ready(b)) => a == b && new_target.is_some(),
-                    (a, b) => a == b,
-                }
-        })
+    for ((old, old_target), (new, new_target)) in planned.zip(data.roots.iter().zip(&data.targets))
+    {
+        if old.kind != new.kind {
+            return moved();
+        }
+        let (folder, was_there) = match (&old.state, &new.state) {
+            (RootState::Ready(a), RootState::Ready(b)) if a == b => (b, true),
+            // Codex creates a folder when it needs it.
+            (RootState::Missing(a), RootState::Ready(b)) if a == b => (b, false),
+            (a, b) if a == b => continue,
+            _ => return moved(),
+        };
+        if new_target.is_none() || (was_there && old_target.is_none()) {
+            let folder = folder.display();
+            return Err(format!("the real place of {folder} cannot be found out"));
+        }
+        if was_there && old_target != new_target {
+            return moved();
+        }
+    }
+    Ok(())
 }
 
 /// Whether this is exactly what the dry run of Claude Code 2.1.355 answers if it finds nothing of the
@@ -358,9 +370,7 @@ impl Executor<'_> {
         request: &Request,
     ) -> Result<(ProviderData, Operation), String> {
         let data = self.collect();
-        if !same_roots(self.plan, &data) {
-            return Err("the provider's data is in another place since the preview".into());
-        }
+        same_roots(self.plan, &data)?;
         let fresh = plan::plan(&data, program.version, request, &check_paths);
         if let Some(blocked) = fresh.blocked.first() {
             return Err(blocked.reasons.join("; "));
@@ -1462,10 +1472,12 @@ fn main() {
         // A target that cannot be found out is never the same.
         let [_, mut data] = lab.fixture.collect();
         let mut planned = Contents::clone(&tested(&data, Request::Delete(&ids(&[A]))));
-        assert!(same_roots(&planned, &data));
+        assert_eq!(same_roots(&planned, &data), Ok(()));
         planned.targets[0] = None;
         data.targets[0] = None;
-        assert!(!same_roots(&planned, &data));
+        let folder = data.roots[0].ready().unwrap().display();
+        let unknown = Err(format!("the real place of {folder} cannot be found out"));
+        assert_eq!(same_roots(&planned, &data), unknown);
 
         // Codex gets another folder with an equal database, or one without the session.
         for equal in [true, false] {

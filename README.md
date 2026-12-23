@@ -211,7 +211,7 @@ The tests ran on Windows 11 with the real programs, disposable sessions and a lo
 ## Limits
 
 - The desktop apps may still list a session that was deleted. MASKL does not edit their private lists. No test ran with the desktop apps.
-- Chinese, Japanese and Korean text shows as boxes. MASKL's fonts do not have these characters.
+- Chinese, Japanese and Korean text uses the fonts of Windows. If Windows does not have such a font, that text shows as boxes.
 - MASKL needs `claude.exe` or `codex.exe` on PATH. It finds Codex installed with npm on x64, but not Claude Code that runs through `claude.cmd`.
 - Any running Claude program blocks all Claude Code sessions. Close every window, and quit the desktop app fully.
 - After you delete single sessions, `history.jsonl` still has their prompts, for both programs.
