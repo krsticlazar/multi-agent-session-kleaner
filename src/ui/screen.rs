@@ -30,9 +30,9 @@ use super::{
     help::{self, Help},
     icons, theme,
     view::{
-        Chosen, Details, Filter, Loaded, Row, SIZE_CHOICES, Status, Tab, count_text, date_text,
-        details, one_line, open_key, path_text, project_key, project_name, session_name, size_text,
-        state_text,
+        Chosen, Details, Filter, Loaded, Row, SIZE_CHOICES, Sort, Status, Tab, count_text,
+        date_text, details, one_line, open_key, path_text, project_key, project_name, session_name,
+        size_text, state_text,
     },
     widgets,
 };
@@ -337,10 +337,18 @@ impl App {
 
         let tab = &mut self.tabs[self.current];
         let before = tab.filter.clone();
-        widgets::search_field(
+        let order = tab.sort;
+        // Next to the search, because the row of the filters is full at the smallest width.
+        egui::Sides::new().shrink_left().show(
             ui,
-            &mut tab.filter.text,
-            "Search project, session name or ID",
+            |ui| {
+                widgets::search_field(
+                    ui,
+                    &mut tab.filter.text,
+                    "Search project, session name or ID",
+                )
+            },
+            |ui| sort_combo(ui, &mut tab.sort),
         );
         // One row where it fits, so that a low window keeps room for the list.
         let mut changed = false;
@@ -351,7 +359,7 @@ impl App {
             {
                 tab.filter = Filter::default();
             }
-            if tab.filter != before {
+            if tab.filter != before || tab.sort != order {
                 tab.arrange(loaded);
             }
             let all_selected = tab.matching.iter().all(|id| tab.selected.contains(id));
@@ -1062,6 +1070,20 @@ fn filters(ui: &mut Ui, loaded: &Loaded, filter: &mut Filter) {
         })
         .response;
     name_combo(&response, "Size filter");
+}
+
+fn sort_combo(ui: &mut Ui, sort: &mut Sort) {
+    let chosen = Sort::CHOICES.iter().find(|(s, _)| s == sort);
+    let response = egui::ComboBox::from_id_salt("sort")
+        .width(130.0)
+        .selected_text(format!("Sort: {}", chosen.map_or("", |(_, label)| label)))
+        .show_ui(ui, |ui| {
+            for (choice, label) in Sort::CHOICES {
+                ui.selectable_value(sort, choice, label);
+            }
+        })
+        .response;
+    name_combo(&response, "Sort");
 }
 
 fn name_combo(response: &egui::Response, label: &str) {

@@ -1,6 +1,7 @@
 //! What the screen shows, worked out from one inventory. Nothing here draws or reads a file.
 
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -100,7 +101,7 @@ impl Loaded {
         }
         let mut roots = std::mem::take(&mut loaded.roots);
         for list in &mut roots {
-            list.sort_by_key(|&n| std::cmp::Reverse(loaded.session(n).last_activity()));
+            list.sort_by_key(|&n| Reverse(loaded.session(n).last_activity()));
         }
         loaded.roots = roots;
         loaded
@@ -145,6 +146,12 @@ impl Loaded {
 /// The same for every spelling of a project's path; empty for the unknown project.
 pub fn project_key(project: &Project) -> String {
     project.path.as_deref().map(key).unwrap_or_default()
+}
+
+/// The newest known time of its sessions.
+fn last_activity(project: &Project) -> Option<SystemTime> {
+    let times = project.sessions.iter().filter_map(Session::last_activity);
+    times.max()
 }
 
 pub fn project_name(project: &Project) -> String {
@@ -235,6 +242,47 @@ impl Filter {
     }
 }
 
+/// The order of the projects and of the sessions at the top of each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sort {
+    /// The order of `Loaded`: projects by path, sessions newest first.
+    #[default]
+    Path,
+    Largest,
+    Smallest,
+    Newest,
+    Oldest,
+}
+
+impl Sort {
+    pub const CHOICES: [(Sort, &str); 5] = [
+        (Sort::Path, "Project path"),
+        (Sort::Largest, "Largest"),
+        (Sort::Smallest, "Smallest"),
+        (Sort::Newest, "Newest"),
+        (Sort::Oldest, "Oldest"),
+    ];
+
+    /// Equal items keep their order, and unknown dates are last both ways.
+    fn apply(
+        self,
+        items: &mut [usize],
+        size: impl Fn(usize) -> u64,
+        date: impl Fn(usize) -> Option<SystemTime>,
+    ) {
+        match self {
+            Sort::Path => {}
+            Sort::Largest => items.sort_by_cached_key(|&i| Reverse(size(i))),
+            Sort::Smallest => items.sort_by_cached_key(|&i| size(i)),
+            Sort::Newest => items.sort_by_cached_key(|&i| Reverse(date(i))),
+            Sort::Oldest => items.sort_by_cached_key(|&i| {
+                let date = date(i);
+                (date.is_none(), date)
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Row {
     Project {
@@ -260,6 +308,7 @@ pub struct Tab {
     /// Expanded projects (`project_key`, with a prefix) and sessions (ID).
     pub open: HashSet<String>,
     pub filter: Filter,
+    pub sort: Sort,
     pub rows: Vec<Row>,
     /// Every session that the filter matches and that can be selected, also in closed projects.
     pub matching: Vec<String>,
@@ -272,7 +321,7 @@ pub fn open_key(project: &Project) -> String {
 }
 
 impl Tab {
-    /// Call after the inventory, the filter, the selection or `open` changed.
+    /// Call after the inventory, the filter, the order, the selection or `open` changed.
     pub fn arrange(&mut self, loaded: &Loaded) {
         self.rows.clear();
         self.matching.clear();
@@ -281,7 +330,15 @@ impl Tab {
         let forced =
             !text.is_empty() || self.filter.status != Status::All || self.filter.min_size > 0;
         let mut shown = HashSet::new();
-        for (p, project) in loaded.data.projects.iter().enumerate() {
+        let projects = &loaded.data.projects;
+        let mut order: Vec<usize> = (0..projects.len()).collect();
+        self.sort.apply(
+            &mut order,
+            |p| projects[p].size(),
+            |p| last_activity(&projects[p]),
+        );
+        for p in order {
+            let project = &projects[p];
             let key = project_key(project);
             if self.filter.project.as_ref().is_some_and(|k| *k != key) {
                 continue;
@@ -305,7 +362,13 @@ impl Tab {
                 matching: &mut matching,
                 shown: &mut shown,
             };
-            for &root in &loaded.roots[p] {
+            let mut roots = loaded.roots[p].clone();
+            self.sort.apply(
+                &mut roots,
+                |n| loaded.nodes[n].size,
+                |n| loaded.session(n).last_activity(),
+            );
+            for root in roots {
                 if search.add(root, 1, &mut rows) {
                     count += 1;
                 }
@@ -605,12 +668,11 @@ fn project_details(loaded: &Loaded, at: usize) -> Details {
     if let Some(folder) = folder {
         details.properties.push(("Project folder", folder.into()));
     }
-    let newest = sessions.iter().filter_map(|s| s.last_activity()).max();
     details.properties.extend([
         ("Sessions", (sessions.len() - subagents).to_string()),
         ("Subagents", subagents.to_string()),
-        ("Size (estimated)", size_text(project.size())),
-        ("Last activity (UTC)", date_text(newest)),
+        ("Size (file lengths)", size_text(project.size())),
+        ("Last activity (UTC)", date_text(last_activity(project))),
     ]);
     data_sections(loaded, &sessions, &mut details);
 
@@ -667,7 +729,7 @@ fn session_details(loaded: &Loaded, n: usize) -> Details {
             session.created.clone().unwrap_or("unknown".into()),
         ),
         ("Last activity (UTC)", date_text(session.last_activity())),
-        ("Own files (estimated)", size_text(session.size())),
+        ("Size (file lengths)", size_text(session.size())),
         ("With subagents", size_text(node.size)),
     ]);
     if !session.blocked.is_empty() {

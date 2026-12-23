@@ -181,7 +181,7 @@ On 2026-12-22 the page said:
 
 Anthropic's data usage page, checked on 2026-12-23, names one Delete for the sessions that you ran on your computer with your claude.ai account, and no way to pick single ones.
 
-If you delete nothing, Anthropic keeps the copies of Free, Pro, Max and Ultra accounts for 30 days, or 5 years when model improvement is on. Transcripts sent with /feedback are kept for 5 years.
+If you delete nothing, Anthropic keeps the copies of Free, Pro, Max and Ultra accounts for 30 days, or 5 years when model improvement is on. Transcripts sent with /feedback are kept for 5 years. There are exceptions.
 
 Not confirmed: what you see after pressing Delete, and which accounts have this option. The button was not pressed.
 

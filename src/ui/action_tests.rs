@@ -160,6 +160,53 @@ fn only_the_confirmed_plan_runs_and_enter_does_not_confirm() {
 }
 
 #[test]
+fn the_plan_holds_the_selected_sessions_after_sorting() {
+    let lab = Lab::codex(&[A, B, C]);
+    for (id, spaces) in [(A, 3000), (B, 2000), (C, 1000)] {
+        let path = lab.fixture.rollout(id);
+        let text = fs::read_to_string(&path).unwrap();
+        write(&path, &format!("{text}{}\n", " ".repeat(spaces)));
+    }
+    let (mut harness, _go) = window(&lab);
+    click(&mut harness, "Expand gone");
+    let check = |harness: &mut Harness<App>, id: &str| {
+        let label = format!("Select Unnamed session, {id}");
+        harness.get_by_label_contains(&label).click();
+        harness.run_steps(3);
+    };
+    let order = |harness: &Harness<App>| {
+        let mut ids = [A, B, C];
+        ids.sort_by_key(|id| {
+            let label = format!("Details of Unnamed session, {id}");
+            harness.get_by_label_contains(&label).rect().top() as i32
+        });
+        ids
+    };
+    let sort = |harness: &mut Harness<App>, choice: &str| {
+        click(harness, "Sort");
+        click(harness, choice);
+    };
+    sort(&mut harness, "Largest");
+    assert_eq!(order(&harness), [A, B, C]);
+    check(&mut harness, A);
+    sort(&mut harness, "Smallest");
+    assert_eq!(order(&harness), [C, B, A]);
+    assert_eq!(harness.state().selection(), [A]);
+    // A click after sorting also takes the session that the row shows.
+    check(&mut harness, C);
+    sort(&mut harness, "Largest");
+    assert_eq!(harness.state().selection(), [A, C]);
+
+    click(&mut harness, "Delete selected");
+    wait_for(&mut harness, "Program");
+    assert!(shows(&harness, "Permanently delete 2 sessions"));
+    for (id, planned) in [(A, true), (B, false), (C, true)] {
+        assert_eq!(shows(&harness, id), planned, "{id}");
+    }
+    assert_eq!(lab.log(), [""; 0]);
+}
+
+#[test]
 fn a_large_purge_needs_two_acknowledgements_and_unknown_is_no_success() {
     let lab = purge_lab();
     for number in 10..30 {

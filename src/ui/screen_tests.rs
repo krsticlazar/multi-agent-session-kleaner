@@ -99,6 +99,73 @@ fn subagents_go_with_their_session_and_hidden_selections_are_counted() {
 }
 
 #[test]
+fn sorting_changes_only_the_order() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let session = |id: &str, size, day: Option<u64>| {
+        let mut session = Session::new(id.into());
+        session.files.push(OwnedFile {
+            path: PathBuf::from(id),
+            size,
+            modified: day.map(|day| UNIX_EPOCH + Duration::from_secs(day * 86_400)),
+        });
+        session
+    };
+    let project = |path: &str, sessions| Project {
+        path: Some(PathBuf::from(path)),
+        folder_missing: Some(false),
+        sessions,
+    };
+    let [mut codex, _] = Fixture::new().collect();
+    // a1 is the largest of its project only with its subagent.
+    codex.projects = vec![
+        project(
+            "a",
+            vec![
+                session("a1", 10, Some(5)),
+                session("child", 90, Some(9)),
+                session("a2", 50, None),
+                session("a3", 30, Some(7)),
+            ],
+        ),
+        project("b", vec![session("b1", 500, Some(2))]),
+        project("c", vec![session("c1", 5, None)]),
+    ];
+    codex.links = vec![crate::model::SubagentLink {
+        parent_id: "a1".into(),
+        child_id: "child".into(),
+    }];
+    let loaded = Loaded::new(codex);
+    let mut tab = Tab {
+        selected: set(&["a2", "b1"]),
+        open: loaded.data.projects.iter().map(open_key).collect(),
+        ..Tab::default()
+    };
+    tab.open.insert("a1".into());
+    let mut order = |sort| {
+        tab.sort = sort;
+        tab.arrange(&loaded);
+        assert_eq!(tab.selected, set(&["a2", "b1"]), "{sort:?}");
+        assert_eq!(tab.hidden, 0, "{sort:?}");
+        assert!(!tab.filter.is_on(), "{sort:?}");
+        let rows = tab.rows.iter().map(|row| match row {
+            Row::Project { project, .. } => ["a", "b", "c"][*project],
+            Row::Session { node, .. } => loaded.session(*node).id.as_str(),
+        });
+        rows.collect::<Vec<_>>().join(" ")
+    };
+    // The subagent stays below a1, and unknown dates (a2, c1) are last both ways.
+    for (sort, expected) in [
+        (Sort::Path, "a a3 a1 child a2 b b1 c c1"),
+        (Sort::Largest, "b b1 a a1 child a2 a3 c c1"),
+        (Sort::Smallest, "c c1 a a3 a2 a1 child b b1"),
+        (Sort::Newest, "a a3 a1 child a2 b b1 c c1"),
+        (Sort::Oldest, "b b1 a a1 child a3 a2 c c1"),
+    ] {
+        assert_eq!(order(sort), expected, "{sort:?}");
+    }
+}
+
+#[test]
 fn selection_stays_with_its_provider_and_survives_refresh() {
     let fixture = fixture();
     let mut harness = harness(app(fixture.collect()), 960.0);
@@ -211,6 +278,7 @@ fn both_widths_fit_with_zero_one_and_both_providers() {
                 "Information",
                 "Delete on server",
                 "Refresh",
+                "Sort",
                 "Select all",
                 "Deselect all",
             ] {
