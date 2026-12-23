@@ -1,0 +1,471 @@
+//! The Information and "Delete on server" pages. Both show parts of the README, which is embedded,
+//! so there is no second text that could differ from it.
+
+use std::collections::HashSet;
+
+use eframe::egui::{self, FontId, RichText, Stroke, Ui, vec2};
+
+use super::{fonts, screen::problem, theme, widgets};
+
+const README: &str = include_str!("../../README.md");
+const SERVER: &str = "Delete on server";
+/// Longer lines are hard to read.
+const TEXT_WIDTH: f32 = 620.0;
+
+#[derive(Debug, PartialEq)]
+enum Span {
+    Text(String),
+    Code(String),
+    Link { text: String, url: String },
+}
+
+#[derive(Debug, PartialEq)]
+enum Block {
+    Heading(String),
+    /// The first cell of a table row. The others follow as items.
+    Row(String),
+    Text(Vec<Span>),
+    Item(Vec<Span>),
+    Quote(String),
+    /// A step to tick off.
+    Check(String),
+}
+
+struct Section {
+    title: String,
+    blocks: Vec<Block>,
+}
+
+/// Reads the Markdown that the README uses, one section for each `##`.
+// shortcut: a paragraph or an item must be one line, and there is no bold text or code block; add
+// them when the README needs them.
+fn parse(text: &str) -> Vec<Section> {
+    let mut sections = vec![Section {
+        title: "About MASKL".into(),
+        blocks: Vec::new(),
+    }];
+    let mut header: Option<Vec<&str>> = None;
+    for line in text.lines() {
+        if let Some(title) = line.strip_prefix("## ") {
+            sections.push(Section {
+                title: title.into(),
+                blocks: Vec::new(),
+            });
+            continue;
+        }
+        let blocks = &mut sections.last_mut().expect("the first section").blocks;
+        if let Some(row) = line.strip_prefix("| ") {
+            let cells: Vec<_> = row
+                .trim_end_matches('|')
+                .split('|')
+                .map(str::trim)
+                .collect();
+            match &header {
+                None => header = Some(cells),
+                Some(_) if cells[0].starts_with("---") => {}
+                // A table does not fit in a narrow window.
+                Some(header) => {
+                    blocks.push(Block::Row(cells[0].into()));
+                    let named = header.iter().zip(&cells).skip(1);
+                    blocks.extend(
+                        named.map(|(name, cell)| Block::Item(spans(&format!("{name}: {cell}")))),
+                    );
+                }
+            }
+            continue;
+        }
+        header = None;
+        if let Some(title) = line.strip_prefix("### ") {
+            blocks.push(Block::Heading(title.into()));
+        } else if let Some(step) = line.strip_prefix("- [ ] ") {
+            blocks.push(Block::Check(step.into()));
+        } else if let Some(item) = line.strip_prefix("- ") {
+            blocks.push(Block::Item(spans(item)));
+        } else if let Some(quote) = line.strip_prefix("> ") {
+            blocks.push(Block::Quote(quote.into()));
+        } else if !line.is_empty() && !line.starts_with("# ") {
+            blocks.push(Block::Text(spans(line)));
+        }
+    }
+    sections
+}
+
+fn spans(mut text: &str) -> Vec<Span> {
+    let mut spans = Vec::new();
+    while let Some(at) = text.find(['`', '[']) {
+        let (before, rest) = text.split_at(at);
+        let found = if let Some(rest) = rest.strip_prefix('`') {
+            rest.split_once('`')
+                .map(|(code, rest)| (Span::Code(code.into()), rest))
+        } else {
+            rest[1..].split_once("](").and_then(|(label, rest)| {
+                let (url, rest) = rest.split_once(')')?;
+                let (text, url) = (label.into(), url.into());
+                Some((Span::Link { text, url }, rest))
+            })
+        };
+        let Some((span, rest)) = found else { break };
+        if !before.is_empty() {
+            spans.push(Span::Text(before.into()));
+        }
+        spans.push(span);
+        text = rest;
+    }
+    if !text.is_empty() {
+        spans.push(Span::Text(text.into()));
+    }
+    spans
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Information,
+    Server,
+}
+
+pub struct Help {
+    sections: Vec<Section>,
+    /// Shown instead of the main screen.
+    page: Option<Page>,
+    /// The section that the Information page shows.
+    section: usize,
+    /// Whether the server guide shows Claude Code.
+    claude: bool,
+    /// The steps that are ticked off, by their text.
+    ticked: HashSet<String>,
+    /// A link that the browser did not open.
+    failed: Option<String>,
+}
+
+impl Help {
+    pub fn new() -> Self {
+        Self {
+            sections: parse(README),
+            page: None,
+            section: 0,
+            claude: false,
+            ticked: HashSet::new(),
+            failed: None,
+        }
+    }
+
+    pub fn open_information(&mut self) {
+        self.page = Some(Page::Information);
+    }
+
+    pub fn open_server(&mut self, claude: bool) {
+        self.page = Some(Page::Server);
+        self.claude = claude;
+    }
+
+    /// Fills the window if a page is open, else `false`. `open` gets a link that the user clicked.
+    // Not a second window of the system: eframe shows only the first one to screen readers.
+    pub fn show(&mut self, ui: &mut Ui, frame: egui::Frame, open: &dyn Fn(&str) -> bool) -> bool {
+        let Some(page) = self.page else { return false };
+        let mut leave = ui.input(|input| input.key_pressed(egui::Key::Escape));
+        egui::Panel::top("help-top").frame(frame).show(ui, |ui| {
+            egui::Sides::new().shrink_left().show(
+                ui,
+                |ui| match page {
+                    Page::Information => {
+                        let title = RichText::new("Information");
+                        ui.label(title.font(fonts::semibold(theme::TITLE)));
+                    }
+                    Page::Server => {
+                        let title = RichText::new(SERVER);
+                        ui.label(title.font(fonts::semibold(theme::TITLE)));
+                        ui.selectable_value(&mut self.claude, false, "Codex");
+                        ui.selectable_value(&mut self.claude, true, "Claude Code");
+                    }
+                },
+                |ui| leave |= widgets::button(ui, None, "Back to sessions").clicked(),
+            );
+        });
+        let blocks: Vec<&Block> = match page {
+            Page::Information => {
+                egui::Panel::left("help-sections")
+                    .frame(frame)
+                    .exact_size(190.0)
+                    .resizable(false)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            for (at, section) in self.sections.iter().enumerate() {
+                                ui.selectable_value(&mut self.section, at, &section.title);
+                            }
+                        });
+                    });
+                self.sections[self.section].blocks.iter().collect()
+            }
+            Page::Server => server_blocks(&self.sections, self.claude),
+        };
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            if let Some(url) = &self.failed {
+                let text = format!("The browser did not open. The address is {url}");
+                problem(ui, theme::INTERRUPTED, &text);
+            }
+            let area = egui::ScrollArea::vertical()
+                .id_salt((page == Page::Server, self.section, self.claude))
+                .auto_shrink(false);
+            area.show(ui, |ui| {
+                widgets::scroll_keys(ui);
+                ui.set_max_width(TEXT_WIDTH.min(ui.available_width() - theme::S3));
+                ui.spacing_mut().item_spacing.y = theme::S2;
+                // Else the first line of a paragraph is as high as a button.
+                ui.spacing_mut().interact_size.y = 18.0;
+                if page == Page::Information {
+                    let title = RichText::new(&self.sections[self.section].title);
+                    ui.label(title.font(fonts::semibold(theme::TITLE)));
+                }
+                for block in blocks {
+                    if let Some(url) = show_block(ui, block, &mut self.ticked) {
+                        self.failed = (!open(url)).then(|| url.to_owned());
+                    }
+                }
+            });
+        });
+        if leave {
+            self.page = None;
+            self.failed = None;
+            ui.ctx().request_repaint();
+        }
+        true
+    }
+}
+
+/// The introduction of the README's section and the part for one provider.
+fn server_blocks(sections: &[Section], claude: bool) -> Vec<&Block> {
+    let wanted = if claude { "Anthropic:" } else { "OpenAI:" };
+    let mut shown = true;
+    let section = sections.iter().filter(|section| section.title == SERVER);
+    section
+        .flat_map(|section| &section.blocks)
+        .filter(|block| {
+            if let Block::Heading(title) = block {
+                shown = title.starts_with(wanted);
+            }
+            shown
+        })
+        .collect()
+}
+
+/// The address of a link that was clicked.
+fn show_block<'a>(ui: &mut Ui, block: &'a Block, ticked: &mut HashSet<String>) -> Option<&'a str> {
+    match block {
+        Block::Heading(text) => widgets::section_heading(ui, None, text),
+        Block::Row(text) => {
+            ui.label(RichText::new(text).font(fonts::semibold(theme::BODY)));
+        }
+        Block::Text(spans) => return show_spans(ui, spans),
+        Block::Item(spans) => {
+            return ui
+                .horizontal_top(|ui| {
+                    ui.label("•");
+                    show_spans(ui, spans)
+                })
+                .inner;
+        }
+        Block::Quote(text) => {
+            ui.indent(text, |ui| {
+                ui.add(egui::Label::new(RichText::new(text).color(theme::TEXT_SECONDARY)).wrap());
+            });
+        }
+        Block::Check(text) => {
+            let mut done = ticked.contains(text);
+            ui.scope(|ui| {
+                // The theme's outline is too faint for a box this small.
+                ui.visuals_mut().widgets.inactive.bg_stroke =
+                    Stroke::new(1.0, theme::TEXT_TERTIARY);
+                if ui.checkbox(&mut done, text).changed() && !ticked.remove(text) {
+                    ticked.insert(text.clone());
+                }
+            });
+        }
+    }
+    None
+}
+
+fn show_spans<'a>(ui: &mut Ui, spans: &'a [Span]) -> Option<&'a str> {
+    let mut clicked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, theme::S1);
+        for span in spans {
+            match span {
+                Span::Text(text) => {
+                    ui.label(text);
+                }
+                Span::Code(text) => {
+                    ui.label(
+                        RichText::new(text)
+                            .font(FontId::monospace(theme::MONO))
+                            .code(),
+                    );
+                }
+                Span::Link { text, url } => {
+                    if ui.link(text).on_hover_text(url).clicked() {
+                        clicked = Some(url.as_str());
+                    }
+                }
+            }
+        }
+    });
+    clicked
+}
+
+/// Opens a web page in the user's browser. Windows gets the address itself, not a command line, and
+/// anything but `https` is refused, so that this can never start a program.
+#[cfg(windows)]
+pub fn open_in_browser(url: &str) -> bool {
+    use std::ptr::null;
+    use windows_sys::{
+        Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+        w,
+    };
+    if !url.starts_with("https://") {
+        return false;
+    }
+    let wide: Vec<u16> = url.encode_utf16().chain([0]).collect();
+    // SAFETY: both strings end with a zero and live until the call returns.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            w!("open"),
+            wide.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // Up to 32 is an error.
+    result as isize > 32
+}
+
+#[cfg(not(windows))]
+pub fn open_in_browser(_: &str) -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(blocks: &[&Block]) -> String {
+        format!("{blocks:?}")
+    }
+
+    #[test]
+    fn the_readme_has_every_required_section_in_a_form_the_app_can_show() {
+        let sections = parse(README);
+        let of = |title: &str| {
+            let section = sections.iter().find(|section| section.title == title);
+            let section = section.unwrap_or_else(|| panic!("no section {title:?}"));
+            assert!(!section.blocks.is_empty(), "{title} is empty");
+            section
+        };
+        for title in [
+            "About MASKL",
+            "What MASKL deletes",
+            "Actions",
+            "Codex",
+            "Claude Code",
+            SERVER,
+            "Tested versions",
+            "Limits",
+            "Privacy and network use",
+            "Updates",
+        ] {
+            of(title);
+        }
+        for (title, parts) in [
+            (
+                "Codex",
+                &[
+                    "Where the data is",
+                    "What a delete removes",
+                    "Subagents and side chats",
+                    "Project memory",
+                    "What stays",
+                    "What is blocked",
+                    "Official documentation",
+                ][..],
+            ),
+            (
+                "Claude Code",
+                &[
+                    "Where the data is",
+                    "What deleting a session removes",
+                    "What a purge removes",
+                    "Subagents",
+                    "Project memory",
+                    "What stays after deleting a session",
+                    "What stays after a purge",
+                    "What is blocked",
+                    "Official documentation",
+                ],
+            ),
+        ] {
+            for part in parts {
+                let heading = Block::Heading((*part).into());
+                assert!(of(title).blocks.contains(&heading), "{title}: no {part:?}");
+            }
+        }
+        let actions = of("Actions").blocks.iter();
+        assert_eq!(
+            actions.filter(|b| matches!(b, Block::Row(_))).count(),
+            5,
+            "one row for each action"
+        );
+
+        // Markdown that `parse` does not know would show its signs.
+        assert!(!README.contains("**") && !README.contains("```"));
+        let lines: Vec<_> = README.lines().collect();
+        for pair in lines.windows(2) {
+            let plain = |line: &str| line.starts_with(char::is_alphanumeric);
+            assert!(!plain(pair[1]) || pair[0].is_empty(), "{:?}", pair[1]);
+        }
+        let blocks = sections.iter().flat_map(|section| &section.blocks);
+        for block in blocks {
+            if let Block::Text(spans) | Block::Item(spans) = block {
+                for span in spans {
+                    match span {
+                        Span::Text(text) => assert!(!text.contains(['`', '[', ']']), "{text}"),
+                        Span::Link { url, .. } => assert!(url.starts_with("https://"), "{url}"),
+                        Span::Code(_) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_readme_names_the_tested_versions() {
+        use crate::plan::{TESTED_CLAUDE, TESTED_CODEX};
+        for (name, [oldest, newest]) in [("Codex", TESTED_CODEX), ("Claude Code", TESTED_CLAUDE)] {
+            let row = format!("| {name} | {oldest} | {newest} |");
+            assert!(README.contains(&row), "{row}");
+        }
+    }
+
+    #[test]
+    fn the_server_guide_has_one_provider_and_no_command() {
+        let sections = parse(README);
+        for (claude, own, other) in [
+            (false, "help.openai.com", "claude.ai"),
+            (true, "claude.ai/settings", "help.openai.com"),
+        ] {
+            let blocks = server_blocks(&sections, claude);
+            let shown = text(&blocks);
+            assert!(shown.contains(own) && !shown.contains(other), "{shown}");
+            assert!(shown.contains("first") && shown.contains("Not confirmed"));
+            assert!(!shown.contains("Code(\""), "{shown}");
+            let steps = blocks.iter().filter(|b| matches!(b, Block::Check(_)));
+            assert!(steps.count() >= 4);
+        }
+    }
+
+    #[test]
+    fn only_https_reaches_windows() {
+        for url in ["", "calc.exe", "file:///C:/Windows", "http://example.com"] {
+            assert!(!open_in_browser(url), "{url}");
+        }
+    }
+}

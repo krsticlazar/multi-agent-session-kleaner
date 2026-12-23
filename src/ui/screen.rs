@@ -23,7 +23,9 @@ use eframe::egui::{
 #[cfg(windows)]
 use super::action::{Action, Event, Request};
 use super::{
-    fonts, icons, theme,
+    fonts,
+    help::{self, Help},
+    icons, theme,
     view::{
         Chosen, Details, Filter, Loaded, Row, SIZE_CHOICES, Status, Tab, count_text, date_text,
         details, one_line, open_key, path_text, project_key, project_name, session_name, size_text,
@@ -58,6 +60,8 @@ type Find = dyn Fn(Provider, &Path) -> io::Result<run::Program> + Send + Sync;
 pub struct World {
     pub env: Box<Lookup>,
     pub processes: fn() -> Processes,
+    /// Opens a link that the user clicked. `false` if that failed.
+    pub open: Box<dyn Fn(&str) -> bool + Send + Sync>,
     #[cfg(windows)]
     pub find: Box<Find>,
     /// See `execute::Access`.
@@ -70,6 +74,7 @@ impl World {
         Self {
             env: Box::new(|name| std::env::var_os(name)),
             processes: Processes::read,
+            open: Box::new(help::open_in_browser),
             #[cfg(windows)]
             find: Box::new(run::find),
             #[cfg(windows)]
@@ -93,6 +98,7 @@ pub struct App {
     failed: bool,
     chosen: Option<Chosen>,
     details: Option<Details>,
+    help: Help,
 }
 
 pub fn name(provider: Provider) -> &'static str {
@@ -123,6 +129,7 @@ impl App {
             failed: false,
             chosen: None,
             details: None,
+            help: Help::new(),
         }
     }
 
@@ -258,7 +265,7 @@ impl App {
     fn header(&mut self, ui: &mut Ui, details_only: bool) {
         self.selectors(ui);
         ui.add_space(theme::S1);
-        let mut refresh = false;
+        let (mut refresh, mut information, mut server) = (false, false, false);
         egui::Sides::new().shrink_left().show(
             ui,
             |ui| {
@@ -273,10 +280,19 @@ impl App {
                 ui.add_enabled_ui(self.scan.is_none(), |ui| {
                     refresh = widgets::button(ui, Some(icons::REFRESH), "Refresh").clicked();
                 });
+                server = widgets::button(ui, None, "Delete on server (guide)").clicked();
+                let icon = Some(icons::FILE_TEXT);
+                information = widgets::button(ui, icon, "Information").clicked();
             },
         );
         if refresh {
             self.refresh(ui.ctx());
+        }
+        if information {
+            self.help.open_information();
+        }
+        if server {
+            self.help.open_server(self.current == 1);
         }
         if self.failed {
             problem(
@@ -637,6 +653,9 @@ impl App {
             }
             return;
         }
+        if self.help.show(ui, frame, &*self.world.open) {
+            return;
+        }
         let split = ui.available_width() >= SPLIT_WIDTH;
         let details_only = !split && self.details.is_some();
         egui::Panel::top("header")
@@ -920,7 +939,7 @@ fn totals(ui: &mut Ui, loaded: &Loaded) {
 }
 
 /// An icon and text, so that it is not confused with a destructive action.
-fn problem(ui: &mut Ui, color: Color32, text: &str) {
+pub fn problem(ui: &mut Ui, color: Color32, text: &str) {
     ui.horizontal(|ui| {
         widgets::icon(ui, icons::ALERT, theme::BODY, color);
         ui.add(egui::Label::new(egui::RichText::new(text).color(color)).wrap());

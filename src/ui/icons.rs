@@ -15,6 +15,7 @@ pub const REFRESH: &str = "\u{e145}"; // refresh-cw
 pub const CLOCK: &str = "\u{e087}"; // clock
 pub const ACTIVITY: &str = "\u{e038}"; // activity
 pub const ALERT: &str = "\u{e193}"; // triangle-alert
+pub const FILE_TEXT: &str = "\u{e0cc}"; // file-text
 pub const INBOX: &str = "\u{e0f7}"; // inbox
 pub const LIST_CHECKS: &str = "\u{e1d0}"; // list-checks
 pub const FILTER_X: &str = "\u{e3b5}"; // filter-x
@@ -40,6 +41,7 @@ mod tests {
             CLOCK,
             ACTIVITY,
             ALERT,
+            FILE_TEXT,
             INBOX,
             LIST_CHECKS,
             FILTER_X,

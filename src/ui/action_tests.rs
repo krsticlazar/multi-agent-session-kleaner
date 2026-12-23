@@ -32,6 +32,7 @@ fn window<'a>(lab: &Lab) -> (Harness<'a, App>, Sender<()>) {
     let world = World {
         env: Box::new(lab.fixture.env()),
         processes: none,
+        open: Box::new(|url| panic!("{url} was opened")),
         find: Box::new(move |_, _| {
             let mut wait = wait.lock().unwrap();
             if std::mem::replace(&mut wait.0, true) {

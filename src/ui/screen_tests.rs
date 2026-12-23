@@ -16,6 +16,7 @@ fn nowhere() -> World {
     World {
         env: Box::new(|_| None),
         processes: crate::proc::tests::none,
+        open: Box::new(|url| panic!("{url} was opened")),
         #[cfg(windows)]
         find: Box::new(|_, _| Err(std::io::ErrorKind::NotFound.into())),
         #[cfg(windows)]
@@ -204,7 +205,13 @@ fn both_widths_fit_with_zero_one_and_both_providers() {
             }
             let mut harness = harness(app(data), width);
             harness.run();
-            for label in ["Refresh", "Select all", "Deselect all"] {
+            for label in [
+                "Information",
+                "Delete on server (guide)",
+                "Refresh",
+                "Select all",
+                "Deselect all",
+            ] {
                 let right = harness.get_by_label(label).rect().right();
                 assert!(right <= width, "{label} at {width}: {right}");
             }
@@ -385,4 +392,61 @@ fn sizes_and_dates_are_readable() {
         Some("2026-12-13 09:30")
     );
     assert_eq!(crate::model::record_time("tell me a secret"), None);
+}
+
+#[test]
+fn information_and_server_guide_open_links_only_on_a_click_and_lead_back() {
+    use std::sync::{Arc, Mutex};
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let log = opened.clone();
+    let mut world = nowhere();
+    world.open = Box::new(move |url| {
+        log.lock().unwrap().push(url.to_owned());
+        false
+    });
+    let mut app = App::new(false, world);
+    app.show(Fixture::new().collect().map(Loaded::new));
+    let mut harness = harness(app, 960.0);
+    harness.run();
+
+    harness.get_by_label("Information").click();
+    harness.run();
+    for title in ["What MASKL deletes", "Tested versions", "Updates", "Limits"] {
+        // In the list on the left, and above the text once it is chosen.
+        assert_eq!(harness.get_all_by_label(title).count(), 1, "{title}");
+        harness.get_by_label(title).click();
+        harness.run();
+        assert_eq!(harness.get_all_by_label(title).count(), 2, "{title}");
+    }
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert!(harness.query_by_label("Tested versions").is_none());
+    harness.get_by_label("Refresh");
+
+    harness.get_by_label("Delete on server (guide)").click();
+    harness.run();
+    let step = "Open Settings, then Archived chats.";
+    harness.get_by_label(step).click();
+    harness.run();
+    use egui_kittest::kittest::NodeT;
+    let box_ = harness.get_by_label(step);
+    assert_eq!(
+        box_.accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+    assert_eq!(*opened.lock().unwrap(), [""; 0]);
+    // The link is below the visible part.
+    harness.key_press(egui::Key::End);
+    harness.run();
+    harness
+        .get_by_label("OpenAI: archive and delete Codex chats")
+        .click();
+    harness.run();
+    let url = "https://help.openai.com/en/articles/20001333-archiving-and-deleting-codex-chats-in-the-chatgpt-app";
+    assert_eq!(*opened.lock().unwrap(), [url]);
+    harness.get_by_label_contains("The browser did not open");
+    harness.get_by_label("Back to sessions").click();
+    harness.run();
+    assert!(harness.query_by_label("Back to sessions").is_none());
+    harness.get_by_label("Refresh");
 }

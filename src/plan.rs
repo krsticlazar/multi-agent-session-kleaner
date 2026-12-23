@@ -20,8 +20,9 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version(pub u32, pub u32, pub u32);
 
-const TESTED_CLAUDE: Version = Version(2, 1, 354);
-const TESTED_CODEX: Version = Version(0, 179, 0);
+/// The oldest and the newest version that MASKL was tested with.
+pub const TESTED_CLAUDE: [Version; 2] = [Version(2, 1, 354), Version(2, 1, 356)];
+pub const TESTED_CODEX: [Version; 2] = [Version(0, 179, 0), Version(0, 179, 0)];
 /// Older versions could purge the data of a project with a similar path.
 pub const SAFE_PURGE: Version = Version(2, 1, 353);
 
@@ -65,7 +66,7 @@ pub enum Request<'a> {
 /// What the user must accept in addition to the plan itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Acknowledgement {
-    /// The provider's program is newer than the version that MASKL was tested with.
+    /// The provider's program is newer than every version that MASKL was tested with.
     NewerVersion,
     /// A purge removes more than sessions: memory, prompts and the project's settings.
     ProjectPurge,
@@ -652,13 +653,13 @@ pub fn plan(
     Plan(plan)
 }
 
-/// `Some` is a warning: the version is newer than the tested one.
+/// `Some` is a warning: the version is newer than the newest tested one.
 fn check_version(
     provider: Provider,
     version: Option<Version>,
     purge: bool,
 ) -> Result<Option<String>, String> {
-    let (name, tested) = match provider {
+    let (name, [oldest, newest]) = match provider {
         Provider::Claude => ("Claude Code", TESTED_CLAUDE),
         Provider::Codex => ("Codex", TESTED_CODEX),
     };
@@ -673,13 +674,15 @@ fn check_version(
             "{name} {version} can purge the data of a project with a similar path; update it first"
         ));
     }
-    if version < tested {
+    if version < oldest {
         return Err(format!(
-            "{name} {version} is older than {tested}, the version that MASKL was tested with"
+            "{name} {version} is older than {oldest}, the oldest version that MASKL was tested with"
         ));
     }
-    Ok((version > tested).then(|| {
-        format!("{name} {version} is newer than {tested}, the version that MASKL was tested with")
+    Ok((version > newest).then(|| {
+        format!(
+            "{name} {version} is newer than {newest}, the newest version that MASKL was tested with"
+        )
     }))
 }
 
@@ -1494,7 +1497,7 @@ pub mod tests {
             Provider::Claude => TESTED_CLAUDE,
             Provider::Codex => TESTED_CODEX,
         };
-        plan(data, Some(version), &request, &check_paths)
+        plan(data, Some(version[1]), &request, &check_paths)
     }
 
     fn commands(plan: &Plan) -> Vec<Vec<String>> {
@@ -1535,9 +1538,9 @@ pub mod tests {
         let parse = Version::parse;
         assert_eq!(
             parse(Claude, "2.1.354 (Claude Code)\r\n"),
-            Some(TESTED_CLAUDE)
+            Some(TESTED_CLAUDE[0])
         );
-        assert_eq!(parse(Codex, "codex-cli 0.179.0\n"), Some(TESTED_CODEX));
+        assert_eq!(parse(Codex, "codex-cli 0.179.0\n"), Some(TESTED_CODEX[0]));
         for unknown in [
             "",
             "0.179.0",
@@ -1554,9 +1557,19 @@ pub mod tests {
         fixture.claude("my app", A);
         let selected = ids(&[A]);
         let [codex, claude] = &fixture.collect();
-        for (data, old, new) in [
-            (codex, Version(0, 178, 9), Version(0, 180, 0)),
-            (claude, Version(2, 1, 353), Version(3, 0, 0)),
+        for (data, old, tested_versions, new) in [
+            (
+                codex,
+                Version(0, 178, 9),
+                vec![Version(0, 179, 0)],
+                Version(0, 179, 1),
+            ),
+            (
+                claude,
+                Version(2, 1, 353),
+                vec![Version(2, 1, 354), Version(2, 1, 355), Version(2, 1, 356)],
+                Version(2, 1, 357),
+            ),
         ] {
             let with = |version| plan(data, version, &Request::Delete(&selected), &check_paths);
             assert_blocked(&with(None), A, "unknown");
@@ -1567,11 +1580,11 @@ pub mod tests {
             assert!(newer.confirm(&[]).is_none());
             let confirmed = newer.confirm(&[Acknowledgement::NewerVersion]).unwrap();
             assert_eq!(confirmed.operations.len(), 1);
-            assert!(
-                tested(data, Request::Delete(&selected))
-                    .confirm(&[])
-                    .is_some()
-            );
+            for version in tested_versions {
+                let plan = with(Some(version));
+                assert_eq!(plan.warnings, [""; 0], "{version}");
+                assert!(plan.confirm(&[]).is_some(), "{version}");
+            }
             assert!(tested(data, Request::Delete(&[])).confirm(&[]).is_none());
         }
     }
@@ -2008,7 +2021,7 @@ pub mod tests {
             change(&mut data, A, |session| session.files.push(file.clone()));
             // The path alone is enough, without the check of the disk.
             let request = Request::Delete(&selected);
-            let plan = plan(&data, Some(TESTED_CLAUDE), &request, &|_, _| Ok(()));
+            let plan = plan(&data, Some(TESTED_CLAUDE[1]), &request, &|_, _| Ok(()));
             assert_blocked(&plan, A, "not in a known place");
             change(&mut data, A, |session| drop(session.files.pop()));
         }
@@ -2076,7 +2089,7 @@ pub mod tests {
             plan(data, Some(version), &request, &check_paths)
         };
         let good = fixture.dry_run(" and memory/", &[], "");
-        let plan = purge(&data, TESTED_CLAUDE, &good);
+        let plan = purge(&data, TESTED_CLAUDE[1], &good);
         assert_eq!(plan.blocked, []);
         assert_eq!(commands(&plan), [ids(&["claude", "purge", path, "--yes"])]);
         let operation = &plan.operations[0];
@@ -2104,7 +2117,7 @@ pub mod tests {
 
         let shown = |name: &str| fixture.home(name).display().to_string();
         let blocked = |text: &str, reason: &str| {
-            let plan = purge(&data, TESTED_CLAUDE, text);
+            let plan = purge(&data, TESTED_CLAUDE[1], text);
             assert!(plan.operations.is_empty(), "{reason}");
             assert_blocked(&plan, path, reason);
         };
@@ -2144,12 +2157,12 @@ pub mod tests {
         for id in [A.to_string(), B.into(), format!("{A}/a1")] {
             let [_, mut data] = fixture.collect();
             change(&mut data, &id, |session| session.state = RunState::Unknown);
-            assert_blocked(&purge(&data, TESTED_CLAUDE, &good), path, "not certain");
+            assert_blocked(&purge(&data, TESTED_CLAUDE[1], &good), path, "not certain");
         }
         // Something in the project's folder that MASKL cannot explain.
         write(&fixture.home("projects/p/notes.txt"), "x");
         let [_, data] = fixture.collect();
-        assert_blocked(&purge(&data, TESTED_CLAUDE, &good), path, "not known");
+        assert_blocked(&purge(&data, TESTED_CLAUDE[1], &good), path, "not known");
     }
 
     #[test]
