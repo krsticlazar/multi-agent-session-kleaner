@@ -17,7 +17,7 @@ use eframe::egui::{
 
 use super::{
     fonts, icons,
-    screen::{World, name},
+    screen::{World, name, problem},
     theme,
     view::{count_text, kept_text, path_text, session_name, size_text},
     widgets,
@@ -126,6 +126,8 @@ pub struct Action {
     lines: Lines,
     /// The user closed the window during the run.
     closing: bool,
+    /// Why the confirmed plan did not start.
+    refused: Option<String>,
 }
 
 impl Action {
@@ -144,6 +146,7 @@ impl Action {
             stage: Stage::Planning(receiver),
             lines: Lines::default(),
             closing: false,
+            refused: None,
         };
         forget_focus(ctx);
         let (world, ctx) = (world.clone(), ctx.clone());
@@ -253,11 +256,20 @@ impl Action {
         let Some(plan) = preview.plan.confirm(&accepted) else {
             return;
         };
+        // An update closes the windows of this exe, so it must not run at the same time.
+        let lock = match (self.world.lock)() {
+            Ok(lock) => lock,
+            Err(reason) => {
+                self.refused = Some(reason);
+                return;
+            }
+        };
         let (sender, steps) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let (world, provider) = (self.world.clone(), self.provider);
         let (thread_stop, thread_ctx) = (stop.clone(), ctx.clone());
         thread::spawn(move || {
+            let _lock = lock;
             let access = Access {
                 env: &*world.env,
                 processes: &world.processes,
@@ -444,6 +456,9 @@ impl Action {
                 (false, false)
             }
             Stage::Confirm(_, accepts) => {
+                if let Some(reason) = &self.refused {
+                    problem(ui, theme::WAITING, reason);
+                }
                 for accept in accepts.iter_mut() {
                     ui.scope(|ui| {
                         // The theme's outline is too faint for a box this small.

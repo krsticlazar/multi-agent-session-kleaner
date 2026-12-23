@@ -18,6 +18,8 @@ mod proc;
 mod run;
 mod store;
 mod ui;
+#[cfg(windows)]
+mod update;
 
 use eframe::egui;
 
@@ -28,10 +30,21 @@ fn main() -> eframe::Result {
     if std::env::args_os().skip(1).any(|arg| arg == "--plan") {
         std::process::exit(preview::run(std::env::args_os().skip(1)).is_err().into());
     }
+    // The restart after an update.
+    let updated = std::env::args_os().skip(1).any(|arg| arg == "--updated");
+    #[cfg(windows)]
+    if let Err(message) = update::windows::startup(updated) {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Info)
+            .set_title("MASKL")
+            .set_description(message)
+            .show();
+        return Ok(());
+    }
     // Mica needs an alpha surface; some OpenGL drivers cannot make one, so retry opaque once.
-    let mut result = run(cfg!(windows));
+    let mut result = run(cfg!(windows), updated);
     if cfg!(windows) && result.is_err() {
-        result = run(false);
+        result = run(false, updated);
     }
     if let Err(error) = &result {
         rfd::MessageDialog::new()
@@ -45,7 +58,7 @@ fn main() -> eframe::Result {
     result
 }
 
-fn run(transparent: bool) -> eframe::Result {
+fn run(transparent: bool, updated: bool) -> eframe::Result {
     eframe::run_native(
         "MASKL",
         eframe::NativeOptions {
@@ -65,7 +78,12 @@ fn run(transparent: bool) -> eframe::Result {
             #[cfg(not(windows))]
             let glass = false;
             ui::theme::apply(&cc.egui_ctx);
-            Ok(Box::new(ui::screen::App::start(glass, &cc.egui_ctx)))
+            #[cfg(windows)]
+            if updated {
+                update::windows::confirm_started();
+            }
+            let app = ui::screen::App::start(glass, &cc.egui_ctx, updated);
+            Ok(Box::new(app))
         }),
     )
 }

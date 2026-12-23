@@ -21,6 +21,8 @@ fn nowhere() -> World {
         find: Box::new(|_, _| Err(std::io::ErrorKind::NotFound.into())),
         #[cfg(windows)]
         folder: PathBuf::new(),
+        #[cfg(windows)]
+        lock: Box::new(|| unreachable!()),
     }
 }
 

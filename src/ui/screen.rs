@@ -21,7 +21,10 @@ use eframe::egui::{
 };
 
 #[cfg(windows)]
-use super::action::{Action, Event, Request};
+use super::{
+    action::{Action, Event, Request},
+    update::Updater,
+};
 use super::{
     fonts,
     help::{self, Help},
@@ -33,12 +36,15 @@ use super::{
     },
     widgets,
 };
-#[cfg(windows)]
-use crate::run;
 use crate::{
     inventory::{self, Cache},
     model::{Provider, RootState, RunState},
     proc::Processes,
+};
+#[cfg(windows)]
+use crate::{
+    run,
+    update::{self, windows::Lock},
 };
 
 /// Narrower than this, the details replace the list.
@@ -67,6 +73,9 @@ pub struct World {
     /// See `execute::Access`.
     #[cfg(windows)]
     pub folder: PathBuf,
+    /// Held while something is archived or deleted.
+    #[cfg(windows)]
+    pub lock: Box<dyn Fn() -> Result<Lock, String> + Send + Sync>,
 }
 
 impl World {
@@ -79,6 +88,8 @@ impl World {
             find: Box::new(run::find),
             #[cfg(windows)]
             folder: run::neutral_folder(),
+            #[cfg(windows)]
+            lock: Box::new(update::lock_job),
         }
     }
 }
@@ -99,6 +110,8 @@ pub struct App {
     chosen: Option<Chosen>,
     details: Option<Details>,
     help: Help,
+    #[cfg(windows)]
+    updater: Updater,
 }
 
 pub fn name(provider: Provider) -> &'static str {
@@ -109,8 +122,15 @@ pub fn name(provider: Provider) -> &'static str {
 }
 
 impl App {
-    pub fn start(glass: bool, ctx: &egui::Context) -> Self {
+    /// `updated`: this is the restart after an update, so there is nothing to look for.
+    pub fn start(glass: bool, ctx: &egui::Context, updated: bool) -> Self {
         let mut app = Self::new(glass, World::real());
+        #[cfg(windows)]
+        if !updated {
+            app.updater.check(ctx);
+        }
+        #[cfg(not(windows))]
+        let _ = updated;
         app.refresh(ctx);
         app
     }
@@ -130,6 +150,8 @@ impl App {
             chosen: None,
             details: None,
             help: Help::new(),
+            #[cfg(windows)]
+            updater: Updater::default(),
         }
     }
 
@@ -154,6 +176,8 @@ impl App {
     /// Takes what the threads have finished. It also runs while the window is hidden.
     fn tick(&mut self, ctx: &egui::Context) {
         self.receive();
+        #[cfg(windows)]
+        self.updater.tick(ctx);
         #[cfg(windows)]
         match self.action.as_mut().and_then(|action| action.tick(ctx)) {
             Some(Event::Planned(cache)) => self.cache = cache,
@@ -283,6 +307,8 @@ impl App {
                 server = widgets::button(ui, None, "Delete on server (guide)").clicked();
                 let icon = Some(icons::FILE_TEXT);
                 information = widgets::button(ui, icon, "Information").clicked();
+                #[cfg(windows)]
+                self.updater.indicator(ui);
             },
         );
         if refresh {
@@ -678,6 +704,8 @@ impl App {
                 self.list(ui);
             }
         });
+        #[cfg(windows)]
+        self.updater.dialog(ui.ctx(), &*self.world.open);
     }
 }
 

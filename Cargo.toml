@@ -29,6 +29,11 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globali
 
 [target.'cfg(windows)'.dependencies]
 window-vibrancy = "0.8"
+# The updater: checks the signature (minisign, Ed25519) and the SHA-256 of a download. HTTPS comes
+# from Windows itself.
+minisign-verify = "0.3"
+sha2 = "0.11"
+ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

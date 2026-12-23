@@ -21,6 +21,7 @@ use crate::{
         tests::{A, B, C, ids, write},
     },
     proc::tests::none,
+    update::windows::{lock_job, lock_update},
 };
 
 /// The window on the lab's fake programs and data. After the plan, each lookup of the program waits
@@ -45,6 +46,10 @@ fn window<'a>(lab: &Lab) -> (Harness<'a, App>, Sender<()>) {
             })
         }),
         folder: lab.fixture.path("bin"),
+        lock: {
+            let exe = lab.fixture.path("maskl.exe");
+            Box::new(move || lock_job(&exe))
+        },
     };
     let mut app = App::new(false, world);
     app.current = usize::from(lab.version.get().0 == 2);
@@ -198,6 +203,39 @@ fn a_large_purge_needs_two_acknowledgements_and_unknown_is_no_success() {
     assert!(shows(&harness, "Result unknown: "));
     assert!(shows(&harness, "the result cannot be checked"));
     assert!(shows(&harness, "Left: the prompts and the settings entry"));
+}
+
+#[test]
+fn a_deletion_and_an_update_block_each_other() {
+    let lab = Lab::codex(&[A]);
+    lab.deletes(A, &[A], &[A]);
+    let exe = lab.fixture.path("maskl.exe");
+    let (mut harness, go) = window(&lab);
+    select_and(&mut harness, "Delete selected");
+    let confirm = "Permanently delete 1 session";
+
+    let update = lock_update(&exe).unwrap();
+    click_confirm(&mut harness, confirm);
+    harness.run_steps(3);
+    assert!(shows(
+        &harness,
+        "MASKL is being updated, so nothing was started."
+    ));
+    assert!(shows(&harness, "Cancel"));
+    drop(update);
+
+    click_confirm(&mut harness, confirm);
+    wait_for(&mut harness, "Working on item 1 of 1");
+    assert!(lock_update(&exe).is_err());
+    go.send(()).unwrap();
+    wait_for(&mut harness, "Everything was done");
+    assert_eq!(lab.log(), [A], "the refused start ran nothing");
+    // The thread ends just after its last message.
+    let start = Instant::now();
+    while lock_update(&exe).is_err() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]

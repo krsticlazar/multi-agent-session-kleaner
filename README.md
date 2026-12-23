@@ -215,7 +215,7 @@ The tests ran on Windows 11 with the real programs, disposable sessions and a lo
 
 ## Privacy and network use
 
-- MASKL makes no network requests. It has no account, telemetry or upload, and lists and deletes sessions offline.
+- The update check is the only network use that MASKL starts itself. The section "Updates" says what it sends. MASKL has no account, telemetry or upload, and lists, archives and deletes sessions offline.
 - A link in this guide opens in your browser, and only when you click it.
 - To list sessions, MASKL reads their files on this computer. It shows names, paths, dates and sizes, not conversations. A session name can be the text of your first prompt.
 - It keeps no log and no copy of deleted data. Results are gone when you close it.
@@ -223,7 +223,16 @@ The tests ran on Windows 11 with the real programs, disposable sessions and a lo
 
 ## Updates
 
-This version does not check for updates. Planned, not built yet: a check for new releases on GitHub, which will be the only network request that MASKL makes itself. This guide will describe it when it exists.
+MASKL asks GitHub once at each start whether there is a newer release. There is no setting to turn this off. Without a connection, or if anything goes wrong, MASKL says nothing and works as usual. It does not ask again until the next start.
+
+- The check is one request to `api.github.com`. It sends the name and version of MASKL, such as `maskl/0.1.0`. As with every connection, GitHub sees your IP address. Nothing about you, your sessions or your projects is sent.
+- If there is a newer release, "Update available" appears next to Information. Nothing is downloaded until you press "Update & restart".
+- An update downloads three files from the release on `github.com`, which sends the download on to GitHub's file servers: the program, a list of checksums and its signature.
+- MASKL installs the program only if the signature is from the key of MASKL's maker and the checksum is right. The public key is part of MASKL.
+- Then MASKL closes its other windows of the same file, puts the new version in its place and starts it. If the new version does not start, the old one comes back.
+- An update does not start while any window of the same file archives, deletes or purges. While an update runs, no window starts such an action.
+- MASKL must be in a folder that you can write to. Otherwise download the new version by hand.
+- If the computer stops at the wrong moment of an update, the program can be missing or not start. The previous version is then next to it, with `.update-old` at the end of its name. Remove that ending.
 
 ## Command line
 

@@ -9,7 +9,6 @@ pub const CHEVRON_RIGHT: &str = "\u{e06f}"; // chevron-right
 pub const TRASH: &str = "\u{e18e}"; // trash-2
 pub const COPY: &str = "\u{e09e}"; // copy
 pub const CHECK: &str = "\u{e06c}"; // check
-#[allow(dead_code)] // For the update notice, which comes later.
 pub const EXTERNAL_LINK: &str = "\u{e0b9}"; // external-link
 pub const REFRESH: &str = "\u{e145}"; // refresh-cw
 pub const CLOCK: &str = "\u{e087}"; // clock
@@ -19,7 +18,6 @@ pub const FILE_TEXT: &str = "\u{e0cc}"; // file-text
 pub const INBOX: &str = "\u{e0f7}"; // inbox
 pub const LIST_CHECKS: &str = "\u{e1d0}"; // list-checks
 pub const FILTER_X: &str = "\u{e3b5}"; // filter-x
-#[allow(dead_code)] // For the update notice, which comes later.
 pub const UPDATE: &str = "\u{e078}"; // circle-arrow-down
 
 #[cfg(test)]
