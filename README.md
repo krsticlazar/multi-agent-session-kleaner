@@ -200,9 +200,9 @@ How long Anthropic keeps data depends on your plan and privacy settings, and the
 | Program | Oldest tested | Newest tested |
 | --- | --- | --- |
 | Codex | 0.179.0 | 0.179.0 |
-| Claude Code | 2.1.355 | 2.1.356 |
+| Claude Code | 2.1.355 | 2.1.357 |
 
-The tests ran on Windows 11 with the real programs, disposable sessions and a local stand-in for the model. The last full run was on 2026-12-23, with Codex 0.179.0 and Claude Code 2.1.356. Claude Code 2.1.355 passed the earlier tests of deletion and purge, not the last full run.
+The tests ran on Windows 11 with the real programs, disposable sessions and a local stand-in for the model. The last full run was on 2026-12-23, with Codex 0.179.0 and Claude Code 2.1.357. Claude Code 2.1.355 passed the earlier tests of deletion and purge, not the last full run.
 
 - A version newer than the newest tested one works only after you accept that it was not tested.
 - An older or unknown version is blocked.

@@ -1,2 +1,4 @@
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+# DEPENDENTLOADFLAG 0x800: Windows takes the DLLs the exe imports from System32 only, not from the
+# folder of the exe (for example Downloads).
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/DEPENDENTLOADFLAG:0x800"]
