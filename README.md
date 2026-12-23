@@ -154,8 +154,8 @@ Do this first, before you delete in MASKL. You delete on the provider's page you
 
 [Open archived chats on chatgpt.com](https://chatgpt.com/settings/archived-chats)
 
-- [ ] Delete the chat on that page, if it is listed. The page may not list Codex chats from this computer.
-- [ ] If it is not listed, open the ChatGPT desktop app on the computer that holds the chat and archive the chat there. Then open Settings, Archived chats and select Delete next to it.
+- [ ] Delete the chat on that page, if it is listed. Delete only that chat, the page can also list other ChatGPT chats. The page may not list Codex chats from this computer.
+- [ ] If it is not listed, open the ChatGPT desktop app on the computer that holds the chat and archive the chat there. Then open Settings, Archived chats and select Delete next to it. If you do not have the app or the chat is not there, OpenAI's article names no other way, and MASKL can delete only the local data.
 - [ ] Quit the app fully and press Refresh in MASKL. Delete what is still listed.
 
 In the app, archiving stops a running chat and removes its scheduled task. Delete also takes attached side chats. Delete all can take every archived local chat on that computer. After a delete in MASKL you may no longer find the chat in the app.
@@ -179,7 +179,11 @@ On 2026-12-22 the page said:
 
 > Permanently delete Anthropic's server-side copies of your Claude Code sessions. Sessions stored locally on your computer aren't affected. Cloud sessions are managed separately.
 
-Not confirmed: whether you can choose single sessions after pressing Delete, and which accounts have this option. The button was not pressed. How long Anthropic keeps data depends on your plan and privacy settings, and there are exceptions.
+Anthropic's data usage page, checked on 2026-12-23, names one Delete for the sessions that you ran on your computer with your claude.ai account, and no way to pick single ones.
+
+If you delete nothing, Anthropic keeps the copies of Free, Pro, Max and Ultra accounts for 30 days, or 5 years when model improvement is on. Transcripts sent with /feedback are kept for 5 years.
+
+Not confirmed: what you see after pressing Delete, and which accounts have this option. The button was not pressed.
 
 - [Anthropic: Claude Code data and retention](https://code.claude.com/docs/en/data-usage)
 - [Anthropic: how long data is stored](https://privacy.claude.com/en/articles/10023548-how-long-do-you-store-my-data)
