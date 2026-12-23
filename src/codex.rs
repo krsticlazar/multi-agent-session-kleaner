@@ -107,6 +107,11 @@ fn string_setting(config: &str, key: &str) -> Result<Option<String>, &'static st
         if line.starts_with('#') {
             continue;
         }
+        // Not a setting, and the name of a project folder can contain the key.
+        if line.starts_with('[') {
+            top_level = false;
+            continue;
+        }
         if line.contains(key) {
             if found.is_some() || !top_level {
                 return Err(UNCLEAR);
@@ -117,8 +122,8 @@ fn string_setting(config: &str, key: &str) -> Result<Option<String>, &'static st
                 .and_then(|value| string_value(value.trim_start()));
             found = Some(value.ok_or(UNCLEAR)?);
         }
-        // After a table header or a multi-line string, a matching line may mean something else.
-        if line.starts_with('[') || line.contains("\"\"\"") || line.contains("'''") {
+        // After a multi-line string, a matching line may mean something else.
+        if line.contains("\"\"\"") || line.contains("'''") {
             top_level = false;
         }
     }
@@ -1018,6 +1023,10 @@ mod tests {
             Ok(Some("C:\\d b\\#1".into()))
         );
         assert_eq!(read("sqlite_home = 'C:\\new'"), Ok(Some("C:\\new".into())));
+        assert_eq!(
+            string_setting("[projects.'d:\\blog_dir']\n", "log_dir"),
+            Ok(None)
+        );
         for config in [
             "sqlite_home = \"C:\\new\"",
             "sqlite_home = '''C:\\a'''",
