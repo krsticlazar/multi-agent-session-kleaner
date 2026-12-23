@@ -607,4 +607,21 @@ mod tests {
         assert!(!found_other.unwrap().contains(&child.id()));
         assert!(upper.unwrap().contains(&child.id()));
     }
+
+    #[test]
+    fn a_new_version_that_does_not_start_is_rolled_back() {
+        let dir = Dir::new("rollback");
+        let exe = dir.file("maskl.exe", "old");
+        let staging = staging_path(&exe);
+        let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap();
+        // Exits at once without the start line.
+        fs::copy(system.join("System32").join("where.exe"), &staging).unwrap();
+        let error = apply(&exe, &staging, &|_| {}).unwrap_err();
+        assert!(
+            error.contains("did not start, so MASKL kept version"),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "old");
+        assert!(!staging.exists() && !old_path(&exe).exists());
+    }
 }
