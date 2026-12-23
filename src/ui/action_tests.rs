@@ -246,6 +246,82 @@ fn nothing_is_planned_while_either_provider_is_read() {
 }
 
 #[test]
+fn the_bottom_bar_purges_one_whole_project_and_says_why_it_cannot() {
+    const PURGE: &str = "Purge project data and memory";
+    const SELECT: &str = "To purge, select all sessions of one project.";
+    for size in [egui::vec2(680.0, 400.0), egui::vec2(960.0, 680.0)] {
+        let lab = purge_lab();
+        let other = "eeeeeeee-0000-4000-8000-000000000001";
+        // Its own data folder: `Fixture::claude` would share the one of "my app".
+        let row = serde_json::json!(
+            {"type": "user", "sessionId": other, "cwd": lab.fixture.path("other")}
+        );
+        let file = lab.fixture.home(&format!("projects/q/{other}.jsonl"));
+        write(&file, &format!("{row}\n"));
+        let (mut harness, go) = window(&lab);
+        drop(go);
+        harness.set_size(size);
+        harness.run_steps(3);
+        let disabled = |harness: &Harness<App>| {
+            let button = harness.get_by_label(PURGE);
+            let rect = button.rect();
+            assert!(rect.right() <= size.x && rect.bottom() <= size.y, "{rect}");
+            button.accesskit_node().is_disabled()
+        };
+        let why = |harness: &Harness<App>| {
+            assert!(disabled(harness));
+            let rect = harness.get_by_label(SELECT).rect();
+            assert!(rect.right() <= size.x && rect.bottom() <= size.y, "{rect}");
+        };
+        let tick = |harness: &mut Harness<App>, label: &str| {
+            harness.get_by_label_contains(label).click();
+            harness.run_steps(3);
+        };
+        why(&harness);
+        // Two projects.
+        click(&mut harness, "Select all");
+        why(&harness);
+        click(&mut harness, "Deselect all");
+        // A part of a project.
+        click(&mut harness, "Expand my app");
+        tick(&mut harness, &format!("Select Unnamed session, {A}"));
+        why(&harness);
+        click(&mut harness, "Deselect all");
+        // All that the filter shows is not all of the project.
+        let filter = |harness: &mut Harness<App>, text: &str| {
+            let app = harness.state_mut();
+            app.tabs[1].filter.text = text.into();
+            app.tabs[1].arrange(app.loaded[1].as_ref().unwrap());
+            harness.run_steps(3);
+        };
+        filter(&mut harness, A);
+        click(&mut harness, "Select all shown");
+        assert_eq!(harness.state().selection(), [A]);
+        why(&harness);
+        click(&mut harness, "Deselect all");
+        filter(&mut harness, "");
+
+        tick(&mut harness, "Select my app");
+        assert!(!disabled(&harness));
+        assert!(!shows(&harness, SELECT));
+        assert!(shows(&harness, "keeps project memory. Purge deletes it."));
+        click(&mut harness, PURGE);
+        // The plan draws only the visible lines.
+        harness.set_size(egui::vec2(size.x, 6000.0));
+        wait_for(&mut harness, "Program");
+        assert!(shows(&harness, "Purge Claude Code data of my app"));
+        let path = lab.fixture.path("my app").display().to_string();
+        assert!(shows(&harness, &path), "{path}");
+        assert!(lab.log().iter().all(|line| line.ends_with("--dry-run")));
+    }
+
+    let lab = Lab::codex(&[A]);
+    let (mut harness, _go) = window(&lab);
+    click(&mut harness, "Select all");
+    assert!(!shows(&harness, "Purge") && !shows(&harness, SELECT));
+}
+
+#[test]
 fn a_large_purge_needs_two_acknowledgements_and_unknown_is_no_success() {
     let lab = purge_lab();
     for number in 10..30 {
@@ -256,7 +332,7 @@ fn a_large_purge_needs_two_acknowledgements_and_unknown_is_no_success() {
     drop(go);
     harness.get_by_label_contains("Details of my app").click();
     harness.run_steps(3);
-    click(&mut harness, "Purge project data and memory");
+    click_confirm(&mut harness, "Purge project data and memory");
     wait_for(&mut harness, "Program");
     let memory = harness.query_all_by_label_contains("Project memory is DELETED.");
     assert_eq!(memory.count(), 1);
@@ -321,7 +397,6 @@ fn deleting_the_sessions_and_purging_cannot_be_confused() {
             for (label, below) in [
                 (DELETE, KEPT),
                 (KEPT, PURGE),
-                (PURGE, "Project path"),
                 (DELETED, "Project path"),
                 ("Project path", "Delete selected"),
             ] {
@@ -333,7 +408,11 @@ fn deleting_the_sessions_and_purging_cannot_be_confused() {
                 };
                 ends(harness, label, below);
             }
-            click(harness, button);
+            // The bottom bar has a purge button too; the one of the details comes last.
+            let last = harness.get_all_by_label(PURGE).last().unwrap().rect();
+            let path = harness.get_by_label("Copy project path").rect();
+            assert!(last.bottom() <= path.top(), "{last} {path}");
+            click_confirm(harness, button);
             wait_for(harness, "Cancel");
             wait_for(harness, "(estimated)");
         };

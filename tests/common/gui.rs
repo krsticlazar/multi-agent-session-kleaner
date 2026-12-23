@@ -87,7 +87,8 @@ pub fn operate(
         press(window, |label| {
             label.starts_with("Details of ") && label.contains(&row)
         });
-        click(window, "Purge project data and memory");
+        // The bottom bar has a button with the same name; the one of the details comes last.
+        click_confirm(window, "Purge project data and memory");
         let name = project.file_name().unwrap().to_str().unwrap();
         format!("Purge Claude Code data of {name}")
     } else {

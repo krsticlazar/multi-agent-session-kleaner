@@ -1,5 +1,11 @@
 //! The main screen. It shows inventories and keeps the selection; it changes no data itself.
 
+#[cfg(windows)]
+use std::{
+    collections::BTreeSet,
+    io,
+    path::{Path, PathBuf},
+};
 use std::{
     ffi::OsString,
     sync::{
@@ -7,11 +13,6 @@ use std::{
         mpsc::{Receiver, TryRecvError, channel},
     },
     thread,
-};
-#[cfg(windows)]
-use std::{
-    io,
-    path::{Path, PathBuf},
 };
 
 use eframe::egui::{
@@ -427,15 +428,33 @@ impl App {
     #[cfg(windows)]
     fn selection_actions(&mut self, ui: &mut Ui) {
         let mut request: Option<fn(Vec<String>) -> Request> = None;
-        let ready = !self.scanning() && !self.tabs[self.current].selected.is_empty();
-        ui.horizontal_wrapped(|ui| {
+        let scanning = self.scanning();
+        let ready = !scanning && !self.tabs[self.current].selected.is_empty();
+        let purge = (self.current == 1).then(|| self.purge_target());
+        let mut purged = None;
+        let actions = |ui: &mut Ui| {
             ui.add_enabled_ui(ready, |ui| {
                 if widgets::danger_button(ui, Some(icons::TRASH), "Delete selected").clicked() {
                     request = Some(Request::Delete);
                 }
             });
             // Claude Code has no command to archive a session.
-            if self.current == 1 {
+            if let Some(target) = &purge {
+                ui.add_enabled_ui(!scanning && target.is_ok(), |ui| {
+                    let label = "Purge project data and memory";
+                    if widgets::danger_button(ui, Some(icons::ALERT), label).clicked() {
+                        purged = target.as_ref().ok().cloned();
+                    }
+                });
+                let text = match target {
+                    Err(reason) => reason,
+                    Ok(_) if !scanning => {
+                        "\"Delete selected\" keeps project memory. Purge deletes it."
+                    }
+                    Ok(_) => return,
+                };
+                // Wraps beside the buttons, so that a low window keeps room for the list.
+                ui.add(egui::Label::new(egui::RichText::new(text).small()).wrap());
                 return;
             }
             let more = widgets::button(ui, Some(icons::CHEVRON_DOWN), "More");
@@ -450,10 +469,41 @@ impl App {
                     }
                 });
             });
-        });
+        };
+        // A wrapping row would give the text beside the purge button a third row.
+        if purge.is_some() {
+            ui.horizontal(actions);
+        } else {
+            ui.horizontal_wrapped(actions);
+        }
         if let Some(request) = request {
             self.request(request(self.selection()), ui.ctx());
         }
+        if let Some(path) = purged {
+            self.request(Request::Purge(path), ui.ctx());
+        }
+    }
+
+    /// The project that the bottom bar can purge: all of its sessions are ticked and nothing
+    /// else is. Or why there is none.
+    #[cfg(windows)]
+    fn purge_target(&self) -> Result<PathBuf, &'static str> {
+        const SELECT: &str = "To purge, select all sessions of one project.";
+        let loaded = self.loaded[self.current].as_ref().ok_or(SELECT)?;
+        let selected = &self.tabs[self.current].selected;
+        let first = selected.first().and_then(|id| loaded.node(id));
+        let project = loaded.nodes[first.ok_or(SELECT)?].project;
+        let path = loaded.data.projects[project].path.clone().ok_or(
+            "To purge, select all sessions of one project. This project's folder is not known.",
+        )?;
+        // Not `matching`: what a filter hides is purged too.
+        let all: BTreeSet<&str> = loaded.roots[project]
+            .iter()
+            .filter(|&&node| !loaded.nodes[node].subagent)
+            .map(|&node| loaded.session(node).id.as_str())
+            .collect();
+        let exact = all.into_iter().eq(selected.iter().map(String::as_str));
+        exact.then_some(path).ok_or(SELECT)
     }
 
     /// For the project in the details.
@@ -481,6 +531,7 @@ impl App {
             }
             if !claude {
                 ui.label("Codex may keep memories that it made from them.");
+                ui.label("Codex has no command to purge a project, so there is no purge button.");
                 return;
             }
             ui.label("Project memory is KEPT.");
