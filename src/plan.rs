@@ -824,9 +824,17 @@ fn session_operation(
             }
             let command = |member: &Member| {
                 let arguments: &[&str] = match action {
-                    Action::Delete => &["codex", "--no-daemon", "delete", "--force"],
-                    Action::Archive => &["codex", "--no-daemon", "archive"],
-                    Action::Unarchive => &["codex", "--no-daemon", "unarchive"],
+                    Action::Delete => &[
+                        "codex",
+                        "--disable=plugins",
+                        "--no-daemon",
+                        "delete",
+                        "--force",
+                    ],
+                    Action::Archive => &["codex", "--disable=plugins", "--no-daemon", "archive"],
+                    Action::Unarchive => {
+                        &["codex", "--disable=plugins", "--no-daemon", "unarchive"]
+                    }
                 };
                 let mut command: Vec<_> = arguments.iter().map(|a| a.to_string()).collect();
                 command.push(member.session.id.clone());
@@ -1580,7 +1588,16 @@ pub mod tests {
 
         let both = ids(&[A, B, A]);
         let plan = tested(&data, Request::Delete(&both));
-        let delete = |id| ids(&["codex", "--no-daemon", "delete", "--force", id]);
+        let delete = |id| {
+            ids(&[
+                "codex",
+                "--disable=plugins",
+                "--no-daemon",
+                "delete",
+                "--force",
+                id,
+            ])
+        };
         assert_eq!(commands(&plan), [delete(A), delete(B)]);
         assert_eq!(plan.blocked, []);
         let sessions = data.projects[0].sessions.iter().filter(|s| s.id != C);
@@ -1600,14 +1617,26 @@ pub mod tests {
         let plan = tested(&data, Request::Archive(&both));
         assert_eq!(
             commands(&plan),
-            [ids(&["codex", "--no-daemon", "archive", A])]
+            [ids(&[
+                "codex",
+                "--disable=plugins",
+                "--no-daemon",
+                "archive",
+                A
+            ])]
         );
         assert_eq!(plan.reclaimed(), 0);
         assert_blocked(&plan, B, "already archived");
         let plan = tested(&data, Request::Unarchive(&both));
         assert_eq!(
             commands(&plan),
-            [ids(&["codex", "--no-daemon", "unarchive", B])]
+            [ids(&[
+                "codex",
+                "--disable=plugins",
+                "--no-daemon",
+                "unarchive",
+                B
+            ])]
         );
         assert_blocked(&plan, A, "not archived");
 

@@ -181,6 +181,9 @@ fn start(
     let mut child = Command::new(program)
         .args(args)
         .current_dir(folder)
+        // Else `claude purge` sends telemetry, and Claude Code can replace itself while it runs.
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("DISABLE_AUTOUPDATER", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -383,6 +386,7 @@ fn main() {
             print!("{}", args[1..].join("|"));
             eprint!("{}", env::current_dir().unwrap().display());
         }
+        "variables" => print!("{:?}", args[1..].iter().map(env::var).collect::<Vec<_>>()),
         "fail" => std::process::exit(3),
         "huge" => {
             for _ in 0..1000 {
@@ -438,6 +442,13 @@ fn main() {
         assert_eq!(output.stdout, b"a b|\"&calc\\");
         assert_eq!(Path::new(&*String::from_utf8_lossy(&output.stderr)), folder);
         assert!(!output.truncated);
+
+        let offline = [
+            "variables",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+            "DISABLE_AUTOUPDATER",
+        ];
+        assert_eq!(go(&offline, 20).stdout, br#"[Ok("1"), Ok("1")]"#);
 
         assert!(matches!(go(&["fail"], 20).outcome, Outcome::Exited(3)));
 

@@ -2,7 +2,7 @@
 
 A Windows desktop utility for managing local Codex and Claude Code sessions.
 
-MASKL is in development and does not delete anything yet.
+MASKL is in development. It can permanently delete sessions.
 
 ## Build
 

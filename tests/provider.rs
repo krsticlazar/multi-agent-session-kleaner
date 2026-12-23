@@ -582,6 +582,8 @@ fn claude_env(url: &str) -> Vec<(&str, &str)> {
         ("DISABLE_TELEMETRY", "1"),
         ("DISABLE_AUTOUPDATER", "1"),
         ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+        // Not covered by the line above.
+        ("CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL", "1"),
         ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
     ]
 }
@@ -630,6 +632,10 @@ cli_auth_credentials_store = "file"
 
 [analytics]
 enabled = false
+
+# Else Codex fetches its plugin marketplace at startup and leaves files of that in its home.
+[features]
+plugins = false
 
 [model_providers.mock]
 name = "Disposable mock"

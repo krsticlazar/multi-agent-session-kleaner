@@ -217,11 +217,11 @@ fn no_flag_can_do_more_than_plan() {
     for (arguments, expected) in [
         (
             ["codex", "delete", A],
-            format!("codex --no-daemon delete --force {A}"),
+            format!("codex --disable=plugins --no-daemon delete --force {A}"),
         ),
         (
             ["codex", "archive", A],
-            format!("codex --no-daemon archive {A}"),
+            format!("codex --disable=plugins --no-daemon archive {A}"),
         ),
         (["codex", "unarchive", A], "it is not archived".into()),
         (

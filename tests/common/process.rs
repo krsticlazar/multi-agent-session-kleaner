@@ -147,7 +147,7 @@ fn program(name: &str, dirs: &[PathBuf], forbidden: &[&Path]) -> io::Result<Path
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
-        "program not found on PATH",
+        format!("{name} not found on PATH"),
     ))
 }
 
@@ -358,6 +358,7 @@ fn prepare(
             "DISABLE_AUTOUPDATER",
             "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+            "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL",
             "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING",
             GIT_BASH,
         ]

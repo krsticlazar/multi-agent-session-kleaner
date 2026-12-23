@@ -323,7 +323,7 @@ impl Executor<'_> {
         match &operation.method {
             Method::DeleteFiles => self.delete_files(operation),
             Method::Run(commands) => {
-                let delete = |command: &Vec<String>| command.get(2).is_some_and(|c| c == "delete");
+                let delete = |command: &Vec<String>| command.get(3).is_some_and(|c| c == "delete");
                 if commands.iter().all(delete) {
                     self.delete_with_codex(operation, commands)
                 } else if let (Some(archived), [command]) =
@@ -594,7 +594,7 @@ fn archives(method: &Method) -> Option<bool> {
     let Method::Run(commands) = method else {
         return None;
     };
-    match commands.first()?.get(2)?.as_str() {
+    match commands.first()?.get(3)?.as_str() {
         "archive" => Some(true),
         "unarchive" => Some(false),
         _ => None,
@@ -1238,11 +1238,11 @@ fn main() {
             self.execute(&self.plan(Request::Delete(&ids(sessions))))
         }
 
-        /// The arguments of every start, without `--no-daemon delete --force`.
+        /// The arguments of every start, without `--disable=plugins --no-daemon delete --force`.
         pub fn log(&self) -> Vec<String> {
             let log = fs::read_to_string(self.fixture.path("bin/log")).unwrap_or_default();
             let lines = log.lines().map(|line| {
-                let id = line.strip_prefix("--no-daemon delete --force ");
+                let id = line.strip_prefix("--disable=plugins --no-daemon delete --force ");
                 id.unwrap_or(line).to_owned()
             });
             lines.collect()
@@ -1693,7 +1693,8 @@ fn main() {
         assert_eq!(fs::read(lab.fixture.rollout(A)).unwrap(), content);
         assert_eq!(
             lab.log(),
-            ["archive", "unarchive"].map(|command| format!("--no-daemon {command} {A}"))
+            ["archive", "unarchive"]
+                .map(|command| format!("--disable=plugins --no-daemon {command} {A}"))
         );
     }
 
