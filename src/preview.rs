@@ -16,7 +16,7 @@ use std::{
 };
 
 const USAGE: &str = "\
-MASKL prints a plan and changes nothing. Usage:
+MASKL prints a plan; it archives and deletes nothing. Usage:
   maskl --plan claude delete SESSION-ID...
   maskl --plan claude delete-project FOLDER
   maskl --plan codex delete|archive|unarchive SESSION-ID...
@@ -86,7 +86,7 @@ fn describe(plan: &Plan) -> String {
         out.push('\n');
     };
     line(
-        "MASKL plan. Nothing was changed. Sizes are estimates: file lengths, not space on disk."
+        "MASKL plan. Nothing was archived or deleted. Sizes are estimates: file lengths, not space on disk."
             .into(),
     );
     for note in &plan.notes {

@@ -2,7 +2,7 @@
 
 MASKL is a Windows desktop app that lists the session data that Codex and Claude Code keep on your computer. It archives Codex sessions and permanently deletes the sessions of both that you select and confirm.
 
-MASKL is in development and has no release yet. This guide was checked on 2026-12-23.
+Download MASKL only from the [Releases page of this repository](https://github.com/krsticlazar/multi-agent-session-kleaner/releases). This guide was checked on 2026-12-23.
 
 ## What MASKL deletes
 
@@ -21,7 +21,7 @@ Some traces stay after every deletion. The sections "Codex" and "Claude Code" li
 
 ## Actions
 
-Every action first shows a plan with the sessions, files, commands and known leftovers. Nothing changes before you confirm it. Afterwards MASKL reads the storage again and reports each item, so a partial result is not shown as success.
+Every action first shows a plan with the sessions, files, commands and known leftovers. Nothing is archived or deleted before you confirm it. Afterwards MASKL reads the storage again and reports each item, so a partial result is not shown as success.
 
 | Action | Codex | Claude Code |
 | --- | --- | --- |
@@ -238,7 +238,7 @@ MASKL asks GitHub once at each start whether there is a newer release. There is 
 
 ## Command line
 
-These print text and change nothing. No command line option can delete.
+These print text. No command line option can delete. `--dump` changes nothing. `--plan` also runs `codex --version` or `claude --version`, and these programs may write files of their own: Codex can write small helper files to `tmp\arg0-windows` in its folder.
 
 - `maskl --dump` lists the sessions without their names.
 - `maskl --plan claude delete SESSION-ID` shows what a deletion would do. Run `maskl --plan` to see the other forms.

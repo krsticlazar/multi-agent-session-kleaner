@@ -237,7 +237,10 @@ fn no_flag_can_do_more_than_plan() {
         (["claude", "delete", "--all"], "blocked: --all: ".into()),
     ] {
         let (success, text) = plan(&[&["--plan"][..], &arguments].concat());
-        assert!(success && text.contains("Nothing was changed"), "{text}");
+        assert!(
+            success && text.contains("Nothing was archived or deleted"),
+            "{text}"
+        );
         // The PC that runs this can have a provider open, which only blocks the session.
         let open = text.contains("blocked: ") && text.contains("close");
         let app = text.contains("quit the app");
