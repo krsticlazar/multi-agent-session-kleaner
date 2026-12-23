@@ -78,11 +78,14 @@ fn run(transparent: bool, updated: bool) -> eframe::Result {
             #[cfg(not(windows))]
             let glass = false;
             ui::theme::apply(&cc.egui_ctx);
+            let app = ui::screen::App::start(glass, &cc.egui_ctx, updated);
+            // Only now, because the previous version may go once this one is known to start.
             #[cfg(windows)]
             if updated {
                 update::windows::confirm_started();
+            } else if let Ok(exe) = update::current_exe() {
+                update::windows::clean_up(&exe);
             }
-            let app = ui::screen::App::start(glass, &cc.egui_ctx, updated);
             Ok(Box::new(app))
         }),
     )

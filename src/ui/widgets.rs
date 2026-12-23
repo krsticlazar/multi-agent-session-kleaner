@@ -4,8 +4,8 @@
 use std::{sync::Arc, time::Duration};
 
 use eframe::egui::{
-    self, Align, Color32, Direction, FontId, Galley, Id, Key, Layout, Margin, Painter, Pos2, Rect,
-    Response, RichText, Role, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2,
+    self, Align, Color32, Direction, FontId, Galley, Id, Key, Layout, Margin, Painter, Rect,
+    Response, RichText, Role, Sense, Shape, Stroke, StrokeKind, Ui, WidgetInfo, pos2,
     style::ScrollAnimation, vec2,
 };
 
@@ -106,15 +106,8 @@ enum Kind {
     Ghost,
 }
 
-/// One painted control: `text` is the exact button text, `label` the accessible name.
-fn control(
-    ui: &mut Ui,
-    kind: Kind,
-    icon: Option<&str>,
-    text: &str,
-    label: &str,
-    fixed: Option<Vec2>,
-) -> Response {
+/// One painted control: `text` is the exact button text and the accessible name.
+fn control(ui: &mut Ui, kind: Kind, icon: Option<&str>, text: &str) -> Response {
     let ghost = kind == Kind::Ghost;
     let font = FontId::proportional(if ghost { theme::SMALL } else { theme::BODY });
     let text_galley = (!text.is_empty()).then(|| galley(ui, text, font));
@@ -125,11 +118,11 @@ fn control(
         parts.iter().map(|g| g.size().x).sum::<f32>() + gap * parts.len().saturating_sub(1) as f32;
     let pad = if ghost { theme::S2 } else { theme::S3 };
     let height = if ghost { 24.0 } else { theme::CONTROL_HEIGHT };
-    let size = fixed.unwrap_or(vec2(content + 2.0 * pad, height));
+    let size = vec2(content + 2.0 * pad, height);
 
     let enabled = ui.is_enabled();
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, text));
     if !ui.is_rect_visible(rect) {
         return response;
     }
@@ -199,20 +192,20 @@ fn control(
 }
 
 pub fn button(ui: &mut Ui, icon: Option<&str>, text: &str) -> Response {
-    control(ui, Kind::Secondary, icon, text, text, None)
+    control(ui, Kind::Secondary, icon, text)
 }
 
 pub fn primary_button(ui: &mut Ui, icon: Option<&str>, text: &str) -> Response {
-    control(ui, Kind::Primary, icon, text, text, None)
+    control(ui, Kind::Primary, icon, text)
 }
 
 /// Only for what deletes.
 pub fn danger_button(ui: &mut Ui, icon: Option<&str>, text: &str) -> Response {
-    control(ui, Kind::Danger, icon, text, text, None)
+    control(ui, Kind::Danger, icon, text)
 }
 
 pub fn ghost_button(ui: &mut Ui, icon: Option<&str>, text: &str) -> Response {
-    control(ui, Kind::Ghost, icon, text, text, None)
+    control(ui, Kind::Ghost, icon, text)
 }
 
 /// A glyph beside text that already says it all: screen readers skip it.
@@ -248,33 +241,17 @@ pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str) -> Response {
     response
 }
 
-pub fn paint_lamp(painter: &Painter, center: Pos2, color: Color32) {
-    painter.circle_filled(center, 3.0, color);
-}
-
-pub fn lamp(ui: &mut Ui, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-    paint_lamp(ui.painter(), rect.center(), color);
-}
-
-pub fn stat(ui: &mut Ui, lamp_color: Option<Color32>, value: &str, label: &str) {
+pub fn stat(ui: &mut Ui, value: &str, label: &str) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = theme::S1;
-        if let Some(color) = lamp_color {
-            lamp(ui, color);
-        }
         ui.label(RichText::new(value).monospace().color(theme::TEXT_PRIMARY));
         ui.label(RichText::new(label).color(theme::TEXT_SECONDARY));
     });
 }
 
-pub fn section_heading(ui: &mut Ui, icon: Option<&str>, text: &str) {
+pub fn section_heading(ui: &mut Ui, text: &str) {
     ui.add_space(theme::S2);
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = theme::S2;
-        if let Some(glyph) = icon {
-            self::icon(ui, glyph, ICON_SIZE, theme::TEXT_TERTIARY);
-        }
         ui.label(
             RichText::new(text)
                 .font(fonts::semibold(theme::HEADING))

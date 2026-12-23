@@ -251,7 +251,7 @@ fn server_blocks(sections: &[Section], claude: bool) -> Vec<&Block> {
 /// The address of a link that was clicked.
 fn show_block<'a>(ui: &mut Ui, block: &'a Block, ticked: &mut HashSet<String>) -> Option<&'a str> {
     match block {
-        Block::Heading(text) => widgets::section_heading(ui, None, text),
+        Block::Heading(text) => widgets::section_heading(ui, text),
         Block::Row(text) => {
             ui.label(RichText::new(text).font(fonts::semibold(theme::BODY)));
         }

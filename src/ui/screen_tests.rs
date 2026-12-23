@@ -209,7 +209,7 @@ fn both_widths_fit_with_zero_one_and_both_providers() {
             harness.run();
             for label in [
                 "Information",
-                "Delete on server (guide)",
+                "Server guide",
                 "Refresh",
                 "Select all",
                 "Deselect all",
@@ -260,7 +260,7 @@ fn five_thousand_rows_draw_only_what_is_visible_and_then_rest() {
     let [mut codex, claude] = Fixture::new().collect();
     let sessions = (0..5000)
         .map(|i| {
-            let mut session = Session::new(Provider::Codex, format!("session-{i:05}"));
+            let mut session = Session::new(format!("session-{i:05}"));
             session.files.push(OwnedFile {
                 path: PathBuf::from(format!("{i}")),
                 size: i,
@@ -294,7 +294,7 @@ fn five_thousand_rows_draw_only_what_is_visible_and_then_rest() {
 fn many_sessions() -> App {
     let [mut codex, claude] = Fixture::new().collect();
     let sessions = (0..100)
-        .map(|i| Session::new(Provider::Codex, format!("session-{i:03}")))
+        .map(|i| Session::new(format!("session-{i:03}")))
         .collect();
     codex.projects = vec![Project {
         path: None,
@@ -436,7 +436,7 @@ fn information_and_server_guide_open_links_only_on_a_click_and_lead_back() {
     assert!(harness.query_by_label("Tested versions").is_none());
     harness.get_by_label("Refresh");
 
-    harness.get_by_label("Delete on server (guide)").click();
+    harness.get_by_label("Server guide").click();
     harness.run();
     let step = "Open Settings, then Archived chats.";
     harness.get_by_label(step).click();

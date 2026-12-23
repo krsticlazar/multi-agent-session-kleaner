@@ -2,7 +2,10 @@
 
 use crate::{
     claude, codex,
-    model::{Inventory, Kept, Memory, Project, Provider, Root, RootKind, Session, SubagentLink},
+    model::{
+        Inventory, Kept, Memory, Project, Provider, Root, RootKind, Session, SubagentLink,
+        ready_root,
+    },
     proc::{self, LiveRecord, Processes},
     store::{Env, Memo},
 };
@@ -92,7 +95,7 @@ impl Found {
             Provider::Claude => {
                 let roots = claude::roots(env);
                 let inventory = claude::inventory(env, &roots, &mut cache.claude);
-                let records = home(&roots, RootKind::ClaudeHome).map(proc::live_records);
+                let records = ready_root(&roots, RootKind::ClaudeHome).map(proc::live_records);
                 Self {
                     provider,
                     roots,
@@ -116,7 +119,7 @@ impl Found {
         } = self;
         match provider {
             Provider::Codex => {
-                processes.set_codex_states(home(&roots, RootKind::CodexHome), &mut inventory);
+                processes.set_codex_states(ready_root(&roots, RootKind::CodexHome), &mut inventory);
             }
             Provider::Claude => {
                 processes.set_claude_states(&records, &mut inventory);
@@ -146,11 +149,6 @@ impl Found {
             notes: inventory.notes,
         }
     }
-}
-
-fn home(roots: &[Root], kind: RootKind) -> Option<&Path> {
-    let mut roots = roots.iter().filter(|root| root.kind == kind);
-    roots.find_map(Root::ready)
 }
 
 /// One project for each folder, and the sessions with an unknown project last.
@@ -249,7 +247,7 @@ mod tests {
             .map(|letter| std::path::PathBuf::from(format!("{letter}:\\")))
             .find(|root| !root.exists())
             .expect("an unused drive letter");
-        let mut session = Session::new(Provider::Codex, "session".into());
+        let mut session = Session::new("session".into());
         session.cwd = Some(root.join("project"));
         assert!(!group(vec![session])[0].folder_missing);
     }

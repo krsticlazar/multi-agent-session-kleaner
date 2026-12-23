@@ -1,7 +1,7 @@
 use crate::{
     inventory::key,
     model::{
-        Inventory, Kept, Memory, Origin, OwnedFile, Provider, Root, RootKind, RootState, Session,
+        Inventory, Kept, Memory, Origin, OwnedFile, Root, RootKind, RootState, Session,
         SubagentLink, is_session_id, record_time,
     },
     store::{self, Env, Memo},
@@ -258,7 +258,7 @@ fn scan_project(
             &id,
             None,
         );
-        let mut session = Session::new(Provider::Claude, id.clone());
+        let mut session = Session::new(id.clone());
         session.name = transcript.name;
         session.created = transcript.created;
         session.blocked = transcript.blocked;
@@ -324,7 +324,7 @@ fn take_subagents(reader: &mut Reader, session: &mut Session, folder: &Path) -> 
             let meta = file.path.with_extension("meta.json");
             // Two sessions can have a subagent with the same `agentId`.
             let id = format!("{}/{id}", session.id);
-            let mut child = Session::new(Provider::Claude, id);
+            let mut child = Session::new(id);
             child.name = transcript.name.or_else(|| description(reader.home, &meta));
             // It is listed with its session, even if it worked in another folder.
             child.cwd = session.cwd.clone();
@@ -592,7 +592,7 @@ fn own(session: &mut Session, entry: &Entry, folder: bool) {
 
 /// The same walk and the same checks as for a session's own folder.
 fn memory(entry: Entry) -> Memory {
-    let mut found = Session::new(Provider::Claude, String::new());
+    let mut found = Session::new(String::new());
     own(&mut found, &entry, true);
     found.check_file_times();
     Memory {

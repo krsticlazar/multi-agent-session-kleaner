@@ -347,7 +347,7 @@ fn path_key(path: &Path) -> String {
 }
 
 /// Called first in `main` for a GUI start. Err(message) when an update of this exe is in progress
-/// and this new instance must not start. Otherwise removes leftover update files of this exe.
+/// and this new instance must not start.
 pub fn startup(updated: bool) -> Result<(), String> {
     if updated {
         return Ok(()); // the old process still holds the lock; it is waiting for this start
@@ -358,8 +358,15 @@ pub fn startup(updated: bool) -> Result<(), String> {
     if exists(&exe, UPDATE) {
         return Err("MASKL is being updated. Start it again in a few seconds.".to_owned());
     }
-    remove_leftovers(&exe);
     Ok(())
+}
+
+/// Called once the window exists, in a process started without `--updated`: removes leftover update
+/// files of this exe, unless an update that needs them has started meanwhile.
+pub fn clean_up(exe: &Path) {
+    if !exists(exe, UPDATE) {
+        remove_leftovers(exe);
+    }
 }
 
 /// Removes `<exe>.update-new` and `<exe>.update-old`, one attempt each. True if one is left.
@@ -563,12 +570,16 @@ mod tests {
     }
 
     #[test]
-    fn startup_removes_leftover_files_only() {
+    fn only_leftover_files_are_removed_and_none_during_an_update() {
         let dir = Dir::new("leftover");
         let exe = dir.file("maskl.exe", "keep");
         dir.file("maskl.exe.update-new", "x");
         dir.file("maskl.exe.update-old", "x");
-        assert!(!remove_leftovers(&exe));
+        let update = lock_update(&exe).unwrap();
+        clean_up(&exe);
+        assert!(staging_path(&exe).exists() && old_path(&exe).exists());
+        drop(update);
+        clean_up(&exe);
         assert!(!staging_path(&exe).exists() && !old_path(&exe).exists());
         assert_eq!(fs::read_to_string(&exe).unwrap(), "keep");
     }

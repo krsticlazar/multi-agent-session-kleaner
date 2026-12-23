@@ -55,6 +55,12 @@ impl Root {
     }
 }
 
+/// The folder of the first root of this kind that can be read.
+pub fn ready_root(roots: &[Root], kind: RootKind) -> Option<&Path> {
+    let mut roots = roots.iter().filter(|root| root.kind == kind);
+    roots.find_map(Root::ready)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedFile {
     pub path: PathBuf,
@@ -107,8 +113,6 @@ pub struct Inventory {
 /// A session or a subagent. `SubagentLink` tells them apart.
 #[derive(Debug, Clone)]
 pub struct Session {
-    #[allow(dead_code)] // For the planner.
-    pub provider: Provider,
     /// For a Claude subagent, this is `<session id>/<agentId>`.
     pub id: String,
     pub name: Option<String>,
@@ -128,9 +132,8 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(provider: Provider, id: String) -> Self {
+    pub fn new(id: String) -> Self {
         Session {
-            provider,
             id,
             name: None,
             cwd: None,

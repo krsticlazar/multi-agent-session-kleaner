@@ -4,7 +4,7 @@
 use crate::{
     codex,
     inventory::{self, Cache, ProviderData},
-    model::{Root, RootKind, RootState, Session},
+    model::{Root, RootKind, RootState, Session, ready_root},
     plan::{
         self, ConfirmedPlan, Contents, DryRun, Method, Operation, PlannedFile, PlannedFolder,
         Request, SAFE_PURGE, check_paths, unpacked,
@@ -249,11 +249,6 @@ fn parse_dry_run(output: &run::Output) -> Result<DryRun, String> {
     }
 }
 
-fn ready(roots: &[Root], kind: RootKind) -> Option<&Path> {
-    let mut roots = roots.iter().filter(|root| root.kind == kind);
-    roots.find_map(Root::ready)
-}
-
 /// Whether the storage is where it was when the plan was made. A root can be a link, so its target
 /// counts too.
 fn same_roots(plan: &Contents, data: &ProviderData) -> bool {
@@ -276,7 +271,7 @@ fn same_roots(plan: &Contents, data: &ProviderData) -> bool {
 /// Whether this is exactly what the dry run of Claude Code 2.1.355 answers if it finds nothing of the
 /// project, neither its own files nor entries in the shared ones.
 fn nothing_left(output: &run::Output, project: &Path, roots: &[Root]) -> bool {
-    let Some(home) = ready(roots, RootKind::ClaudeHome) else {
+    let Some(home) = ready_root(roots, RootKind::ClaudeHome) else {
         return false;
     };
     let (project, home) = (project.display(), home.display());
@@ -827,7 +822,7 @@ fn verify_archive(
         } else {
             "sessions"
         };
-        let folder = ready(&data.roots, RootKind::CodexHome)?.join(folder);
+        let folder = ready_root(&data.roots, RootKind::CodexHome)?.join(folder);
         let together = session.files.iter().all(|f| f.path.starts_with(&folder));
         let named = |a: &Path, b: &Path| {
             Path::new(&unpacked(a)).file_name() == Path::new(&unpacked(b)).file_name()
@@ -1043,7 +1038,7 @@ fn verify_codex(
     }
     done.surprise |= torn || denied;
     done.leftovers.extend(leftovers);
-    if let Some(home) = ready(&before.roots, RootKind::CodexHome) {
+    if let Some(home) = ready_root(&before.roots, RootKind::CodexHome) {
         let index = home.join("session_index.jsonl");
         let index = index.display();
         match codex::names(home) {

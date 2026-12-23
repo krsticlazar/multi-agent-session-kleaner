@@ -1,8 +1,8 @@
 use crate::{
     inventory::key,
     model::{
-        Inventory, Kept, Origin, OwnedFile, Provider, Root, RootKind, RootState, Session,
-        SubagentLink, is_session_id, record_time,
+        Inventory, Kept, Origin, OwnedFile, Root, RootKind, RootState, Session, SubagentLink,
+        is_session_id, record_time,
     },
     store::{self, Env, Memo},
 };
@@ -216,7 +216,7 @@ fn add_without_files(found: &mut Found) {
         if !known.insert(thread.id.clone()) {
             continue;
         }
-        let mut session = Session::new(Provider::Codex, thread.id.clone());
+        let mut session = Session::new(thread.id.clone());
         session.cwd = Some(thread.cwd.clone());
         session.archived = thread.archived;
         session.forked_from = thread.attached_to.clone();
@@ -282,7 +282,7 @@ fn read_rollouts(home: &Path, found: &mut Found, headers: &mut Memo<Header>) {
         }
         let session = sessions.entry(id.to_owned()).or_insert_with(|| Session {
             archived: true,
-            ..Session::new(Provider::Codex, id.to_owned())
+            ..Session::new(id.to_owned())
         });
         session.archived &= archived;
         session.files.push(file);

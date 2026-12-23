@@ -309,9 +309,8 @@ pub mod tests {
     }
 
     /// Two sessions, the first with a subagent.
-    fn inventory(provider: Provider) -> Inventory {
+    fn inventory() -> Inventory {
         let session = |id: &str| Session {
-            provider,
             id: id.into(),
             name: None,
             cwd: None,
@@ -345,7 +344,7 @@ pub mod tests {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
         let read = |processes: &Processes| {
-            let mut inventory = inventory(Provider::Codex);
+            let mut inventory = inventory();
             processes.set_codex_states(Some(home), &mut inventory);
             states(&inventory)[..2].to_vec()
         };
@@ -377,7 +376,7 @@ pub mod tests {
         // Something unexpected instead of a lock file.
         fs::create_dir(home.join(LOCKS).join("x.lock")).unwrap();
         assert_eq!(is_locked(home, "x"), None);
-        let mut inventory = inventory(Provider::Codex);
+        let mut inventory = inventory();
         none().set_codex_states(None, &mut inventory);
         assert_eq!(states(&inventory), [Unknown; 3]);
     }
@@ -388,7 +387,7 @@ pub mod tests {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
         let read = |processes: &Processes| {
-            let mut inventory = inventory(Provider::Claude);
+            let mut inventory = inventory();
             processes.set_claude_states(&live_records(home), &mut inventory);
             states(&inventory)
         };

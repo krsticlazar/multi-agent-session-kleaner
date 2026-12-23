@@ -6,7 +6,7 @@ use crate::{
     inventory::{ProviderData, key},
     model::{
         Kept, OwnedFile, Project, Provider, Root, RootKind, RunState, Session, SubagentLink,
-        is_session_id,
+        is_session_id, ready_root,
     },
     store,
 };
@@ -878,13 +878,8 @@ fn session_operation(
     })
 }
 
-fn root(data: &ProviderData, kind: RootKind) -> Option<&Path> {
-    let mut roots = data.roots.iter().filter(|root| root.kind == kind);
-    roots.find_map(|root| root.ready())
-}
-
 fn claude_leftovers(data: &ProviderData, id: &str) -> Vec<String> {
-    let home = root(data, RootKind::ClaudeHome).unwrap_or(Path::new(""));
+    let home = ready_root(&data.roots, RootKind::ClaudeHome).unwrap_or(Path::new(""));
     let mut leftovers = vec![
         format!(
             "{} keeps the full text of prompts typed in this session",
@@ -896,14 +891,14 @@ fn claude_leftovers(data: &ProviderData, id: &str) -> Vec<String> {
         "the Claude desktop app can still list the session, but cannot open it".into(),
         "project files that the session changed stay as they are".into(),
     ];
-    if root(data, RootKind::ClaudeTemp).is_none() {
+    if ready_root(&data.roots, RootKind::ClaudeTemp).is_none() {
         leftovers.push("files in Claude Code's temp folder stay if it used another one".into());
     }
     leftovers
 }
 
 fn codex_leftovers(data: &ProviderData, members: &[Member]) -> Vec<String> {
-    let home = root(data, RootKind::CodexHome).unwrap_or(Path::new(""));
+    let home = ready_root(&data.roots, RootKind::CodexHome).unwrap_or(Path::new(""));
     let mut leftovers = vec![format!(
         "{} keeps the full text of prompts typed in this session",
         home.join("history.jsonl").display()
@@ -1104,7 +1099,7 @@ fn purge(
     if key(&dry_run.project) != key(path) {
         return Err(one("the dry run is for another project".into()));
     }
-    let home = root(data, RootKind::ClaudeHome)
+    let home = ready_root(&data.roots, RootKind::ClaudeHome)
         .ok_or_else(|| one("the Claude home cannot be read".into()))?;
     let (mut files, mut folders) = owned(data, &members).map_err(one)?;
 
@@ -1277,7 +1272,7 @@ fn purge(
         "the Claude desktop app can still list the sessions, but cannot open them".into(),
         "the project's own files stay as they are".into(),
     ]);
-    if root(data, RootKind::ClaudeTemp).is_none() {
+    if ready_root(&data.roots, RootKind::ClaudeTemp).is_none() {
         leftovers.push("files in Claude Code's temp folder stay".into());
     }
     let memory = if memory_goes {

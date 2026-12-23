@@ -304,7 +304,7 @@ impl App {
                 ui.add_enabled_ui(self.scan.is_none(), |ui| {
                     refresh = widgets::button(ui, Some(icons::REFRESH), "Refresh").clicked();
                 });
-                server = widgets::button(ui, None, "Delete on server (guide)").clicked();
+                server = widgets::button(ui, None, "Server guide").clicked();
                 let icon = Some(icons::FILE_TEXT);
                 information = widgets::button(ui, icon, "Information").clicked();
                 #[cfg(windows)]
@@ -386,12 +386,12 @@ impl App {
         if !tab.selected.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 let count = count_text(tab.selected.len(), "session");
-                widgets::stat(ui, None, &count, "selected");
+                widgets::stat(ui, &count, "selected");
                 if more > 0 {
                     let s = if more == 1 { "" } else { "s" };
                     ui.label(format!("+ {more} subagent{s} or side chat{s}"));
                 }
-                widgets::stat(ui, None, &size_text(size), "estimated");
+                widgets::stat(ui, &size_text(size), "estimated");
                 if tab.hidden > 0 {
                     let text = format!("{} selected hidden by the filter", tab.hidden);
                     problem(ui, theme::WAITING, &text);
@@ -650,7 +650,7 @@ impl App {
                     });
                 }
                 for (title, lines) in &details.sections {
-                    widgets::section_heading(ui, None, title);
+                    widgets::section_heading(ui, title);
                     for line in lines.iter().take(LINES) {
                         ui.add(egui::Label::new(line).wrap());
                     }
