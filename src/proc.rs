@@ -310,19 +310,7 @@ pub mod tests {
 
     /// Two sessions, the first with a subagent.
     fn inventory() -> Inventory {
-        let session = |id: &str| Session {
-            id: id.into(),
-            name: None,
-            cwd: None,
-            created: None,
-            archived: false,
-            forked_from: None,
-            files: Vec::new(),
-            folders: Vec::new(),
-            kept: Vec::new(),
-            blocked: Vec::new(),
-            state: RunState::Unknown,
-        };
+        let session = |id: &str| Session::new(id.into());
         Inventory {
             sessions: [A, B, "agent"].map(session).into(),
             links: vec![SubagentLink {

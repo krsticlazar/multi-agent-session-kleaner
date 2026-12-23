@@ -2,7 +2,7 @@ use crate::{
     inventory::key,
     model::{
         Inventory, Kept, Memory, Origin, OwnedFile, Root, RootKind, RootState, Session,
-        SubagentLink, is_session_id, record_time,
+        SubagentLink, is_session_id, ready_root, record_time,
     },
     store::{self, Env, Memo},
 };
@@ -97,11 +97,7 @@ pub fn inventory(env: Env, roots: &[Root], transcripts: &mut Memo<Transcript>) -
             block_all.push(reason.into());
         }
     }
-    let Some(home) = roots
-        .iter()
-        .filter(|root| root.kind == RootKind::ClaudeHome)
-        .find_map(Root::ready)
-    else {
+    let Some(home) = ready_root(roots, RootKind::ClaudeHome) else {
         const MISSING: &str = "the Claude home is missing or cannot be read";
         out.notes.push(MISSING);
         return out;

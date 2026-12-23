@@ -2,7 +2,7 @@ use crate::{
     inventory::key,
     model::{
         Inventory, Kept, Origin, OwnedFile, Root, RootKind, RootState, Session, SubagentLink,
-        is_session_id, record_time,
+        is_session_id, ready_root, record_time,
     },
     store::{self, Env, Memo},
 };
@@ -182,11 +182,7 @@ pub struct Found {
 /// Lists the sessions below the given `roots`.
 pub fn inventory(roots: &[Root], headers: &mut Memo<Header>) -> Found {
     let mut found = Found::default();
-    match roots
-        .iter()
-        .find(|root| root.kind == RootKind::CodexHome)
-        .and_then(Root::ready)
-    {
+    match ready_root(roots, RootKind::CodexHome) {
         Some(home) => read_rollouts(home, &mut found, headers),
         None => found
             .inventory
