@@ -21,7 +21,7 @@ use std::{
 pub struct Version(pub u32, pub u32, pub u32);
 
 /// The oldest and the newest version that MASKL was tested with.
-pub const TESTED_CLAUDE: [Version; 2] = [Version(2, 1, 354), Version(2, 1, 356)];
+pub const TESTED_CLAUDE: [Version; 2] = [Version(2, 1, 355), Version(2, 1, 356)];
 pub const TESTED_CODEX: [Version; 2] = [Version(0, 179, 0), Version(0, 179, 0)];
 /// Older versions could purge the data of a project with a similar path.
 pub const SAFE_PURGE: Version = Version(2, 1, 353);
@@ -1537,7 +1537,7 @@ pub mod tests {
         use Provider::{Claude, Codex};
         let parse = Version::parse;
         assert_eq!(
-            parse(Claude, "2.1.354 (Claude Code)\r\n"),
+            parse(Claude, "2.1.355 (Claude Code)\r\n"),
             Some(TESTED_CLAUDE[0])
         );
         assert_eq!(parse(Codex, "codex-cli 0.179.0\n"), Some(TESTED_CODEX[0]));
@@ -1566,8 +1566,8 @@ pub mod tests {
             ),
             (
                 claude,
-                Version(2, 1, 353),
-                vec![Version(2, 1, 354), Version(2, 1, 355), Version(2, 1, 356)],
+                Version(2, 1, 354),
+                vec![Version(2, 1, 355), Version(2, 1, 356)],
                 Version(2, 1, 357),
             ),
         ] {

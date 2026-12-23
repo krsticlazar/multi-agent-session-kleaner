@@ -234,6 +234,17 @@ fn both_widths_fit_with_zero_one_and_both_providers() {
 }
 
 #[test]
+fn the_totals_are_not_cut_off_at_the_narrowest_width() {
+    let mut harness = harness(app(fixture().collect()), 680.0);
+    harness.run();
+    let shown = harness.output().shapes.iter().any(|clipped| {
+        matches!(&clipped.shape, egui::Shape::Text(text)
+            if text.galley.text().ends_with("sizes are estimates") && !text.galley.elided)
+    });
+    assert!(shown);
+}
+
+#[test]
 fn unreadable_storage_is_named() {
     let mut data = Fixture::new().collect();
     data[0].roots[0].state = RootState::Unreadable(PathBuf::from("locked folder"));

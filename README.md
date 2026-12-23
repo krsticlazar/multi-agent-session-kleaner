@@ -50,6 +50,8 @@ MASKL never edits Codex's files or databases. It runs Codex's own commands with 
 - Its rows in Codex's databases, with the exceptions below.
 - Its lines in `session_index.jsonl`.
 
+Codex can also remove unused lock files of other sessions.
+
 ### Subagents and side chats
 
 Codex deletes subagents, also nested ones, with their session. A side chat is a session of its own, so MASKL lists it in the plan and deletes it first. Another session in the same project folder is not touched. MASKL does not archive a session that has subagents or side chats, because that was not tested.
@@ -122,7 +124,11 @@ Deleting sessions keeps project memory. Only a purge can remove it.
 
 ### What stays after a purge
 
-- The session's folder in `%TEMP%\claude`.
+- The session's folder in `%TEMP%\claude`, with its scratch files and pasted images.
+- `session-env\SESSION-ID`.
+- The session IDs in `plugins\store`.
+- Shell snapshots and pasted text.
+- Files with the session's ID in `uploads`, `image-cache` and `dev-mods`.
 - Old copies of `.claude.json` in `backups`, which can name the project.
 - Two empty files per session, which Claude Code adds to `state\deleted-transcripts`.
 - Debug logs of other sessions, which can name the project.
@@ -178,7 +184,7 @@ The page says that local sessions are not affected, so the order should not matt
 
 - [ ] Sign in to claude.ai with the account that you use in Claude Code.
 - [ ] Open Settings, then Privacy, and find "Delete sessions stored by Anthropic". If it is not there, search the settings for it.
-- [ ] Press Delete only if you accept that it can remove the server copies of all your Claude Code sessions. Read the next window before you confirm.
+- [ ] Press Delete only if you accept that it can remove the server copies of all your Claude Code sessions. It can also remove your Remote Control sessions from claude.ai/code. Read the next window before you confirm.
 - [ ] Check claude.ai/code for Remote Control and cloud sessions that remain. Delete those there, one by one.
 - [ ] Come back to MASKL to delete the local data.
 
@@ -194,9 +200,9 @@ How long Anthropic keeps data depends on your plan and privacy settings, and the
 | Program | Oldest tested | Newest tested |
 | --- | --- | --- |
 | Codex | 0.179.0 | 0.179.0 |
-| Claude Code | 2.1.354 | 2.1.356 |
+| Claude Code | 2.1.355 | 2.1.356 |
 
-The tests ran on Windows 11 with the real programs, disposable sessions and a local stand-in for the model. The last full run was on 2026-12-23, with Codex 0.179.0 and Claude Code 2.1.356. Claude Code 2.1.354 passed the earlier tests of deletion and purge, not the last full run.
+The tests ran on Windows 11 with the real programs, disposable sessions and a local stand-in for the model. The last full run was on 2026-12-23, with Codex 0.179.0 and Claude Code 2.1.356. Claude Code 2.1.355 passed the earlier tests of deletion and purge, not the last full run.
 
 - A version newer than the newest tested one works only after you accept that it was not tested.
 - An older or unknown version is blocked.
@@ -206,6 +212,7 @@ The tests ran on Windows 11 with the real programs, disposable sessions and a lo
 
 - The desktop apps may still list a session that was deleted. MASKL does not edit their private lists. No test ran with the desktop apps.
 - Chinese, Japanese and Korean text shows as boxes. MASKL's fonts do not have these characters.
+- MASKL needs `claude.exe` or `codex.exe` on PATH. It finds Codex installed with npm on x64, but not Claude Code that runs through `claude.cmd`.
 - Any running Claude program blocks all Claude Code sessions. Close every window, and quit the desktop app fully.
 - After you delete single sessions, `history.jsonl` still has their prompts, for both programs.
 - `--disable=plugins`, which keeps Codex from going online for plugins, was checked only with Codex 0.179.0.

@@ -963,7 +963,7 @@ fn totals(ui: &mut Ui, loaded: &Loaded) {
         text.push_str(&format!(" · {} outside sessions", size_text(kept)));
     }
     text.push_str(" · sizes are estimates");
-    ui.add(egui::Label::new(egui::RichText::new(text).color(theme::TEXT_SECONDARY)).truncate());
+    ui.add(egui::Label::new(egui::RichText::new(text).color(theme::TEXT_SECONDARY)).wrap());
 }
 
 /// An icon and text, so that it is not confused with a destructive action.

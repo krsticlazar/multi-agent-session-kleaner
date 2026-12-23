@@ -380,7 +380,7 @@ fn main() {
         }
     };
     match args.first().map_or("", String::as_str) {
-        "--version" => println!("2.1.354 (Claude Code)"),
+        "--version" => println!("2.1.355 (Claude Code)"),
         "echo" => {
             assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
             print!("{}", args[1..].join("|"));
@@ -490,7 +490,7 @@ fn main() {
 
         assert_eq!(
             version(Provider::Claude, &fake, &folder),
-            Some(Version(2, 1, 354))
+            Some(Version(2, 1, 355))
         );
         assert_eq!(version(Provider::Codex, &fake, &folder), None);
 

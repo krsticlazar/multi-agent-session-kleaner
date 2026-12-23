@@ -158,7 +158,7 @@ fn main() {
     writeln!(log, "{}", args.join(" ")).unwrap();
     match program.file_stem().unwrap().to_str() {
         Some("codex") => println!("codex-cli 0.179.0"),
-        _ => println!("2.1.354 (Claude Code)"),
+        _ => println!("2.1.355 (Claude Code)"),
     }
 }
 "#;

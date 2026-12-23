@@ -1137,7 +1137,7 @@ fn main() {
                 fixture,
                 processes: Cell::new(none),
                 claude_after: usize::MAX,
-                version: Cell::new(Version(2, 1, 354)),
+                version: Cell::new(Version(2, 1, 355)),
                 timeout: Duration::from_secs(30),
                 stop_after: usize::MAX,
                 on_find: Box::new(|_, _| {}),
