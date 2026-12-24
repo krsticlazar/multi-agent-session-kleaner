@@ -6,8 +6,8 @@ use crate::{
     inventory::{self, Cache, ProviderData, key},
     model::{Root, RootKind, RootState, Session, ready_root},
     plan::{
-        self, ConfirmedPlan, Contents, DryRun, Method, Operation, PlannedFile, PlannedFolder,
-        Request, SAFE_PURGE, check_paths, unpacked,
+        self, Acknowledgement, ConfirmedPlan, Contents, DryRun, Method, Operation, PlannedFile,
+        PlannedFolder, Request, SAFE_PURGE, check_paths, unpacked,
     },
     proc::Processes,
     run::{self, Outcome, Program},
@@ -376,8 +376,12 @@ impl Executor<'_> {
             return Err(blocked.reasons.join("; "));
         }
         let mut needed = fresh.acknowledgements.iter();
-        if !needed.all(|needed| self.plan.acknowledgements.contains(needed)) {
-            return Err("the program's version has changed since the preview".into());
+        if let Some(new) = needed.find(|new| !self.plan.acknowledgements.contains(new)) {
+            let what = match new {
+                Acknowledgement::NewerVersion => "the program's version has changed",
+                Acknowledgement::ProjectPurge => "it became the purge of a project",
+            };
+            return Err(format!("{what} since the preview"));
         }
         let mut warnings = fresh.warnings.iter();
         if let Some(new) = warnings.find(|warning| !self.plan.warnings.contains(warning)) {
@@ -1087,7 +1091,7 @@ pub mod tests {
     use super::*;
     use crate::{
         plan::{
-            Acknowledgement, Plan, Version,
+            Plan, Version,
             tests::{A, B, C, D, Fixture, ids, tested, write},
         },
         proc::tests::{claude_app, claude_terminal, none},

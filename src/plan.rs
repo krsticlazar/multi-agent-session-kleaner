@@ -8,6 +8,7 @@ use crate::{
         Kept, OwnedFile, Project, Provider, Root, RootKind, RunState, Session, SubagentLink,
         is_session_id, ready_root,
     },
+    proc::{RunningKind, running_texts},
     store,
 };
 use std::{
@@ -296,6 +297,8 @@ pub struct Graph<'a> {
     forks: HashMap<&'a str, Vec<&'a str>>,
     /// Where the session files and Codex's database disagree, for both sessions of a relation.
     differences: HashMap<&'a str, Vec<String>>,
+    /// Why a session may be open, never empty.
+    uncertain: Vec<String>,
 }
 
 pub struct Member<'a> {
@@ -313,6 +316,7 @@ impl<'a> Graph<'a> {
             parents: HashMap::new(),
             forks: HashMap::new(),
             differences: HashMap::new(),
+            uncertain: uncertain(data),
         };
         let subagent = |link: &'a SubagentLink| (&*link.parent_id, &*link.child_id, Role::Subagent);
         let mut in_files: BTreeSet<_> = data.links.iter().map(subagent).collect();
@@ -378,6 +382,10 @@ impl<'a> Graph<'a> {
         while let Some(&(member, role)) = queue.get(at) {
             at += 1;
             let mut add = |reason: String| {
+                // The session itself has the same reason, such as a running program.
+                if role != Role::Session && reasons.contains(&reason) {
+                    return;
+                }
                 let reason = if role == Role::Session {
                     reason
                 } else {
@@ -421,9 +429,11 @@ impl<'a> Graph<'a> {
             match session.state {
                 RunState::Dead => {}
                 RunState::Alive => add("it is open; close it first".into()),
-                RunState::Unknown => add(
-                    "it is not certain that it is closed; close every window of its program".into(),
-                ),
+                RunState::Unknown => {
+                    for reason in &self.uncertain {
+                        add(reason.clone());
+                    }
+                }
             }
             if self.provider == Provider::Codex {
                 match self.threads.get(member).map(Vec::as_slice) {
@@ -508,6 +518,23 @@ impl<'a> Graph<'a> {
                 && self.covered_by(ancestor, selected).is_none()
         })
     }
+}
+
+/// What can have a session open whose state is unknown.
+fn uncertain(data: &ProviderData) -> Vec<String> {
+    const UNCERTAIN: &str = "it is not certain that it is closed";
+    // Codex in a terminal shows which sessions it has open, unless it is the only cause.
+    let shows = |kind| data.provider == Provider::Codex && kind == RunningKind::Terminal;
+    let causes = data.running.iter().filter(|r| !shows(r.kind));
+    let mut causes: Vec<_> = causes.cloned().collect();
+    if causes.is_empty() {
+        causes.clone_from(&data.running);
+    }
+    if causes.is_empty() {
+        return vec![format!("{UNCERTAIN}; close every window of its program")];
+    }
+    let texts = running_texts(data.provider, &causes).into_iter();
+    texts.map(|text| format!("{UNCERTAIN}: {text}")).collect()
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1084,8 +1111,9 @@ fn purge(
     dry_run: &DryRun,
     check_paths: PathCheck,
 ) -> Result<Operation, Vec<String>> {
-    let mut reasons = Vec::new();
     let mut members = Vec::new();
+    // Each reason once, with the sessions that have it.
+    let mut found: Vec<(String, Vec<&str>)> = Vec::new();
     for session in &project.sessions {
         // Subagents are checked with their session.
         if graph.is_subagent(&session.id) {
@@ -1095,10 +1123,22 @@ fn purge(
             continue;
         };
         match graph.check(id) {
-            Ok(found) => members.extend(found),
-            Err(found) => reasons.extend(found.into_iter().map(|r| format!("{id}: {r}"))),
+            Ok(session) => members.extend(session),
+            Err(reasons) => {
+                for reason in reasons {
+                    match found.iter_mut().find(|(known, _)| *known == reason) {
+                        Some((_, ids)) => ids.push(id),
+                        None => found.push((reason, vec![id])),
+                    }
+                }
+            }
         }
     }
+    let grouped = found.into_iter().map(|(reason, ids)| match ids.as_slice() {
+        [id] => format!("{id}: {reason}"),
+        ids => format!("{} sessions: {reason} ({})", ids.len(), ids.join(", ")),
+    });
+    let mut reasons: Vec<_> = grouped.collect();
     if !reasons.is_empty() {
         return Err(reasons);
     }
@@ -1159,7 +1199,25 @@ fn purge(
             }
         };
         let twice = listed.iter().any(|known| is(known, value));
-        if !expected || twice {
+        let other = dry_run.items.iter().find(|other| {
+            item.kind == ItemKind::Config
+                && other.kind == ItemKind::Config
+                && other.value != item.value
+                && is(Path::new(&other.value), value)
+        });
+        if let (true, true, Some(other)) = (expected, twice, other) {
+            let path = |item: &Item| {
+                let name = item.value.strip_prefix("projects[\"");
+                let name = name.and_then(|name| name.strip_suffix("\"]"));
+                name.unwrap_or(&item.value).to_owned()
+            };
+            reasons.push(format!(
+                "Claude Code lists this project under two spellings of its path ({} and {}), which \
+                 MASKL does not purge",
+                path(other),
+                path(item)
+            ));
+        } else if !expected || twice {
             reasons.push(format!(
                 "the dry run has an unexpected item: {}",
                 item.value
@@ -1319,7 +1377,7 @@ pub mod tests {
     use super::*;
     use crate::{
         inventory::collect,
-        proc::tests::{claude_in_node, none},
+        proc::tests::{claude_in_node, none, with_a_secret},
         store::tests::env,
     };
 
@@ -2112,6 +2170,46 @@ pub mod tests {
     }
 
     #[test]
+    fn a_blocked_plan_names_the_cause_once_and_no_command_line() {
+        let fixture = Fixture::new();
+        fixture.codex(A, false, "", "");
+        fixture.codex(B, false, "subagent", A);
+        fixture.claude_project();
+        let [codex, claude] = &collect(&fixture.env(), with_a_secret);
+        let plan = tested(codex, Request::Delete(&ids(&[A])));
+        assert!(plan.operations.is_empty());
+        assert_blocked(
+            &plan,
+            A,
+            "not certain that it is closed: a Codex background server is running (process 106)",
+        );
+        let shown = format!("{:?}", plan.blocked);
+        // The terminal shows which session it has open, and the subagent has no reason of its own.
+        assert!(
+            !shown.contains("(process 107)") && !shown.contains(B),
+            "{shown}"
+        );
+
+        let plan = tested(claude, Request::Delete(&ids(&[A, B])));
+        assert!(plan.operations.is_empty());
+        assert_eq!(plan.blocked[0].reasons, plan.blocked[1].reasons);
+        let project = &fixture.path("my app");
+        let dry_run = DryRun::parse(&fixture.dry_run(" and memory/", &[], ""), "");
+        let purge = tested(claude, Request::Purge { project, dry_run });
+        assert!(purge.operations.is_empty());
+        let reasons = &purge.blocked[0].reasons;
+        assert_eq!(reasons.len(), plan.blocked[0].reasons.len());
+        assert!(
+            reasons.iter().all(|r| r.starts_with("2 sessions: ")),
+            "{reasons:?}"
+        );
+        assert!(reasons[0].contains(A) && reasons[0].contains(B));
+        for plan in [plan, purge] {
+            assert!(!format!("{plan:?}").contains("SECRET"));
+        }
+    }
+
+    #[test]
     fn purge_follows_its_dry_run() {
         let fixture = Fixture::new();
         fixture.claude_project();
@@ -2180,6 +2278,23 @@ pub mod tests {
             let text = fixture.dry_run(" and memory/", &[&item], "");
             blocked(&text, "unexpected item");
         }
+        // The same project with another drive letter. A third entry of the same spelling is not
+        // that.
+        let config = |path: &str| format!("  config: projects[\"{path}\"]");
+        let known = path.replace('\\', "/");
+        let spelled = known.replacen(|c: char| c.is_ascii_alphabetic(), "?", 1);
+        let drive = known.chars().next().unwrap();
+        let drive = if drive.is_ascii_uppercase() {
+            drive.to_ascii_lowercase()
+        } else {
+            drive.to_ascii_uppercase()
+        };
+        let spelled = spelled.replacen('?', &drive.to_string(), 1);
+        let text = fixture.dry_run(" and memory/", &[&config(&spelled)], "");
+        let both = format!("two spellings of its path ({known} and {spelled})");
+        blocked(&text, &both);
+        let text = fixture.dry_run(" and memory/", &[&config(&known)], "");
+        blocked(&text, "unexpected item");
         blocked(&fixture.dry_run("", &["  link:   x"], ""), "unknown item");
         blocked(&fixture.dry_run(" and more", &[], ""), "unexpected item");
         blocked(&good.replace("my app:", "my-app:"), "another project");

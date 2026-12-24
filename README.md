@@ -25,6 +25,8 @@ Every action first shows a plan with the sessions, files, commands and known lef
 
 To find sessions, filter the list by text, project, status, size and age. "Folder is missing" in the status filter finds the sessions of project folders that are gone, and a moved or renamed folder counts too. The age counts from the newest activity of a session and everything that is deleted with it. A folder on a drive that was not checked and an unknown date never match.
 
+While a program runs that can have sessions open, a line above the list names it with its process ID, but never with its command line, which can hold a prompt. Close it and press "Check again". A plan that is blocked as a whole has the same button.
+
 | Action | Codex | Claude Code |
 | --- | --- | --- |
 | Delete selected | Yes, with subagents. Works for archived sessions too, and archiving first is not needed. | Yes, with subagents. Project memory stays. |
@@ -71,7 +73,7 @@ Codex may keep memories that it made from a session. Whether it removes them was
 
 ### What is blocked
 
-- A session that is open, and every session while the ChatGPT or Codex desktop app or a Codex server runs.
+- A session that is open, and every session while the ChatGPT or Codex desktop app or a Codex background server runs. A server has no window: close the program that started it, such as an editor, or end it in Task Manager when nothing uses it.
 - A session whose history another session, a fork, still uses. Delete the fork first.
 - A session for which the files and the databases disagree.
 
@@ -144,10 +146,11 @@ Deleting sessions keeps project memory. MASKL lists a project only while it has 
 ### What is blocked
 
 - Every session while any Claude program runs, also in another project. MASKL cannot be certain which sessions it has open.
-- A session with a background job record in `jobs`.
+- A session with a background job record in `jobs`. Claude Code could start this session again. The reason names the folder of the record.
 - A session whose transcript does not name a project folder. Claude Code left such a transcript when a test killed it right after the prompt.
 - A purge of a Git worktree, because it would also remove the main repository's settings entry.
 - A purge if its preview lists anything that MASKL did not expect.
+- A purge of a project that `.claude.json` lists under two spellings of its path, such as `d:/` and `D:/`.
 
 ### Official documentation
 

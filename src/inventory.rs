@@ -6,7 +6,7 @@ use crate::{
         Inventory, Kept, Memory, Project, Provider, Root, RootKind, Session, SubagentLink,
         ready_root,
     },
-    proc::{self, LiveRecord, Processes},
+    proc::{self, LiveRecord, Processes, Running},
     store::{self, Env, Memo},
 };
 use std::{
@@ -30,6 +30,8 @@ pub struct ProviderData {
     pub unassigned: Vec<Kept>,
     pub memories: Vec<Memory>,
     pub notes: Vec<&'static str>,
+    /// Programs of the provider, which can have sessions open.
+    pub running: Vec<Running>,
 }
 
 /// The content of session files that do not change between two inventories. Reading them, above all
@@ -143,6 +145,7 @@ impl Found {
             unassigned: inventory.unassigned,
             memories: inventory.memories,
             notes: inventory.notes,
+            running: processes.running(provider),
         }
     }
 }

@@ -6,7 +6,7 @@ use crate::{
 };
 use serde::Deserialize;
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -72,6 +72,62 @@ impl Process {
     }
 }
 
+/// A running program that can have sessions open. Never with its command line, which can hold a
+/// prompt.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Running {
+    pub name: String,
+    pub pid: u32,
+    pub kind: RunningKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RunningKind {
+    DesktopApp,
+    /// It has no window, and it can hold sessions of other windows.
+    Server,
+    Terminal,
+    /// Node.js or Bun.
+    MaybeClaude,
+    /// How it was started cannot be read, so it can be anything.
+    Unreadable,
+}
+
+/// What runs and what to do about it, one text for all programs of one kind.
+pub fn running_texts(provider: Provider, running: &[Running]) -> Vec<String> {
+    let (product, app) = match provider {
+        Provider::Claude => ("Claude Code", "the Claude desktop app"),
+        Provider::Codex => ("Codex", "the ChatGPT or Codex desktop app"),
+    };
+    let mut groups = BTreeMap::<_, Vec<String>>::new();
+    for Running { name, pid, kind } in running {
+        let (what, then) = match kind {
+            RunningKind::DesktopApp => (format!("{app} is running"), "quit the app fully"),
+            RunningKind::Server => (
+                format!("a {product} background server is running"),
+                "it has no window, so close the program that started it, or end it in Task \
+                 Manager when nothing uses it",
+            ),
+            RunningKind::Terminal => (format!("{product} is running"), "close it"),
+            RunningKind::MaybeClaude => (
+                format!("{name} is running and may be Claude Code"),
+                "close it",
+            ),
+            RunningKind::Unreadable => (
+                format!("{name} is running, but MASKL cannot read how it was started"),
+                "close it",
+            ),
+        };
+        let pids = groups.entry((*kind, what, then)).or_default();
+        pids.push(pid.to_string());
+    }
+    let text = |((_, what, then), pids): ((_, String, &str), Vec<String>)| {
+        let es = if pids.len() == 1 { "" } else { "es" };
+        format!("{what} (process{es} {}); {then}", pids.join(", "))
+    };
+    groups.into_iter().map(text).collect()
+}
+
 /// `None` if the process list cannot be read.
 // shortcut: programs in WSL, a container or on another PC are not seen; warn about shared folders
 // if users keep a provider home there.
@@ -130,6 +186,36 @@ impl Processes {
 
     pub fn readable(&self) -> bool {
         self.0.is_some()
+    }
+
+    /// Every program that counts as this provider in the rules below.
+    pub fn running(&self, provider: Provider) -> Vec<Running> {
+        let programs = self.0.iter().flatten().filter(|process| match provider {
+            Provider::Claude => process.is_claude(),
+            Provider::Codex => process.is_codex() || process.is_desktop_app(provider),
+        });
+        let mut running: Vec<_> = programs
+            .map(|process| Running {
+                name: process.name.clone(),
+                pid: process.pid,
+                kind: if process.is_desktop_app(provider) {
+                    RunningKind::DesktopApp
+                } else if process.args.is_empty() {
+                    RunningKind::Unreadable
+                } else if matches!(process.name.as_str(), "node" | "bun") {
+                    RunningKind::MaybeClaude
+                } else if process.is_server()
+                    // Claude Code's supervisor of background sessions.
+                    || process.args.get(1).is_some_and(|arg| arg == "daemon")
+                {
+                    RunningKind::Server
+                } else {
+                    RunningKind::Terminal
+                },
+            })
+            .collect();
+        running.sort_by_key(|program| program.pid);
+        running
     }
 
     /// Why nothing may be deleted for this provider at the moment.
@@ -309,6 +395,26 @@ pub mod tests {
         )])
     }
 
+    /// One program of every kind for each provider, with a prompt in its arguments.
+    pub fn with_a_secret() -> Processes {
+        const SECRET: &str = "SECRET-PROMPT";
+        let mut all = [
+            process(CLAUDE_APP, &["Claude", SECRET]),
+            process(CLI, &["claude", "-p", SECRET]),
+            process(CLI, &["claude", "daemon", "run", SECRET]),
+            process(CLI, &["claude", "--resume", SECRET]),
+            process(r"C:\tools\node.exe", &["node", "claude", SECRET]),
+            process(r"C:\npm\codex.exe", &["codex", "app-server", SECRET]),
+            process(r"C:\npm\codex.exe", &["codex", SECRET]),
+            process(&format!("{CODEX_APP}\\ChatGPT.exe"), &["ChatGPT", SECRET]),
+            process(r"C:\npm\codex.exe", &[]),
+        ];
+        for (process, pid) in all.iter_mut().zip(101..) {
+            process.pid = pid;
+        }
+        running(all)
+    }
+
     fn process(exe: &str, args: &[&str]) -> Process {
         let name = exe.rsplit('\\').next().unwrap().to_lowercase();
         Process {
@@ -451,6 +557,55 @@ pub mod tests {
         assert!(reason(claude_in_node()).contains("Node.js or Bun"));
         let both = running([hidden, process(CLI, &["claude"])]);
         assert!(reason(both).contains("Claude Code is running"));
+    }
+
+    #[test]
+    fn what_runs_is_named_by_kind_and_without_its_arguments() {
+        use RunningKind::{DesktopApp, MaybeClaude, Server, Terminal, Unreadable};
+        let processes = with_a_secret();
+        let kinds = |provider| {
+            let running = processes.running(provider).into_iter();
+            running.map(|r| (r.pid, r.kind)).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kinds(Provider::Claude),
+            [
+                (101, DesktopApp),
+                (102, Terminal),
+                (103, Server),
+                (104, Terminal),
+                (105, MaybeClaude)
+            ]
+        );
+        assert_eq!(
+            kinds(Provider::Codex),
+            [
+                (106, Server),
+                (107, Terminal),
+                (108, DesktopApp),
+                (109, Unreadable)
+            ]
+        );
+        let mut all = String::new();
+        for (provider, expected) in [
+            (
+                Provider::Claude,
+                "Claude Code is running (processes 102, 104); close it",
+            ),
+            (
+                Provider::Codex,
+                "a Codex background server is running (process 106); it has",
+            ),
+        ] {
+            let running = processes.running(provider);
+            let texts = running_texts(provider, &running);
+            assert_eq!(texts.len(), 4);
+            assert!(texts.iter().any(|t| t.starts_with(expected)), "{texts:?}");
+            all += &format!("{running:?} {texts:?}");
+        }
+        assert!(all.contains("claude") && !all.contains("SECRET"), "{all}");
+        assert_eq!(none().running(Provider::Codex), []);
+        assert_eq!(Processes(None).running(Provider::Claude), []);
     }
 
     #[test]

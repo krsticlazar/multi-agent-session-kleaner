@@ -133,6 +133,13 @@ enum Stage {
     Broken,
 }
 
+/// How the user leaves an action.
+pub enum Exit {
+    Back,
+    /// The same request again, with a new plan.
+    Again(Request),
+}
+
 pub enum Event {
     Planned(Cache),
     /// The storage has changed.
@@ -149,6 +156,8 @@ pub struct Action {
     closing: bool,
     /// Why the confirmed plan did not start.
     refused: Option<String>,
+    /// The user wants a new plan instead of one that can do nothing.
+    again: bool,
 }
 
 impl Action {
@@ -168,6 +177,7 @@ impl Action {
             lines: Lines::default(),
             closing: false,
             refused: None,
+            again: false,
         };
         forget_focus(ctx);
         let (world, ctx) = (world.clone(), ctx.clone());
@@ -320,8 +330,8 @@ impl Action {
         };
     }
 
-    /// Fills the window. `true` if the user leaves.
-    pub fn show(&mut self, ui: &mut Ui, frame: egui::Frame) -> bool {
+    /// Fills the window until the user leaves.
+    pub fn show(&mut self, ui: &mut Ui, frame: egui::Frame) -> Option<Exit> {
         // Each stage has its own IDs, so that a key press meant for one never reaches the next.
         let stage = match &self.stage {
             Stage::Planning(_) | Stage::Broken => "action-planning",
@@ -343,7 +353,11 @@ impl Action {
             self.run(ui.ctx());
         }
         let running = matches!(self.stage, Stage::Running { .. });
-        !running && (leave || ui.input(|input| input.key_pressed(Key::Escape)))
+        if self.again {
+            return Some(Exit::Again(self.request.clone()));
+        }
+        (!running && (leave || ui.input(|input| input.key_pressed(Key::Escape))))
+            .then_some(Exit::Back)
     }
 
     fn header(&self, ui: &mut Ui) {
@@ -448,7 +462,13 @@ impl Action {
             Stage::Planning(_) => (widgets::button(ui, None, "Cancel").clicked(), false),
             Stage::Broken => (widgets::button(ui, None, "Back").clicked(), false),
             Stage::Confirm(preview, _) if preview.plan.operations.is_empty() => {
-                (widgets::button(ui, None, "Back").clicked(), false)
+                let back = ui.horizontal(|ui| {
+                    let back = widgets::button(ui, None, "Back").clicked();
+                    let icon = Some(icons::REFRESH);
+                    self.again = widgets::button(ui, icon, "Check again").clicked();
+                    back
+                });
+                (back.inner, false)
             }
             Stage::Done(..) => (
                 widgets::button(ui, None, "Back to sessions").clicked(),
@@ -685,9 +705,25 @@ fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
     projects(&mut lines, request, preview);
     if !plan.blocked.is_empty() {
         lines.push(Line::heading("Left out, because it is blocked"));
+        let mut groups: Vec<(&[String], Vec<&str>)> = Vec::new();
         for blocked in &plan.blocked {
-            lines.push(Line::item(preview.label(&blocked.item)));
-            lines.extend(blocked.reasons.iter().map(Line::text));
+            let same = groups.iter_mut().find(|(r, _)| *r == blocked.reasons);
+            match same {
+                Some((_, items)) => items.push(&blocked.item),
+                None => groups.push((&blocked.reasons, vec![&blocked.item])),
+            }
+        }
+        for (reasons, items) in groups {
+            if let [item] = items.as_slice() {
+                lines.push(Line::item(preview.label(item)));
+                lines.extend(reasons.iter().map(Line::text));
+            } else {
+                let count = count_text(items.len(), "session");
+                lines.push(Line::item(format!("{count} for the same reason")));
+                lines.extend(reasons.iter().map(Line::text));
+                let labels = items.iter().map(|item| preview.label(item));
+                lines.extend(labels.map(|label| Line::text(format!("Session: {label}"))));
+            }
         }
     }
     let section = |lines: &mut Vec<Line>, title: &str, of: fn(&Operation) -> Vec<String>| {

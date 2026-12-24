@@ -23,7 +23,7 @@ use eframe::egui::{
 
 #[cfg(windows)]
 use super::{
-    action::{Action, Event, Request},
+    action::{Action, Event, Exit, Request},
     update::Updater,
 };
 use super::{
@@ -40,7 +40,7 @@ use super::{
 use crate::{
     inventory::{self, Cache},
     model::{Provider, RootState, RunState},
-    proc::Processes,
+    proc::{Processes, running_texts},
 };
 #[cfg(windows)]
 use crate::{
@@ -347,7 +347,7 @@ impl App {
         let Some(loaded) = &self.loaded[self.current] else {
             return;
         };
-        problems(ui, loaded);
+        let again = problems(ui, loaded, scanning);
 
         let tab = &mut self.tabs[self.current];
         let before = tab.filter.clone();
@@ -400,6 +400,9 @@ impl App {
         });
         if changed {
             tab.arrange(loaded);
+        }
+        if again {
+            self.refresh(ui.ctx());
         }
     }
 
@@ -774,8 +777,11 @@ impl App {
         let frame = egui::Frame::new().inner_margin(egui::Margin::symmetric(theme::M4, theme::M2));
         #[cfg(windows)]
         if let Some(action) = &mut self.action {
-            if action.show(ui, frame) {
+            if let Some(exit) = action.show(ui, frame) {
                 self.action = None;
+                if let Exit::Again(request) = exit {
+                    self.request(request, ui.ctx());
+                }
                 ui.ctx().request_repaint();
             }
             return;
@@ -1080,12 +1086,13 @@ pub fn problem(ui: &mut Ui, color: Color32, text: &str) {
     });
 }
 
-/// Storage that cannot be read, and what the inventory could not see.
-fn problems(ui: &mut Ui, loaded: &Loaded) {
+/// What runs, storage that cannot be read, and what the inventory could not see. `true` if the user
+/// wants to check again.
+fn problems(ui: &mut Ui, loaded: &Loaded, scanning: bool) -> bool {
     // A provider that is not there is not an error; the empty list says so.
     let home = loaded.home().map(|root| &root.state);
     if matches!(home, Some(RootState::Missing(_))) {
-        return;
+        return false;
     }
     let mut errors = Vec::new();
     for root in &loaded.data.roots {
@@ -1098,20 +1105,43 @@ fn problems(ui: &mut Ui, loaded: &Loaded) {
         }
     }
     let notes = &loaded.data.notes;
-    if errors.is_empty() && notes.is_empty() {
-        return;
+    let running = running_texts(loaded.data.provider, &loaded.data.running);
+    if errors.is_empty() && notes.is_empty() && running.is_empty() {
+        return false;
     }
-    egui::ScrollArea::vertical()
-        .id_salt("problems")
-        .max_height(52.0)
-        .show(ui, |ui| {
-            for error in &errors {
-                problem(ui, theme::INTERRUPTED, error);
-            }
-            for note in notes {
-                problem(ui, theme::WAITING, &format!("Note: {note}"));
-            }
+    // One line in a low window, which keeps room for the list. The rest scrolls.
+    let low = ui.ctx().content_rect().height() < 480.0;
+    let list = |ui: &mut Ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("problems")
+            .min_scrolled_height(0.0)
+            .max_height(if low { theme::CONTROL_HEIGHT } else { 52.0 })
+            .show(ui, |ui| {
+                if !running.is_empty() {
+                    let running = running.join(". Also, ");
+                    let text = format!("Sessions that are or may be open are blocked: {running}.");
+                    problem(ui, theme::WAITING, &text);
+                }
+                for error in &errors {
+                    problem(ui, theme::INTERRUPTED, error);
+                }
+                for note in notes {
+                    problem(ui, theme::WAITING, &format!("Note: {note}"));
+                }
+            });
+    };
+    if running.is_empty() {
+        list(ui);
+        return false;
+    }
+    let mut again = false;
+    egui::Sides::new().shrink_left().show(ui, list, |ui| {
+        ui.add_enabled_ui(!scanning, |ui| {
+            let icon = Some(icons::REFRESH);
+            again = widgets::ghost_button(ui, icon, "Check again").clicked();
         });
+    });
+    again
 }
 
 fn filters(ui: &mut Ui, loaded: &Loaded, filter: &mut Filter) {

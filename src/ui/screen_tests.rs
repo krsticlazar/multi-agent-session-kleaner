@@ -565,9 +565,16 @@ fn a_failed_scan_is_not_an_empty_list() {
 
 #[test]
 fn the_smallest_window_shows_three_rows() {
-    let mut harness = harness(many_sessions(), 680.0);
+    let mut app = many_sessions();
+    let running = crate::proc::tests::with_a_secret().running(Provider::Codex);
+    app.loaded[0].as_mut().unwrap().data.running = running;
+    let mut harness = harness(app, 680.0);
     harness.set_size(egui::vec2(680.0, 400.0));
     harness.run();
+    let again = harness.get_by_label("Check again").rect();
+    assert!(again.right() <= 680.0, "{again}");
+    let blocked = harness.get_by_label_contains("Sessions that are or may be open");
+    assert!(blocked.rect().right() <= again.left());
     let footer = harness.get_by_label("Delete selected").rect().top();
     let rows = harness.get_all_by_label_contains("Details of");
     let whole = rows.filter(|row| row.rect().bottom() < footer).count();

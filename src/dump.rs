@@ -183,3 +183,29 @@ fn write_kept(out: &mut String, label: &str, kept: &Kept) -> fmt::Result {
 fn shown(path: &Path) -> String {
     path.to_string_lossy().replace(char::is_control, "\u{fffd}")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        plan::tests::{A, Fixture},
+        proc::tests::with_a_secret,
+    };
+
+    #[test]
+    fn the_dump_has_no_command_line() {
+        let fixture = Fixture::new();
+        fixture.codex(A, false, "", "");
+        fixture.claude("my app", A);
+        let mut text = String::new();
+        write(
+            &mut text,
+            &inventory::collect(&fixture.env(), with_a_secret),
+        )
+        .unwrap();
+        assert!(
+            text.contains("quit the app") && !text.contains("SECRET"),
+            "{text}"
+        );
+    }
+}

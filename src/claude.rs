@@ -200,14 +200,16 @@ pub fn inventory(env: Env, roots: &[Root], transcripts: &mut Memo<Transcript>) -
 
     match jobs(home) {
         Ok(jobs) => {
-            const JOB: &str = "it has a background job record";
             for session in &mut out.sessions {
-                // The folder name is a short ID, which may be the start of the session ID.
-                if jobs
-                    .iter()
-                    .any(|(name, ids)| session.id.starts_with(name) || ids.contains(&session.id))
-                {
-                    block(session, JOB);
+                for (name, ids) in &jobs {
+                    // The folder name is a short ID, which may be the start of the session ID.
+                    if session.id.starts_with(name) || ids.contains(&session.id) {
+                        let reason = format!(
+                            "it has a background job record in jobs\\{name}, so Claude Code could \
+                             start this session again"
+                        );
+                        block(session, &reason);
+                    }
                 }
             }
         }
@@ -1118,6 +1120,11 @@ mod tests {
         let state = "home/jobs/12345678/state.json";
         fixture.write(state, &format!("{{\"sessionId\":\"{A}\"}}"));
         assert_eq!(blocked(), [true, false]);
+        let reasons = find(&fixture.inventory(), A).blocked.clone();
+        assert!(
+            reasons[0].contains(r"jobs\12345678, so Claude Code could"),
+            "{reasons:?}"
+        );
         fixture.write(
             "home/jobs/bbbbbbbb/state.json",
             &format!("{{\"sessionId\":\"{C}\"}}"),

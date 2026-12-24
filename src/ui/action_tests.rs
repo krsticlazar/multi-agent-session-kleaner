@@ -2,6 +2,7 @@ use std::{
     fs,
     sync::{
         Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
         mpsc::{SyncSender, sync_channel},
     },
     time::{Duration, Instant, SystemTime},
@@ -20,7 +21,7 @@ use crate::{
         Version,
         tests::{A, B, C, ids, write},
     },
-    proc::tests::none,
+    proc::tests::{none, with_a_secret},
     update::windows::{lock_job, lock_update},
 };
 
@@ -107,7 +108,6 @@ pub fn shows(harness: &Harness<App>, label: &str) -> bool {
 fn select_and(harness: &mut Harness<App>, action: &str) {
     click(harness, "Select all");
     click(harness, action);
-    wait_for(harness, "Cancel");
     wait_for(harness, "Program");
 }
 
@@ -274,6 +274,82 @@ fn the_plan_sums_up_each_project_and_warns_before_it_takes_every_session() {
     click(&mut harness, "Delete selected");
     wait_for(&mut harness, "Program");
     harness.get_by_label(KEEPS);
+}
+
+#[test]
+fn what_blocks_is_shown_without_arguments_and_can_be_checked_again() {
+    static BUSY: AtomicBool = AtomicBool::new(true);
+    fn processes() -> Processes {
+        if BUSY.load(Relaxed) {
+            with_a_secret()
+        } else {
+            none()
+        }
+    }
+    fn refreshed(harness: &mut Harness<App>) {
+        let start = Instant::now();
+        while harness.state().scanning() {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(5));
+            harness.step();
+        }
+        harness.run_steps(3);
+    }
+    for (lab, sessions, server) in [
+        (
+            Lab::codex(&[A, B, C]),
+            3,
+            "a Codex background server is running (process 106)",
+        ),
+        (
+            claude(),
+            2,
+            "a Claude Code background server is running (process 103)",
+        ),
+    ] {
+        BUSY.store(true, Relaxed);
+        let (mut harness, go) = window(&lab);
+        drop(go);
+        const BLOCKED: &str = "Sessions that are or may be open are blocked";
+        assert!(shows(&harness, "Select all") && !shows(&harness, BLOCKED));
+        Arc::get_mut(&mut harness.state_mut().world)
+            .unwrap()
+            .processes = processes;
+        let ctx = harness.ctx.clone();
+        harness.state_mut().refresh(&ctx);
+        refreshed(&mut harness);
+        assert!(shows(&harness, BLOCKED) && shows(&harness, server));
+        assert!(!shows(&harness, "SECRET"));
+
+        select_and(&mut harness, "Delete selected");
+        assert!(shows(&harness, "Nothing can be deleted"));
+        assert!(shows(
+            &harness,
+            &format!("{sessions} sessions for the same reason")
+        ));
+        assert_eq!(harness.query_all_by_label_contains(server).count(), 1);
+        for id in [A, B] {
+            assert_eq!(harness.query_all_by_label_contains(id).count(), 1, "{id}");
+        }
+        assert!(!shows(&harness, "SECRET"));
+        // Still blocked, then not.
+        click(&mut harness, "Check again");
+        wait_for(&mut harness, "Nothing can be deleted");
+        BUSY.store(false, Relaxed);
+        click(&mut harness, "Check again");
+        wait_for(
+            &mut harness,
+            &format!("Permanently delete {sessions} sessions"),
+        );
+        assert_eq!(lab.log(), [""; 0]);
+
+        // The list is older than that plan.
+        click(&mut harness, "Cancel");
+        assert!(shows(&harness, BLOCKED));
+        click(&mut harness, "Check again");
+        refreshed(&mut harness);
+        assert!(!shows(&harness, BLOCKED) && shows(&harness, "Select all"));
+    }
 }
 
 #[test]
