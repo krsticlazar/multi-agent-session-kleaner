@@ -4,7 +4,7 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
@@ -24,6 +24,8 @@ pub struct Node {
     pub goes_with: Vec<String>,
     /// Its own files and those of the subagents below it.
     pub size: u64,
+    /// The newest activity of it and of `goes_with`. `None` if any of them is unknown.
+    newest: Option<SystemTime>,
 }
 
 /// An inventory, arranged as a tree.
@@ -63,6 +65,7 @@ impl Loaded {
                     children: Vec::new(),
                     goes_with,
                     size: s.size(),
+                    newest: None,
                 });
             }
         }
@@ -83,6 +86,14 @@ impl Loaded {
             }
         }
         drop(graph);
+        for at in 0..nodes.len() {
+            let activity =
+                |node: &Node| data.projects[node.project].sessions[node.session].last_activity();
+            let others = nodes[at].goes_with.iter();
+            let others = others.map(|id| activity(&nodes[*by_id.get(id)?]));
+            let all: Option<Vec<_>> = others.chain([activity(&nodes[at])]).collect();
+            nodes[at].newest = all.and_then(|times| times.into_iter().max());
+        }
         let mut loaded = Self {
             roots: vec![Vec::new(); data.projects.len()],
             data,
@@ -195,19 +206,22 @@ pub enum Status {
     Unclear,
     Archived,
     Blocked,
+    /// About the session's project.
+    FolderMissing,
 }
 
 impl Status {
-    pub const CHOICES: [(Status, &str); 6] = [
+    pub const CHOICES: [(Status, &str); 7] = [
         (Status::All, "Any status"),
         (Status::Open, "Open"),
         (Status::Closed, "Closed"),
         (Status::Unclear, "Open state unknown"),
         (Status::Archived, "Archived"),
         (Status::Blocked, "Blocked"),
+        (Status::FolderMissing, "Folder is missing"),
     ];
 
-    fn matches(self, session: &Session) -> bool {
+    fn matches(self, session: &Session, project: &Project) -> bool {
         match self {
             Status::All => true,
             Status::Open => session.state == RunState::Alive,
@@ -215,6 +229,7 @@ impl Status {
             Status::Unclear => session.state == RunState::Unknown,
             Status::Archived => session.archived,
             Status::Blocked => !session.blocked.is_empty(),
+            Status::FolderMissing => project.folder_missing == Some(true),
         }
     }
 }
@@ -227,13 +242,23 @@ pub const SIZE_CHOICES: [(u64, &str); 5] = [
     (1 << 30, "1 GB or more"),
 ];
 
+/// In days.
+pub const AGE_CHOICES: [(u64, &str); 4] = [
+    (0, "Any age"),
+    (30, "Older than 30 days"),
+    (90, "Older than 90 days"),
+    (180, "Older than 180 days"),
+];
+
 #[derive(Default, PartialEq, Clone)]
 pub struct Filter {
     pub text: String,
-    /// A `project_key`.
-    pub project: Option<String>,
+    /// A `project_key` and the `project_name`, which is shown also when the project is gone.
+    pub project: Option<(String, String)>,
     pub status: Status,
     pub min_size: u64,
+    /// In days since the newest activity of the session and all that is deleted with it.
+    pub min_age: u64,
 }
 
 impl Filter {
@@ -327,8 +352,12 @@ impl Tab {
         self.matching.clear();
         let text = self.filter.text.trim().to_lowercase();
         // With a search or a filter, every match is shown without expanding anything.
-        let forced =
-            !text.is_empty() || self.filter.status != Status::All || self.filter.min_size > 0;
+        let forced = !text.is_empty()
+            || self.filter.status != Status::All
+            || self.filter.min_size > 0
+            || self.filter.min_age > 0;
+        let age = Duration::from_secs(self.filter.min_age * 86_400);
+        let before = (self.filter.min_age > 0).then(|| SystemTime::now() - age);
         let mut shown = HashSet::new();
         let projects = &loaded.data.projects;
         let mut order: Vec<usize> = (0..projects.len()).collect();
@@ -340,7 +369,7 @@ impl Tab {
         for p in order {
             let project = &projects[p];
             let key = project_key(project);
-            if self.filter.project.as_ref().is_some_and(|k| *k != key) {
+            if self.filter.project.as_ref().is_some_and(|p| p.0 != key) {
                 continue;
             }
             let path = project
@@ -356,6 +385,7 @@ impl Tab {
                 loaded,
                 filter: &self.filter,
                 text: &text,
+                before,
                 in_path: !text.is_empty() && path.contains(&text),
                 open: &self.open,
                 forced,
@@ -398,12 +428,6 @@ impl Tab {
     /// After a new inventory: what is no longer listed is no longer selected.
     pub fn keep_listed(&mut self, loaded: &Loaded) {
         self.selected.retain(|id| loaded.selectable(id));
-        let projects = &loaded.data.projects;
-        if let Some(chosen) = &self.filter.project
-            && !projects.iter().any(|p| project_key(p) == *chosen)
-        {
-            self.filter.project = None;
-        }
         self.arrange(loaded);
     }
 
@@ -416,6 +440,13 @@ impl Tab {
         } else {
             self.selected.extend(ids.iter().cloned());
         }
+    }
+
+    /// The number of projects that the selected sessions are in.
+    pub fn selected_projects(&self, loaded: &Loaded) -> usize {
+        let nodes = self.selected.iter().filter_map(|id| loaded.node(id));
+        let projects: HashSet<_> = nodes.map(|n| loaded.nodes[n].project).collect();
+        projects.len()
     }
 
     /// The number of sessions and subagents that go with the selected ones, and the size of all.
@@ -440,6 +471,8 @@ struct Search<'a> {
     loaded: &'a Loaded,
     filter: &'a Filter,
     text: &'a str,
+    /// Only what is older than this, if the age matters.
+    before: Option<SystemTime>,
     in_path: bool,
     open: &'a HashSet<String>,
     forced: bool,
@@ -452,7 +485,14 @@ impl Search<'_> {
     fn add(&mut self, n: usize, depth: usize, rows: &mut Vec<Row>) -> bool {
         let node = &self.loaded.nodes[n];
         let session = self.loaded.session(n);
-        let found = self.filter.status.matches(session)
+        // An old subagent does not make its newer session old, so nothing below is shown either.
+        if let Some(before) = self.before
+            && node.newest.is_none_or(|time| time >= before)
+        {
+            return false;
+        }
+        let project = &self.loaded.data.projects[node.project];
+        let found = self.filter.status.matches(session, project)
             && node.size >= self.filter.min_size
             && (self.text.is_empty()
                 || self.in_path

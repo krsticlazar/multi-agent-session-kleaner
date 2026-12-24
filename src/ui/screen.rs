@@ -31,9 +31,9 @@ use super::{
     help::{self, Help},
     icons, theme,
     view::{
-        Chosen, Details, Filter, Loaded, Row, SIZE_CHOICES, Sort, Status, Tab, count_text,
-        date_text, details, one_line, open_key, path_text, project_key, project_name, session_name,
-        size_text, state_text,
+        AGE_CHOICES, Chosen, Details, Filter, Loaded, Row, SIZE_CHOICES, Sort, Status, Tab,
+        count_text, date_text, details, one_line, open_key, path_text, project_key, project_name,
+        session_name, size_text, state_text,
     },
     widgets,
 };
@@ -352,7 +352,8 @@ impl App {
         let tab = &mut self.tabs[self.current];
         let before = tab.filter.clone();
         let order = tab.sort;
-        // Next to the search, because the row of the filters is full at the smallest width.
+        // The order and the age are next to the search, because the row of the filters is full at
+        // the smallest width.
         egui::Sides::new().shrink_left().show(
             ui,
             |ui| {
@@ -362,7 +363,10 @@ impl App {
                     "Search project, session name or ID",
                 )
             },
-            |ui| sort_combo(ui, &mut tab.sort),
+            |ui| {
+                sort_combo(ui, &mut tab.sort);
+                age_combo(ui, &mut tab.filter.min_age);
+            },
         );
         // One row where it fits, so that a low window keeps room for the list.
         let mut changed = false;
@@ -408,8 +412,9 @@ impl App {
         // With nothing selected there is nothing to count, and the list gets the room.
         if !tab.selected.is_empty() {
             ui.horizontal_wrapped(|ui| {
-                let count = count_text(tab.selected.len(), "session");
-                widgets::stat(ui, &count, "selected");
+                let sessions = count_text(tab.selected.len(), "session");
+                let projects = count_text(tab.selected_projects(loaded), "project");
+                widgets::stat(ui, &format!("{sessions} in {projects}"), "selected");
                 if more > 0 {
                     let s = if more == 1 { "" } else { "s" };
                     ui.label(format!("+ {more} subagent{s} or side chat{s}"));
@@ -1111,23 +1116,24 @@ fn problems(ui: &mut Ui, loaded: &Loaded) {
 
 fn filters(ui: &mut Ui, loaded: &Loaded, filter: &mut Filter) {
     let projects = &loaded.data.projects;
-    let chosen = filter.project.as_ref();
-    let chosen = chosen.and_then(|key| projects.iter().find(|p| project_key(p) == *key));
+    let chosen = filter.project.as_ref().map(|(_, name)| name.clone());
     let response = egui::ComboBox::from_id_salt("project-filter")
         .width(160.0)
         .truncate()
-        .selected_text(chosen.map_or("All projects".into(), project_name))
+        .selected_text(chosen.unwrap_or("All projects".into()))
         .show_ui(ui, |ui| {
             ui.selectable_value(&mut filter.project, None, "All projects");
             for project in projects {
                 let path = project.path.as_deref();
                 let label = path.map_or("Unknown project".into(), path_text);
-                ui.selectable_value(&mut filter.project, Some(project_key(project)), label);
+                let value = Some((project_key(project), project_name(project)));
+                ui.selectable_value(&mut filter.project, value, label);
             }
         })
         .response;
     name_combo(&response, "Project filter");
-    let response = egui::ComboBox::from_id_salt("status-filter")
+    const MOVED: &str = "A moved or renamed folder also counts as missing.";
+    let mut response = egui::ComboBox::from_id_salt("status-filter")
         .width(130.0)
         .selected_text(
             Status::CHOICES
@@ -1137,10 +1143,16 @@ fn filters(ui: &mut Ui, loaded: &Loaded, filter: &mut Filter) {
         )
         .show_ui(ui, |ui| {
             for (status, label) in Status::CHOICES {
-                ui.selectable_value(&mut filter.status, status, label);
+                let choice = ui.selectable_value(&mut filter.status, status, label);
+                if status == Status::FolderMissing {
+                    choice.on_hover_text(MOVED);
+                }
             }
         })
         .response;
+    if filter.status == Status::FolderMissing {
+        response = response.on_hover_text(MOVED);
+    }
     name_combo(&response, "Status filter");
     let response = egui::ComboBox::from_id_salt("size-filter")
         .width(110.0)
@@ -1157,6 +1169,20 @@ fn filters(ui: &mut Ui, loaded: &Loaded, filter: &mut Filter) {
         })
         .response;
     name_combo(&response, "Size filter");
+}
+
+fn age_combo(ui: &mut Ui, min_age: &mut u64) {
+    let chosen = AGE_CHOICES.iter().find(|(days, _)| days == min_age);
+    let response = egui::ComboBox::from_id_salt("age-filter")
+        .width(130.0)
+        .selected_text(chosen.map_or("", |(_, label)| label))
+        .show_ui(ui, |ui| {
+            for (days, label) in AGE_CHOICES {
+                ui.selectable_value(min_age, days, label);
+            }
+        })
+        .response;
+    name_combo(&response, "Age filter");
 }
 
 fn sort_combo(ui: &mut Ui, sort: &mut Sort) {

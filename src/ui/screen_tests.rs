@@ -172,6 +172,120 @@ fn sorting_changes_only_the_order() {
 }
 
 #[test]
+fn unknown_dates_and_unchecked_folders_never_match_the_filters() {
+    use std::time::{Duration, SystemTime};
+    let now = SystemTime::now();
+    // Days ago, or a time in the future below 0.
+    let session = |id: &str, days: Option<i64>| {
+        let mut session = Session::new(id.into());
+        session.files.push(OwnedFile {
+            path: PathBuf::from(id),
+            size: 1,
+            modified: days.map(|days| {
+                let distance = Duration::from_secs(days.unsigned_abs() * 86_400);
+                if days < 0 {
+                    now + distance
+                } else {
+                    now - distance
+                }
+            }),
+        });
+        session
+    };
+    let project = |path: &str, folder_missing, sessions| Project {
+        path: Some(PathBuf::from(path)),
+        folder_missing,
+        sessions,
+    };
+    let [mut codex, _] = Fixture::new().collect();
+    codex.projects = vec![
+        project(
+            "gone",
+            Some(true),
+            vec![
+                session("old", Some(100)),
+                session("young", Some(20)),
+                session("unknown", None),
+                session("future", Some(-400)),
+                // Its subagent worked yesterday.
+                session("continued", Some(200)),
+                session("child", Some(1)),
+                // Its subagent is old, but it is not.
+                session("again", Some(2)),
+                session("old child", Some(200)),
+                // Nothing is known about one of its subagents.
+                session("unclear", Some(200)),
+                session("dateless", None),
+            ],
+        ),
+        project("unchecked", None, vec![session("u", Some(100))]),
+        project("there", Some(false), vec![session("t", Some(200))]),
+    ];
+    let links = [
+        ("continued", "child"),
+        ("again", "old child"),
+        ("unclear", "dateless"),
+    ];
+    codex.links = links
+        .map(|(parent, child)| crate::model::SubagentLink {
+            parent_id: parent.into(),
+            child_id: child.into(),
+        })
+        .into();
+    let loaded = Loaded::new(codex);
+    let mut tab = Tab::default();
+    let mut matching = |status, min_age| {
+        tab.filter.status = status;
+        tab.filter.min_age = min_age;
+        tab.arrange(&loaded);
+        let mut found = tab.matching.clone();
+        found.sort();
+        (found.join(" "), tab.rows.len())
+    };
+    // The rows are the projects and the sessions.
+    assert_eq!(matching(Status::All, 30), ("old t u".into(), 6));
+    assert_eq!(matching(Status::All, 180), ("t".into(), 2));
+    assert_eq!(matching(Status::FolderMissing, 90), ("old".into(), 2));
+    let (missing, _) = matching(Status::FolderMissing, 0);
+    assert_eq!(missing, "again continued future old unclear unknown young");
+}
+
+#[test]
+fn the_filter_of_a_project_that_is_gone_stays_and_can_be_cleared() {
+    let fixture = fixture();
+    let mut app = app(fixture.collect());
+    let project = &app.loaded[0].as_ref().unwrap().data.projects[0];
+    let filter = (view::project_key(project), view::project_name(project));
+    app.tabs[0].filter.project = Some(filter);
+    let [mut codex, claude] = fixture.collect();
+    // Another project is still there.
+    codex.projects[0].path = Some(PathBuf::from("D:\\another"));
+    show(&mut app, [codex, claude]);
+    let mut harness = harness(app, 680.0);
+    harness.run();
+    let shown = |harness: &Harness<App>, wanted: &str| {
+        harness.output().shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == wanted)
+        })
+    };
+    assert!(shown(&harness, "gone") && !shown(&harness, "All projects"));
+    harness.get_by_label("No session matches the filters");
+    // It would take the sessions of the other project.
+    harness.get_by_label("Select all shown").click();
+    harness.run();
+    assert!(harness.state().selection().is_empty());
+    harness.get_by_label("Clear filters").click();
+    harness.run();
+    assert!(shown(&harness, "All projects"));
+    harness.get_by_label_contains("Details of another");
+
+    // The footer counts the projects of what is selected.
+    harness.get_by_label("Select all").click();
+    harness.run();
+    harness.get_by_label("2 sessions in 1 project");
+}
+
+#[test]
 fn selection_stays_with_its_provider_and_survives_refresh() {
     let fixture = fixture();
     let mut harness = harness(app(fixture.collect()), 960.0);
@@ -285,6 +399,7 @@ fn both_widths_fit_with_zero_one_and_both_providers() {
                 "Delete on server",
                 "Refresh",
                 "Sort",
+                "Age filter",
                 "Select all",
                 "Deselect all",
             ] {
