@@ -715,23 +715,30 @@ fn similar(names: [&str; 3]) {
 #[test]
 #[ignore]
 fn claude_executor_purges_a_project() {
-    purges_a_project(Driver::Executor, false);
+    purges_a_project(Driver::Executor, false, false);
+}
+
+#[test]
+#[ignore]
+fn claude_executor_purges_with_forward_slashes_in_the_home() {
+    purges_a_project(Driver::Executor, false, true);
 }
 
 #[test]
 #[ignore]
 fn claude_executor_purges_a_missing_project() {
-    purges_a_project(Driver::Executor, true);
+    purges_a_project(Driver::Executor, true, false);
 }
 
 #[test]
 #[ignore]
 fn claude_gui_purges_a_project() {
-    purges_a_project(Driver::Window, false);
+    purges_a_project(Driver::Window, false, false);
 }
 
-/// With `missing`, the project's folder is gone before the purge.
-fn purges_a_project(driver: Driver, missing: bool) {
+/// With `missing`, the project's folder is gone before the purge. With `forward`,
+/// `CLAUDE_CONFIG_DIR` has forward slashes.
+fn purges_a_project(driver: Driver, missing: bool, forward: bool) {
     let case = setup(["first", "second", "third"], false);
     let [target, others @ ..] = &case.projects;
     let root = case.sandbox.root();
@@ -746,6 +753,10 @@ fn purges_a_project(driver: Driver, missing: bool) {
     let mut env = crate::claude_env(&url);
     // Purge must see auto memory as it would for a user.
     env.retain(|(key, _)| *key != "CLAUDE_CODE_DISABLE_AUTO_MEMORY");
+    let home = slashes(root.join("claude").to_str().unwrap());
+    if forward {
+        env.push(("CLAUDE_CONFIG_DIR", &home));
+    }
     let answer = executor::run(
         &case.sandbox,
         driver,
@@ -779,6 +790,143 @@ fn purges_a_project(driver: Driver, missing: bool) {
     assert!(!resumes(&case, 0), "the purged session resumed");
     assert!(resumes(&case, 1), "another project lost its session");
     assert_end(&case);
+}
+
+#[test]
+#[ignore]
+fn claude_executor_purges_a_project_with_two_spellings() {
+    // The user starts Claude Code in `D:\x\first` and in `d:\x\first`, or in `D:\x\FIRST`.
+    let drive = |path: &str| path[..1].to_ascii_lowercase() + &path[1..];
+    let name = |path: &str| path.replace("first", "FIRST");
+    // Claude Code 2.1.357 names both entries, which the plan does not accept.
+    two_spellings(drive, false, None);
+    two_spellings(drive, true, None);
+    two_spellings(name, true, None);
+    // Here it purges only the spelling that it was given, and says that nothing is left.
+    two_spellings(name, false, Some("Partial"));
+    // Only the sessions differ, and nothing else was recorded with the other spelling.
+    two_spellings(drive, false, Some("Deleted"));
+    two_spellings(name, false, Some("Deleted"));
+}
+
+/// One project folder with a session in each of two spellings. Unless the purge is `expected` to end
+/// as "Deleted", the other spelling also gets a settings entry and a prompt. With `second`, the purge
+/// names the other spelling. `expected` is `None` if it is blocked.
+fn two_spellings(spell: impl Fn(&str) -> String, second: bool, expected: Option<&str>) {
+    let case = setup(["first", "second", "third"], false);
+    let (sandbox, root) = (&case.sandbox, case.sandbox.root());
+    let target = &case.projects[0];
+    let other = PathBuf::from(spell(target.path()));
+    println!("\n######## {} and {}", target.path(), other.display());
+    let url = case.mock.url();
+    let earlier = snapshot(root).unwrap();
+    let output = claude(sandbox, &other, &url, &[], "Say hello.");
+    assert!(output.status.success());
+    let session = new_session("other spelling", root, &earlier, &snapshot(root).unwrap());
+    let transcript = fs::read_to_string(root.join(session.transcript())).unwrap();
+    let cwd = transcript.lines().find_map(|line| {
+        let row = line.trim().starts_with('{').then(|| members(line))?;
+        row.get("cwd").cloned()
+    });
+    println!("transcript: {:?}, cwd: {cwd:?}", session.transcript());
+
+    let clean = expected == Some("Deleted");
+    // What Claude Code wrote itself. The rest is added by hand.
+    let entries = shared(root).projects;
+    print_list("project entries by Claude Code", entries.keys());
+    let key = slashes(other.to_str().unwrap());
+    if !clean && !entries.contains_key(&key) {
+        println!("synthetic: the second entry in .claude.json");
+        let config = fs::read_to_string(root.join(CONFIG)).unwrap();
+        let start = config.find(r#""projects""#).unwrap();
+        let start = start + config[start..].find('{').unwrap() + 1;
+        let entry = format!(r#"{key:?}:{{"hasTrustDialogAccepted":true}},"#);
+        fs::write(
+            root.join(CONFIG),
+            [&config[..start], &entry, &config[start..]].concat(),
+        )
+        .unwrap();
+    }
+    if !clean {
+        println!("synthetic: the second prompt in history.jsonl");
+        let mut history = fs::read_to_string(root.join(HISTORY)).unwrap();
+        history += &format!(
+            r#"{{"display":"Say hello.","pastedContents":{{}},"timestamp":1766400000000,"project":{:?},"sessionId":{:?}}}"#,
+            other.to_str().unwrap(),
+            session.id
+        );
+        history.push('\n');
+        fs::write(root.join(HISTORY), history).unwrap();
+    }
+
+    let same = |text: &str| {
+        let path = slashes(text.trim_matches('"'));
+        path.eq_ignore_ascii_case(&key)
+    };
+    // The entries and the prompts of the project, in every spelling, and those of others.
+    let state = || {
+        let Shared {
+            projects, history, ..
+        } = shared(root);
+        let (own, others): (Vec<_>, Vec<_>) = projects.into_iter().partition(|(k, _)| same(k));
+        let (lines, other_lines): (Vec<_>, Vec<_>) = history
+            .into_iter()
+            .partition(|line| same(&members(line)["project"]));
+        let own = own.into_iter().map(|(key, _)| key);
+        (own.chain(lines).collect::<Vec<_>>(), others, other_lines)
+    };
+    let (own, others, other_lines) = state();
+    assert_eq!(own.len(), if clean { 3 } else { 5 }, "{own:?}");
+    for path in [target.path(), other.to_str().unwrap()] {
+        run_purge(sandbox, path, "--dry-run", &url);
+    }
+
+    // `target_path` accepts only the spelling on the disk.
+    target_path(sandbox, &target.folder);
+    let resolved = sandbox.guard().check(&other).unwrap();
+    assert_eq!(resolved, sandbox.guard().check(&target.folder).unwrap());
+    let path = if second {
+        other.to_str().unwrap()
+    } else {
+        target.path()
+    };
+    let mut env = crate::claude_env(&url);
+    // Purge must see auto memory as it would for a user.
+    env.retain(|(key, _)| *key != "CLAUDE_CODE_DISABLE_AUTO_MEMORY");
+    let before = settled(root);
+    let answer = executor::run(
+        sandbox,
+        Driver::Executor,
+        "claude",
+        &[path],
+        Mode::Execute,
+        &env,
+    );
+    let after = settled(root);
+    print_diff("executor", &before, &after);
+    crate::assert_isolated(sandbox, &after, &[&target.session.id, &session.id]);
+    let (left, others_after, other_lines_after) = state();
+    print_list("of the project after the purge", &left);
+    assert_eq!((others, other_lines), (others_after, other_lines_after));
+    println!("\nverdict: {answer:?}");
+    let Some(expected) = expected else {
+        assert!(answer.results.is_empty() && !answer.blocked.is_empty());
+        assert_eq!(before, after, "a blocked purge changed something");
+        return;
+    };
+    let status = &answer.results[0][1];
+    assert_eq!(status, expected, "left: {left:?}");
+    if clean {
+        assert!(left.is_empty() && answer.leftovers.is_empty(), "{left:?}");
+        assert!(!after.contains_key(&target.data()));
+        // For the record: the reply that the last check has to understand.
+        run_purge(sandbox, other.to_str().unwrap(), "--dry-run", &url);
+        return;
+    }
+    // The entry and the prompt, and both are named.
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(answer.leftovers.iter().any(|line| line.contains(&key)));
+    assert!(answer.leftovers.iter().any(|l| l.contains("history.jsonl")));
 }
 
 #[test]

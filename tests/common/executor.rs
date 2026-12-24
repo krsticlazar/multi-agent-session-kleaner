@@ -51,6 +51,8 @@ pub struct Answer {
     pub blocked: Vec<String>,
     /// Item, status and reason of each operation.
     pub results: Vec<[String; 3]>,
+    /// Of all operations. Empty for the window.
+    pub leftovers: Vec<String>,
 }
 
 impl Answer {
@@ -128,6 +130,7 @@ pub fn run(
     Answer {
         blocked: serde_json::from_value(answer["blocked"].clone()).unwrap(),
         results: serde_json::from_value(answer["results"].clone()).unwrap(),
+        leftovers: serde_json::from_value(answer["leftovers"].clone()).unwrap(),
     }
 }
 
@@ -175,7 +178,7 @@ fn executor_process() {
     if request["window"] == true {
         let results = gui::operate(root, provider, &targets, request["archive"].as_bool());
         // `operate` fails if anything is blocked.
-        let answer = json!({"blocked": [], "results": results});
+        let answer = json!({"blocked": [], "results": results, "leftovers": []});
         fs::write(root.join(ANSWER_FILE), answer.to_string()).unwrap();
         return;
     }
@@ -215,7 +218,7 @@ fn executor_process() {
             thread::sleep(Duration::from_millis(50));
         }
     }
-    let mut results = Vec::new();
+    let (mut results, mut left) = (Vec::new(), Vec::new());
     let accepted = [Acknowledgement::NewerVersion, Acknowledgement::ProjectPurge];
     if request["preview"] != true
         && let Some(plan) = plan.confirm(&accepted)
@@ -239,10 +242,11 @@ fn executor_process() {
             assert!(!leftovers.any(|line| line.contains("not checked")));
         }
         for result in found {
+            left.extend(result.leftovers);
             let status = format!("{:?}", result.status);
             results.push([result.item, status, result.reason]);
         }
     }
-    let answer = json!({"blocked": blocked, "results": results});
+    let answer = json!({"blocked": blocked, "results": results, "leftovers": left});
     fs::write(root.join(ANSWER_FILE), answer.to_string()).unwrap();
 }

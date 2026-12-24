@@ -136,6 +136,7 @@ Deleting sessions keeps project memory. Only "Purge project data and memory" can
 - Old copies of `.claude.json` in `backups`, which can name the project.
 - Two empty files per session, which Claude Code adds to `state\deleted-transcripts`.
 - Debug logs of other sessions, which can name the project.
+- A settings entry and prompts under another spelling of the path, such as other capital letters, can stay if no session uses that spelling. MASKL does not check this.
 
 ### What is blocked
 

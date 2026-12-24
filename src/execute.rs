@@ -3,7 +3,7 @@
 
 use crate::{
     codex,
-    inventory::{self, Cache, ProviderData},
+    inventory::{self, Cache, ProviderData, key},
     model::{Root, RootKind, RootState, Session, ready_root},
     plan::{
         self, ConfirmedPlan, Contents, DryRun, Method, Operation, PlannedFile, PlannedFolder,
@@ -548,10 +548,10 @@ impl Executor<'_> {
         let failure = problem(&output);
         let mut done = judge(gone, total, failure, left, lost(operation, &before));
 
-        let again = || run_dry_run(&program, project, access.folder, access.timeout);
+        let again = |path| run_dry_run(&program, path, access.folder, access.timeout);
         if done.status == Status::Failed && !matches!(output.outcome, Outcome::NotStarted(_)) {
             // The purge can have removed only what the inventory does not list.
-            let now = again().and_then(|output| parse_dry_run(&output));
+            let now = again(project).and_then(|output| parse_dry_run(&output));
             let same = matches!((&operation.method, now),
                 (Method::Purge { dry_run, .. }, Ok(now)) if *dry_run == now);
             if !same {
@@ -559,35 +559,51 @@ impl Executor<'_> {
                 done.reason += "; some of the project's other data is gone or cannot be checked";
             }
         } else if done.status == Status::Deleted {
-            let output = again();
-            let nothing =
-                matches!(&output, Ok(output) if nothing_left(output, project, &before.roots));
-            match output.and_then(|output| parse_dry_run(&output)) {
-                _ if nothing => {}
-                Ok(now) => {
-                    let still: Vec<_> = now
-                        .shared()
-                        .map(|item| format!("{item} still has data of the project"))
-                        .collect();
-                    if !still.is_empty() {
-                        done.status = Status::Partial;
-                        done.surprise = true;
-                        let reason = "not everything was removed from the shared files";
-                        add_reason(&mut done.reason, reason);
-                        done.leftovers.extend(still);
-                    }
+            // Claude Code can leave the entry and the prompts of another spelling of the path, and
+            // its dry run then says that nothing is left.
+            let mut spellings = vec![project];
+            for other in operation
+                .sessions
+                .iter()
+                .filter_map(|s| s.project.as_deref())
+            {
+                // Not as paths: `d:` and `D:` are equal then.
+                let known = |path: &&Path| path.as_os_str() == other.as_os_str();
+                if key(other) == key(project) && !spellings.iter().any(known) {
+                    spellings.push(other);
                 }
-                Err(reason) => {
-                    done.status = Status::Unknown;
-                    done.surprise = true;
-                    let reason = format!("the result cannot be checked: {reason}");
-                    add_reason(&mut done.reason, &reason);
-                    if let Some(copies) = kept_copies(operation) {
-                        add_reason(&mut done.reason, &copies);
-                    }
-                    let unchecked = "the prompts and the settings entry were not checked";
-                    done.leftovers.push(unchecked.into());
+            }
+            let (mut still, mut unchecked) = (Vec::new(), None);
+            for path in spellings {
+                let output = again(path);
+                if matches!(&output, Ok(output) if nothing_left(output, path, &before.roots)) {
+                    continue;
                 }
+                match output.and_then(|output| parse_dry_run(&output)) {
+                    Ok(now) => still.extend(
+                        now.shared()
+                            .map(|item| format!("{item} still has data of {}", path.display())),
+                    ),
+                    Err(reason) => unchecked = Some(reason),
+                }
+            }
+            if !still.is_empty() {
+                done.status = Status::Partial;
+                done.surprise = true;
+                let reason = "not everything was removed from the shared files";
+                add_reason(&mut done.reason, reason);
+                done.leftovers.extend(still);
+            }
+            if let Some(reason) = unchecked {
+                done.status = Status::Unknown;
+                done.surprise = true;
+                let reason = format!("the result cannot be checked: {reason}");
+                add_reason(&mut done.reason, &reason);
+                if let Some(copies) = kept_copies(operation) {
+                    add_reason(&mut done.reason, &copies);
+                }
+                let unchecked = "the prompts and the settings entry were not checked";
+                done.leftovers.push(unchecked.into());
             }
         }
         checked_roots(operation, done)
@@ -2101,6 +2117,39 @@ fn main() {
         ] {
             assert!(!check(code, stdout, &stderr, truncated), "{code} {stderr}");
         }
+    }
+
+    #[test]
+    fn a_purge_is_checked_for_every_spelling_of_the_project() {
+        let lab = purge_lab();
+        lab.fixture.claude("MY APP", C);
+        let project = lab.fixture.path("my app");
+        let home = lab.fixture.home("");
+        let (shown, home) = (project.display(), home.display());
+        let reply = lab.fixture.path("bin/reply");
+        // The right answer for one spelling proves nothing for the other one.
+        write(
+            &reply,
+            &format!("No Claude Code project data found for {shown} under {home}.\n"),
+        );
+        lab.script("purged", &[format!("complain|{}", reply.display())]);
+        let script = lab.fixture.path("bin/--yes.txt");
+        let copy = format!(
+            "copy|{}|{}\n",
+            lab.fixture.path("bin/purged.txt").display(),
+            lab.fixture.path("bin/--dry-run.txt").display()
+        );
+        let text = fs::read_to_string(&script).unwrap();
+        fs::write(&script, text + &copy).unwrap();
+        let results = lab.execute(&lab.purge(lab.dry_run()));
+        assert_eq!(statuses(&results), [Unknown], "{results:?}");
+        let other = lab.fixture.path("MY APP");
+        let log = lab.log();
+        assert_eq!(
+            log[log.len() - 2..],
+            [&project, &other].map(|path| format!("purge {} --dry-run", path.display()))
+        );
+        assert_eq!(log.iter().filter(|l| l.ends_with("--yes")).count(), 1);
     }
 
     #[test]

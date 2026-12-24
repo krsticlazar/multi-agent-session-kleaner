@@ -349,7 +349,14 @@ fn prepare(
     extra: &[(&str, &str)],
     terminal: bool,
 ) -> io::Result<(Command, Option<PathBuf>)> {
-    for (key, _) in extra {
+    for (key, value) in extra {
+        // Only another spelling of the same folder.
+        let claude = sandbox.root().join("claude");
+        if *key == "CLAUDE_CONFIG_DIR"
+            && resolve(Path::new(value)).is_ok_and(|path| resolve(&claude).is_ok_and(|c| c == path))
+        {
+            continue;
+        }
         if ![
             "ANTHROPIC_BASE_URL",
             "ANTHROPIC_API_KEY",
