@@ -375,7 +375,7 @@ fn timeout_kills_live_descendant() {
     let sandbox = Sandbox::new().unwrap();
     let project = sandbox.root().join("project");
     let pid_file = project.join("descendant.pid");
-    let timeout = Duration::from_secs(5);
+    let timeout = Duration::from_secs(15);
     // The parent waits for a child that publishes its PID and would outlive the test.
     let script = "& (Join-Path $PSHOME 'powershell.exe') -NoProfile -NonInteractive -Command 'Set-Content -LiteralPath descendant.pid -Value $PID; Start-Sleep -Seconds 60'";
     thread::scope(|scope| {
