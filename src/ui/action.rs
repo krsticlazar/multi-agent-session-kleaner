@@ -160,6 +160,8 @@ pub struct Action {
     request: Request,
     stage: Stage,
     lines: Lines,
+    /// What planning has read, for the run.
+    cache: Cache,
     /// The user closed the window during the run.
     closing: bool,
     /// Why the confirmed plan did not start.
@@ -183,6 +185,7 @@ impl Action {
             request: request.clone(),
             stage: Stage::Planning(receiver),
             lines: Lines::default(),
+            cache: Cache::default(),
             closing: false,
             refused: None,
             again: false,
@@ -218,6 +221,7 @@ impl Action {
                     self.lines = Lines::new(describe(&self.request, &preview));
                     let accepts = accepts(&self.request, &preview);
                     self.stage = Stage::Confirm(preview, accepts);
+                    self.cache = cache.clone();
                     Some(Event::Planned(cache))
                 }
                 Err(TryRecvError::Empty) => None,
@@ -322,6 +326,7 @@ impl Action {
         let stop = Arc::new(AtomicBool::new(false));
         let (world, provider) = (self.world.clone(), self.provider);
         let (thread_stop, thread_ctx) = (stop.clone(), ctx.clone());
+        let cache = std::mem::take(&mut self.cache);
         thread::spawn(move || {
             let _lock = lock;
             let access = Access {
@@ -336,7 +341,7 @@ impl Action {
                     !thread_stop.load(Relaxed)
                 },
             };
-            let results = execute::execute(plan, &access);
+            let results = execute::execute(plan, &access, cache);
             let _ = sender.send(Step::Finished(results));
             thread_ctx.request_repaint();
         });

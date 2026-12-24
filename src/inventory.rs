@@ -43,7 +43,7 @@ pub struct ProviderData {
 
 /// The content of session files that do not change between two inventories. Reading them, above all
 /// whole Claude Code transcripts, is most of the work.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Cache {
     codex: Memo<codex::Header>,
     claude: Memo<claude::Transcript>,

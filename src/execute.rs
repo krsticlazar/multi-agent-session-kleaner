@@ -102,16 +102,17 @@ impl Done {
 
 /// Takes the plan, so that it can be executed only once. There is one result for each operation, in
 /// the order of the plan, then one for each blocked item, so that a batch with blocked items never
-/// looks like a full success.
-pub fn execute(plan: ConfirmedPlan, access: &Access) -> Vec<ItemResult> {
+/// looks like a full success. `cache` can come from an earlier inventory.
+pub fn execute(plan: ConfirmedPlan, access: &Access, cache: Cache) -> Vec<ItemResult> {
     let mut executor = Executor {
         access,
         plan: &plan,
-        cache: Cache::default(),
+        cache,
+        next: None,
     };
     let mut results: Vec<ItemResult> = Vec::new();
     let mut stopped: Option<String> = None;
-    for operation in &plan.operations {
+    for (at, operation) in plan.operations.iter().enumerate() {
         let item = match &operation.method {
             Method::Purge { command, .. } => command.get(2).cloned().unwrap_or_default(),
             _ => operation.sessions[0].id.clone(),
@@ -122,7 +123,7 @@ pub fn execute(plan: ConfirmedPlan, access: &Access) -> Vec<ItemResult> {
         let before = space(operation);
         let done = match &stopped {
             Some(reason) => Done::untouched(Status::Skipped, reason),
-            None => executor.operation(operation),
+            None => executor.operation(operation, plan.operations.get(at + 1)),
         };
         if done.surprise {
             stopped = Some(format!("the batch stopped after {item}: {}", done.reason));
@@ -387,16 +388,20 @@ struct Executor<'a> {
     access: &'a Access<'a>,
     plan: &'a Contents,
     cache: Cache,
+    /// What the scan after one Codex deletion found of the operation that follows, and the databases
+    /// at that time.
+    next: Option<(codex::Stamps, Found)>,
 }
 
 impl Executor<'_> {
-    fn operation(&mut self, operation: &Operation) -> Done {
+    /// `next` is the operation that follows in the plan.
+    fn operation(&mut self, operation: &Operation, next: Option<&Operation>) -> Done {
         match &operation.method {
             Method::DeleteFiles => self.delete_files(operation),
             Method::Run(commands) => {
                 let delete = |command: &Vec<String>| command.get(3).is_some_and(|c| c == "delete");
                 if commands.iter().all(delete) {
-                    self.delete_with_codex(operation, commands)
+                    self.delete_with_codex(operation, commands, next)
                 } else if let (Some(archived), [command]) =
                     (archives(&operation.method), commands.as_slice())
                 {
@@ -472,7 +477,14 @@ impl Executor<'_> {
         }
     }
 
-    fn delete_with_codex(&mut self, operation: &Operation, commands: &[Vec<String>]) -> Done {
+    fn delete_with_codex(
+        &mut self,
+        operation: &Operation,
+        commands: &[Vec<String>],
+        next: Option<&Operation>,
+    ) -> Done {
+        // Only for this operation, also if it is skipped.
+        let mut scanned = self.next.take();
         // The inventory and the rows before the first command.
         let mut before: Option<(ProviderData, Found)> = None;
         let mut failure = None;
@@ -492,7 +504,14 @@ impl Executor<'_> {
                         }
                     } else {
                         // Without readable databases, the result could not be checked.
-                        match scan(operation, &data.roots) {
+                        let same = |(stamps, _): &(codex::Stamps, _)| {
+                            codex::stamps(&data.roots).as_ref() == Some(stamps)
+                        };
+                        let found = match scanned.take().filter(same) {
+                            Some((_, found)) => Ok(found),
+                            None => scan(&[operation], &data.roots).map(|mut all| all.remove(0)),
+                        };
+                        match found {
                             Ok(found) => before = Some((data, found)),
                             Err(reason) => {
                                 failure = Some((Status::Failed, reason));
@@ -525,7 +544,31 @@ impl Executor<'_> {
             let reason = failure.map_or("there is nothing to run".into(), |(_, reason)| reason);
             return Done::untouched(Status::Skipped, reason);
         };
-        verify_codex(operation, &before, &rows, &reported, failure)
+        let after = self.scan_with_next(operation, next, &before.roots);
+        let done = verify_codex(operation, &before, &rows, after, &reported, failure);
+        // After anything but a clean deletion, the next one starts with a scan of its own.
+        if done.status != Status::Deleted || done.surprise {
+            self.next = None;
+        }
+        done
+    }
+
+    /// Scans for both operations at once, and keeps what it found of `next` if no database changed
+    /// in the meantime.
+    fn scan_with_next(
+        &mut self,
+        operation: &Operation,
+        next: Option<&Operation>,
+        roots: &[Root],
+    ) -> Result<Found, String> {
+        let stamps = codex::stamps(roots);
+        let operations: Vec<_> = [operation].into_iter().chain(next).collect();
+        let mut found = scan(&operations, roots)?;
+        let of_next = found.drain(1..).next();
+        if stamps == codex::stamps(roots) {
+            self.next = stamps.zip(of_next);
+        }
+        Ok(found.remove(0))
     }
 
     /// Moves one session into the archive, or back if `archived` is false.
@@ -1081,7 +1124,7 @@ fn known_database(path: &Path) -> Option<(&str, u32, u32, bool)> {
     Some((kind, version.parse().ok()?, *tested, *stays))
 }
 
-/// What the databases still have of an operation.
+/// What the databases still have of one operation.
 struct Found {
     /// The ID and the description of rows that say the session is still there.
     unexpected: Vec<(String, String)>,
@@ -1090,31 +1133,41 @@ struct Found {
     counts: HashMap<(PathBuf, String, String), usize>,
 }
 
-fn scan(operation: &Operation, roots: &[Root]) -> Result<Found, String> {
-    let ids: Vec<_> = operation.sessions.iter().map(|s| s.id.as_str()).collect();
+/// One result for each operation. Each file is read once.
+fn scan(operations: &[&Operation], roots: &[Root]) -> Result<Vec<Found>, String> {
+    let sessions = operations.iter().flat_map(|operation| &operation.sessions);
+    let ids: Vec<_> = sessions.map(|session| session.id.as_str()).collect();
+    let databases = codex::rows(roots, &ids)?;
+    let found = operations.iter().map(|o| found(o, &databases));
+    found.collect()
+}
+
+fn found(operation: &Operation, databases: &[codex::Database]) -> Result<Found, String> {
     let (mut unexpected, mut leftovers) = (Vec::new(), Vec::new());
     let mut counts = HashMap::new();
-    for database in codex::rows(roots, &ids)? {
-        let rows = match database.rows {
+    for database in databases {
+        let rows = match &database.rows {
             Ok(rows) => rows,
             Err(reason) if known_database(&database.path).is_none() => {
-                leftovers.push(reason);
+                leftovers.push(reason.clone());
                 continue;
             }
-            Err(reason) => return Err(reason),
+            Err(reason) => return Err(reason.clone()),
         };
         let kind = known_database(&database.path).map(|(kind, ..)| kind);
         let steady = matches!(kind, Some("state" | "thread_history" | "goals" | "queue"));
-        for codex::Rows { id, table, count } in rows {
+        let own = |row: &&codex::Rows| operation.sessions.iter().any(|s| s.id == row.id);
+        for codex::Rows { id, table, count } in rows.iter().filter(own) {
             let file = database.path.display();
             let line = format!("{count} row(s) of {id} in {file}, table {table}");
-            if can_stay(&database.path, count) {
+            if can_stay(&database.path, *count) {
                 leftovers.push(line);
             } else {
                 unexpected.push((id.clone(), line));
             }
             if steady {
-                counts.insert((database.path.clone(), table, id), count);
+                let place = (database.path.clone(), table.clone(), id.clone());
+                counts.insert(place, *count);
             }
         }
     }
@@ -1129,6 +1182,7 @@ fn verify_codex(
     operation: &Operation,
     before: &ProviderData,
     rows: &Found,
+    after: Result<Found, String>,
     reported: &[&str],
     failure: Option<(Status, String)>,
 ) -> Done {
@@ -1154,7 +1208,7 @@ fn verify_codex(
         unexpected,
         leftovers,
         counts,
-    } = match scan(operation, &before.roots) {
+    } = match after {
         Ok(found) => found,
         Err(reason) => return uncertain(reason),
     };
@@ -1225,7 +1279,7 @@ fn verify_codex(
 pub mod tests {
     use super::*;
     use crate::{
-        model::Origin,
+        model::{Origin, Provider},
         plan::{
             Plan, Version,
             tests::{A, B, C, D, Fixture, ids, tested, write},
@@ -1288,6 +1342,8 @@ fn main() {
         stop_after: usize,
         /// Called each time that the program is looked up, with the number of earlier calls.
         on_find: OnFind,
+        /// From the plan to its execution, as in the window.
+        cache: Cell<Cache>,
     }
 
     impl Lab {
@@ -1302,6 +1358,7 @@ fn main() {
                 timeout: Duration::from_secs(30),
                 stop_after: usize::MAX,
                 on_find: Box::new(|_, _| {}),
+                cache: Cell::default(),
             }
         }
 
@@ -1346,9 +1403,14 @@ fn main() {
         }
 
         fn plan(&self, request: Request) -> Plan {
-            let [codex, claude] = self.fixture.collect();
-            let is_codex = self.version.get().0 == 0;
-            let plan = tested(if is_codex { &codex } else { &claude }, request);
+            let provider = match self.version.get().0 {
+                0 => Provider::Codex,
+                _ => Provider::Claude,
+            };
+            let mut cache = self.cache.take();
+            let data = inventory::collect_one(&self.fixture.env(), provider, &mut cache, none);
+            self.cache.set(cache);
+            let plan = tested(&data, request);
             assert_eq!(plan.blocked, []);
             plan
         }
@@ -1392,7 +1454,7 @@ fn main() {
                 timeout: self.timeout,
                 proceed: &|results| results.len() < self.stop_after,
             };
-            execute(plan, &access)
+            execute(plan, &access, self.cache.take())
         }
 
         fn delete(&self, sessions: &[&str]) -> Vec<ItemResult> {
@@ -1564,6 +1626,103 @@ fn main() {
             } else {
                 assert_eq!(statuses(&results), [Failed, Deleted], "{results:?}");
             }
+        }
+    }
+
+    /// A, which Codex deletes, and B. One table that Codex cleans and one that it does not, each with
+    /// a row of A and two of B.
+    fn two_with_rows() -> Lab {
+        let lab = Lab::codex(&[A, B]);
+        for name in ["thread_history_1", "turn_metadata_1"] {
+            let path = lab.fixture.path(&format!("databases/{name}.sqlite"));
+            let sql = format!(
+                "CREATE TABLE h (thread TEXT); INSERT INTO h VALUES ('{A}'), ('{B}'), ('{B}')"
+            );
+            change(&path, &sql);
+        }
+        lab.deletes(A, &[A], &[A]);
+        let script = lab.fixture.path(&format!("bin/{A}.txt"));
+        let text = fs::read_to_string(&script).unwrap();
+        fs::write(&script, text + &takes_history(&lab, "rowid = 1") + "\n").unwrap();
+        lab
+    }
+
+    fn change(database: &Path, sql: &str) {
+        let database = rusqlite::Connection::open(database).unwrap();
+        database.execute_batch(sql).unwrap();
+    }
+
+    /// The line of a script that removes these rows of the history.
+    fn takes_history(lab: &Lab, rows: &str) -> String {
+        let after = lab.fixture.path(&format!("bin/{rows}.sqlite"));
+        let history = lab.fixture.path("databases/thread_history_1.sqlite");
+        fs::copy(&history, &after).unwrap();
+        change(&after, &format!("DELETE FROM h WHERE {rows}"));
+        format!("copy|{}|{}", after.display(), history.display())
+    }
+
+    #[test]
+    fn one_scan_for_two_sessions_keeps_their_rows_apart() {
+        let lab = two_with_rows();
+        // Refused, but one of its two rows is gone.
+        lab.script(B, &[takes_history(&lab, "rowid IN (1, 2)"), "fail".into()]);
+        let results = lab.delete(&[A, B]);
+        assert_eq!(statuses(&results), [Deleted, Partial], "{results:?}");
+        assert_reason(&results[1], "rows in Codex's databases are gone");
+        assert_eq!(results[0].leftovers.len(), 1, "{results:?}");
+        assert!(results[0].leftovers[0].starts_with(&format!("1 row(s) of {A}")));
+        let mut lines = results[1].leftovers.iter();
+        assert!(!lines.any(|line| line.contains(A)), "{results:?}");
+    }
+
+    #[test]
+    fn a_change_between_two_sessions_is_seen() {
+        type Change = fn(&Fixture);
+        fn state(fixture: &Fixture, sql: &str) {
+            let sql = format!("{sql} WHERE id = '{B}'");
+            change(&fixture.path("databases/state_5.sqlite"), &sql);
+        }
+        let changes: [(Status, &str, Change); 7] = [
+            (Skipped, "changed since the preview", |fixture| {
+                let text = fs::read_to_string(fixture.rollout(B)).unwrap() + "{}\n";
+                write(&fixture.rollout(B), &text);
+            }),
+            (Skipped, "does not list it", |fixture| {
+                state(fixture, "DELETE FROM threads");
+            }),
+            (Skipped, "disagree on whether", |fixture| {
+                state(fixture, "UPDATE threads SET archived = 1");
+            }),
+            (Skipped, "changed since the preview", |fixture| {
+                fixture.codex(C, false, "subagent", B);
+            }),
+            // The recheck does not read this database, only the scan does.
+            (Skipped, "history_1.sqlite cannot be read", |fixture| {
+                let path = fixture.path("databases/thread_history_1.sqlite");
+                fs::write(path, "not a database, but long enough").unwrap();
+            }),
+            (Skipped, "-journal file", |fixture| {
+                let path = fixture.path("databases/thread_history_1.sqlite-journal");
+                fs::write(path, "x").unwrap();
+            }),
+            // Not `Partial`: the row was gone before the command.
+            (Failed, "refused", |fixture| {
+                let path = fixture.path("databases/thread_history_1.sqlite");
+                change(&path, "DELETE FROM h WHERE rowid = 2");
+            }),
+        ];
+        for (status, reason, change) in changes {
+            let mut lab = two_with_rows();
+            lab.script(B, &["fail".into()]);
+            lab.on_find = Box::new(move |fixture, call| {
+                if call == 1 {
+                    change(fixture);
+                }
+            });
+            let results = lab.delete(&[A, B]);
+            assert_eq!(statuses(&results), [Deleted, status], "{results:?}");
+            assert_reason(&results[1], reason);
+            assert_eq!(lab.log().len(), 1 + usize::from(status == Failed));
         }
     }
 

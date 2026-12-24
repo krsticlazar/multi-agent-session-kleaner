@@ -592,15 +592,14 @@ pub struct Database {
     pub rows: Result<Vec<Rows>, String>,
 }
 
-/// Every row with one of the IDs in any column, in all `.sqlite` files of all folders. Each file is
-/// read once.
-pub fn rows(roots: &[Root], ids: &[&str]) -> Result<Vec<Database>, String> {
+/// All `.sqlite` files of all folders, each with its folder.
+fn database_files(roots: &[Root]) -> Result<Vec<(&PathBuf, PathBuf)>, String> {
     let mut notes = Vec::new();
     let folders = database_folders(roots, &mut notes);
     if let Some(reason) = notes.first() {
         return Err(reason.to_string());
     }
-    let mut databases = Vec::new();
+    let mut files = Vec::new();
     for folder in folders {
         let entries = fs::read_dir(folder).and_then(Iterator::collect::<io::Result<Vec<_>>>);
         for entry in entries.map_err(|error| format!("{}: {error}", folder.display()))? {
@@ -609,13 +608,48 @@ pub fn rows(roots: &[Root], ids: &[&str]) -> Result<Vec<Database>, String> {
                 .extension()
                 .is_some_and(|extension| extension == "sqlite")
             {
-                let rows = read_database(folder, &path, |transaction| count(transaction, ids))
-                    .map_err(|(_, detail)| unreadable(&path, &detail));
-                databases.push(Database { path, rows });
+                files.push((folder, path));
             }
         }
     }
-    Ok(databases)
+    Ok(files)
+}
+
+/// Every row with one of the IDs in any column, in all databases. Each file is read once.
+pub fn rows(roots: &[Root], ids: &[&str]) -> Result<Vec<Database>, String> {
+    let files = database_files(roots)?.into_iter();
+    let databases = files.map(|(folder, path)| {
+        let rows = read_database(folder, &path, |transaction| count(transaction, ids))
+            .map_err(|(_, detail)| unreadable(&path, &detail));
+        Database { path, rows }
+    });
+    Ok(databases.collect())
+}
+
+/// Path, size and time of every database and its WAL.
+pub type Stamps = Vec<(PathBuf, u64, SystemTime)>;
+
+/// As long as this stays the same, so do the rows. `None` if any of the files cannot be read now.
+pub fn stamps(roots: &[Root]) -> Option<Stamps> {
+    let mut stamps = Vec::new();
+    for (folder, path) in database_files(roots).ok()? {
+        // The same obstacles as before a scan, such as an unfinished change.
+        DatabaseFiles::check(folder, &path).ok()?;
+        let mut wal = path.clone().into_os_string();
+        wal.push("-wal");
+        let stamp = |path: PathBuf| {
+            // Opened, because the size and the time of a file can be seen without the right to read it.
+            let metadata = store::open(folder, &path)?.metadata()?;
+            Ok((path, metadata.len(), metadata.modified()?))
+        };
+        stamps.push(stamp(path).ok()?);
+        match stamp(wal.into()) {
+            Ok(wal) => stamps.push(wal),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err::<_, io::Error>(_) => return None,
+        }
+    }
+    Some(stamps)
 }
 
 fn count(transaction: &Transaction, ids: &[&str]) -> rusqlite::Result<Vec<Rows>> {

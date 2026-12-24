@@ -197,7 +197,8 @@ fn executor_process() {
     let program = find().unwrap();
     println!("program: {program:?}");
     // The user's own Claude Code and Codex may be running. Codex's locks still count.
-    let data = inventory::collect_one(&lookup, provider, &mut Cache::default(), none);
+    let mut cache = Cache::default();
+    let data = inventory::collect_one(&lookup, provider, &mut cache, none);
     let project = Path::new(&targets[0]);
     let request_for_plan = if project.is_absolute() {
         Request::Purge {
@@ -243,7 +244,7 @@ fn executor_process() {
             timeout,
             proceed: &|_| true,
         };
-        let found = execute::execute(plan, &access);
+        let found = execute::execute(plan, &access, cache);
         println!("{:#?}", found);
         if !request["archive"].is_null() {
             assert!(found.iter().all(|r| r.reclaimed() == Some(0)));

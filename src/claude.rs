@@ -367,14 +367,16 @@ fn take_subagents(reader: &mut Reader, session: &mut Session, folder: &Path) -> 
             // Two sessions can have a subagent with the same `agentId`.
             let id = format!("{}/{id}", session.id);
             let mut child = Session::new(id);
-            child.name = transcript.name.or_else(|| description(reader.home, &meta));
+            child.name = transcript.name;
             // It is listed with its session, even if it worked in another folder.
             child.cwd = session.cwd.clone();
             child.created = transcript.created;
             child.blocked = transcript.blocked;
             child.files.push(file);
             if let Some(at) = session.files.iter().position(|file| file.path == meta) {
-                child.files.push(session.files.remove(at));
+                let file = session.files.remove(at);
+                child.name = child.name.or_else(|| reader.description(&file));
+                child.files.push(file);
             }
             child
         })
@@ -520,6 +522,15 @@ impl Reader<'_> {
     ) -> Transcript {
         let read = || Transcript::read(self.home, path, id, agent);
         store::remembered(self.transcripts, path, size, modified, read)
+    }
+
+    /// The name in the `.meta.json` of a subagent.
+    fn description(&mut self, meta: &OwnedFile) -> Option<String> {
+        let read = || Transcript {
+            name: description(self.home, &meta.path),
+            ..Transcript::default()
+        };
+        store::remembered(self.transcripts, &meta.path, meta.size, meta.modified, read).name
     }
 }
 
