@@ -117,7 +117,11 @@ impl Found {
                 processes.set_claude_states(&records, &mut inventory);
             }
         }
-        if let Some(reason) = processes.desktop_app(provider) {
+        let node = match provider {
+            Provider::Claude => processes.node_may_be_claude(),
+            Provider::Codex => None,
+        };
+        if let Some(reason) = processes.desktop_app(provider).or(node) {
             for session in &mut inventory.sessions {
                 session.blocked.push(reason.into());
             }

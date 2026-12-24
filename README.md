@@ -212,6 +212,7 @@ The tests ran on Windows 11 with the real programs, disposable sessions and a lo
 - Chinese, Japanese and Korean text shows as boxes. MASKL's fonts do not have these characters.
 - MASKL needs `claude.exe` or `codex.exe` on PATH. It finds Codex installed with npm on x64, but not Claude Code that runs through `claude.cmd`.
 - Any running Claude program blocks all Claude Code sessions. Close every window, and quit the desktop app fully.
+- A Node.js or Bun program blocks them too if it may be Claude Code: it has "claude" in its arguments, or they cannot be read. Close that program.
 - After you delete single sessions, `history.jsonl` still has their prompts, for both programs.
 - `--disable=plugins`, which keeps Codex from going online for plugins, was checked only with Codex 0.179.0 and 0.180.0.
 - Programs that run in WSL, in a container or on another computer are not seen. Do not delete while they use the same folder.

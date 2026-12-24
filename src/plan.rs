@@ -1311,7 +1311,11 @@ fn purge(
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::{inventory::collect, proc::tests::none, store::tests::env};
+    use crate::{
+        inventory::collect,
+        proc::tests::{claude_in_node, none},
+        store::tests::env,
+    };
 
     pub const A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
     pub const B: &str = "bbbbbbbb-0000-4000-8000-000000000002";
@@ -2081,6 +2085,18 @@ pub mod tests {
             // A plan from the old inventory is refused too.
             assert_blocked(&tested(&data, Request::Delete(&ids(&[A]))), A, reason);
         }
+    }
+
+    #[test]
+    fn a_blocked_plan_says_that_node_may_be_claude_code() {
+        let fixture = Fixture::new();
+        fixture.claude_project();
+        let [_, data] = collect(&fixture.env(), claude_in_node);
+        let plan = tested(&data, Request::Delete(&ids(&[A])));
+        assert!(plan.operations.is_empty());
+        assert_blocked(&plan, A, "Node.js or Bun");
+        let [_, data] = fixture.collect();
+        assert_eq!(tested(&data, Request::Delete(&ids(&[A]))).blocked, []);
     }
 
     #[test]

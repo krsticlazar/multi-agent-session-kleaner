@@ -152,7 +152,16 @@ impl Processes {
         }
         let running = self.0.iter().flatten().any(Process::is_claude);
         self.desktop_app(Provider::Claude)
+            .or(self.node_may_be_claude())
             .or(running.then_some("Claude Code is running; close every window of it"))
+    }
+
+    /// Why nothing may be deleted when only Node.js or Bun programs look like Claude Code.
+    pub fn node_may_be_claude(&self) -> Option<&'static str> {
+        let mut claude = self.0.iter().flatten().filter(|p| p.is_claude()).peekable();
+        claude.peek()?;
+        (!claude.any(|p| p.name.starts_with("claude")))
+            .then_some("a Node.js or Bun program may be Claude Code; close it")
     }
 
     /// `records` must be older than this process list, so that a new session is not missed.
@@ -293,6 +302,13 @@ pub mod tests {
         running([process(CLI, &["claude"])])
     }
 
+    pub fn claude_in_node() -> Processes {
+        running([process(
+            r"C:\tools\node.exe",
+            &["node", r"C:\x\claude\cli.js"],
+        )])
+    }
+
     fn process(exe: &str, args: &[&str]) -> Process {
         let name = exe.rsplit('\\').next().unwrap().to_lowercase();
         Process {
@@ -428,7 +444,13 @@ pub mod tests {
         assert!(reason(claude_app()).contains("quit the app"));
         assert!(reason(claude_terminal()).contains("Claude Code is running"));
         let hidden = process(r"C:\tools\node.exe", &[]);
-        assert!(reason(running([hidden])).contains("Claude Code is running"));
+        let bun = process(r"C:\tools\bun.exe", &["bun", "claude"]);
+        for process in [hidden.clone(), bun] {
+            assert!(reason(running([process])).contains("Node.js or Bun"));
+        }
+        assert!(reason(claude_in_node()).contains("Node.js or Bun"));
+        let both = running([hidden, process(CLI, &["claude"])]);
+        assert!(reason(both).contains("Claude Code is running"));
     }
 
     #[test]
