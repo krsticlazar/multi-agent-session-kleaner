@@ -556,6 +556,37 @@ fn a_project_without_sessions_is_purged_from_its_details() {
 }
 
 #[test]
+fn unchecked_memory_cannot_be_accepted_before_its_warning_was_in_view() {
+    const ACCEPT: &str = "I accept that a Git worktree elsewhere may still use the deleted memory.";
+    let lab = bare_lab();
+    fs::remove_dir(lab.fixture.path("my app")).unwrap();
+    let (mut harness, _go) = window(&lab);
+    harness.set_size(egui::vec2(680.0, 400.0));
+    let ctx = harness.ctx.clone();
+    let request = Request::Purge(lab.fixture.path("my app"));
+    harness.state_mut().request(request, &ctx);
+    wait_for(&mut harness, ACCEPT);
+    let click = |harness: &mut Harness<App>| {
+        harness.get_by_label_contains(ACCEPT).click();
+        harness.run_steps(3);
+        let toggled = harness.get_by_label_contains(ACCEPT);
+        toggled.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
+    };
+    assert!(!click(&mut harness));
+    // Past the warning, which is never drawn.
+    harness.key_press(Key::End);
+    harness.run_steps(3);
+    assert!(!click(&mut harness));
+    harness.key_press(Key::Home);
+    harness.run_steps(3);
+    for _ in 0..3 {
+        harness.key_press(Key::PageDown);
+        harness.run_steps(3);
+    }
+    assert!(click(&mut harness));
+}
+
+#[test]
 fn deleting_the_sessions_and_purging_cannot_be_confused() {
     const KEPT: &str = "Project memory is KEPT.";
     const DELETED: &str = "Project memory is DELETED";

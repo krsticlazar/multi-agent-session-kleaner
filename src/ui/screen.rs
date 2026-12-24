@@ -1166,11 +1166,14 @@ fn problems(ui: &mut Ui, loaded: &Loaded, scanning: bool) -> bool {
     }
     // One line in a low window, which keeps room for the list. The rest scrolls.
     let low = ui.ctx().content_rect().height() < 480.0;
+    // Otherwise, two lines of running programs and a note.
+    let height = if low { theme::CONTROL_HEIGHT } else { 72.0 };
     let list = |ui: &mut Ui| {
         egui::ScrollArea::vertical()
             .id_salt("problems")
-            .min_scrolled_height(0.0)
-            .max_height(if low { theme::CONTROL_HEIGHT } else { 52.0 })
+            // `Sides` offers only one line.
+            .min_scrolled_height(height)
+            .max_height(height)
             .show(ui, |ui| {
                 for error in &errors {
                     problem(ui, theme::INTERRUPTED, error);
@@ -1190,6 +1193,8 @@ fn problems(ui: &mut Ui, loaded: &Loaded, scanning: bool) -> bool {
         return false;
     }
     let mut again = false;
+    // `Sides` would put them next to each other.
+    let list = |ui: &mut Ui| ui.vertical(list);
     egui::Sides::new().shrink_left().show(ui, list, |ui| {
         ui.add_enabled_ui(!scanning, |ui| {
             let icon = Some(icons::REFRESH);
@@ -1220,6 +1225,8 @@ fn filters(ui: &mut Ui, loaded: &Loaded, filter: &mut Filter) {
     const MOVED: &str = "A moved or renamed folder also counts as missing.";
     let mut response = egui::ComboBox::from_id_salt("status-filter")
         .width(130.0)
+        // The default cuts off the last choices.
+        .height(f32::INFINITY)
         .selected_text(
             Status::CHOICES
                 .iter()

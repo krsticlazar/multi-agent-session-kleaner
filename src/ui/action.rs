@@ -219,6 +219,9 @@ impl Action {
                 Ok((cache, preview)) => {
                     forget_focus(ctx);
                     self.lines = Lines::new(describe(&self.request, &preview));
+                    let unchecked = "Purge deletes these memory files: ";
+                    let mut lines = self.lines.lines.iter();
+                    self.lines.unread = lines.position(|line| line.text.contains(unchecked));
                     let accepts = accepts(&self.request, &preview);
                     self.stage = Stage::Confirm(preview, accepts);
                     self.cache = cache.clone();
@@ -533,11 +536,17 @@ impl Action {
                     problem(ui, theme::WAITING, reason);
                 }
                 for accept in accepts.iter_mut() {
-                    ui.scope(|ui| {
+                    let memory = accept.what == Some(Acknowledgement::MemoryUnchecked);
+                    let unread = memory && self.lines.unread.is_some();
+                    let mut text = accept.text.clone();
+                    if unread {
+                        text.push_str(" (scroll down first)");
+                    }
+                    ui.add_enabled_ui(!unread, |ui| {
                         // The theme's outline is too faint for a box this small.
                         ui.visuals_mut().widgets.inactive.bg_stroke =
                             Stroke::new(1.0, theme::TEXT_TERTIARY);
-                        ui.checkbox(&mut accept.accepted, &accept.text);
+                        ui.checkbox(&mut accept.accepted, text);
                     });
                 }
                 let ready = accepts.iter().all(|accept| accept.accepted);
@@ -1113,6 +1122,8 @@ struct Lines {
     /// Where each line ends, for this width.
     ends: Vec<f32>,
     width: f32,
+    /// A line whose end was not in view yet, although the user has to accept what it says.
+    unread: Option<usize>,
 }
 
 impl Lines {
@@ -1146,6 +1157,15 @@ impl Lines {
             let width = ui.available_width() - theme::S3;
             if self.width != width || self.ends.len() != self.lines.len() {
                 self.measure(ui, width);
+                // The panels take their sizes after the first frame, so only the next one counts.
+                ui.ctx().request_repaint();
+            } else if let Some(at) = self.unread
+                // The last line can be read a little before all of it is in view.
+                && visible.y_range().contains(self.ends[at] - theme::S1)
+            {
+                self.unread = None;
+                // The buttons are drawn already.
+                ui.ctx().request_repaint();
             }
             let origin = ui.max_rect().min;
             ui.set_height(self.ends.last().copied().unwrap_or_default());

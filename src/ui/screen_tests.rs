@@ -657,6 +657,112 @@ fn the_smallest_window_shows_three_rows() {
 }
 
 #[test]
+fn notes_and_errors_are_below_the_running_programs_and_not_beside_them() {
+    let mut app = many_sessions();
+    let data = &mut app.loaded[0].as_mut().unwrap().data;
+    data.running = crate::proc::tests::with_a_secret().running(Provider::Codex);
+    let mut locked = data.roots[0].clone();
+    locked.state = RootState::Unreadable(PathBuf::from("locked folder"));
+    data.roots.push(locked);
+    let mut harness = harness(app, 680.0);
+    for size in [egui::vec2(680.0, 400.0), egui::vec2(960.0, 680.0)] {
+        harness.set_size(size);
+        harness.run();
+        let [error, running, note] = [
+            "Cannot read locked folder",
+            "Sessions that are or may be open",
+            "Note: a note takes a line too",
+        ]
+        .map(|label| harness.get_by_label_contains(label).rect());
+        assert_eq!(
+            (error.left(), note.left()),
+            (running.left(), running.left())
+        );
+        assert!(error.bottom() <= running.top(), "{error} {running}");
+        assert!(running.bottom() <= note.top(), "{running} {note}");
+        assert!(note.height() < 20.0, "in one line: {note}");
+        // What does not fit can be scrolled to.
+        harness.hover_at(error.center());
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -1e4),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(20);
+        let note = harness.get_by_label_contains("Note: ").rect();
+        let search = harness.get_by_label("Search project, session name or ID");
+        assert!(note.bottom() <= search.rect().top(), "{note} at {size}");
+    }
+    // Without the error, there is nothing to scroll in a window of the usual size.
+    let app = harness.state_mut();
+    app.loaded[0].as_mut().unwrap().data.roots.pop();
+    harness.run();
+    assert!(in_view(&harness, "Note: a note takes a line too"));
+}
+
+#[test]
+fn the_end_of_a_long_running_line_can_be_scrolled_to() {
+    let mut app = many_sessions();
+    let data = &mut app.loaded[0].as_mut().unwrap().data;
+    data.notes.clear();
+    data.running = crate::proc::tests::with_a_secret().running(Provider::Codex);
+    let mut harness = harness(app, 680.0);
+    harness.set_size(egui::vec2(680.0, 400.0));
+    harness.run();
+    let line = |harness: &Harness<App>| {
+        let shapes = harness.output().shapes.iter();
+        let mut found = shapes.filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text().starts_with("Sessions that are") => {
+                Some((text.visual_bounding_rect(), clipped.clip_rect))
+            }
+            _ => None,
+        });
+        found.next().unwrap()
+    };
+    let (text, clip) = line(&harness);
+    assert!(text.bottom() > clip.bottom(), "{text} {clip}");
+    harness.hover_at(clip.center());
+    harness.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -1e4),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.run_steps(20);
+    let (text, clip) = line(&harness);
+    assert!(text.bottom() <= clip.bottom(), "{text} {clip}");
+}
+
+/// The whole text is drawn and not cut off.
+fn in_view(harness: &Harness<App>, wanted: &str) -> bool {
+    harness.output().shapes.iter().any(|clipped| {
+        matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == wanted
+            && clipped.clip_rect.contains_rect(text.visual_bounding_rect()))
+    })
+}
+
+#[test]
+fn the_status_menu_shows_every_choice() {
+    let mut app = app(fixture().collect());
+    app.current = 1;
+    let mut harness = harness(app, 680.0);
+    for size in [egui::vec2(680.0, 400.0), egui::vec2(960.0, 680.0)] {
+        harness.set_size(size);
+        harness.run();
+        harness.get_by_label("Status filter").click();
+        harness.run();
+        for (_, label) in Status::CHOICES {
+            assert!(in_view(&harness, label), "{label} at {size}");
+        }
+        harness.key_press(egui::Key::Escape);
+        harness.run();
+    }
+}
+
+#[test]
 fn tab_and_page_keys_reach_rows_below_the_window() {
     use egui_kittest::kittest::NodeT;
     let mut harness = harness(many_sessions(), 680.0);

@@ -128,6 +128,8 @@ pub fn apply(ctx: &egui::Context) {
         style.spacing.scroll = egui::style::ScrollStyle {
             bar_width: 6.0,
             floating_width: 2.0,
+            // Without it, nothing says that there is more until the pointer is over it.
+            dormant_handle_opacity: 0.35,
             active_handle_opacity: 0.35,
             interact_handle_opacity: 0.6,
             ..egui::style::ScrollStyle::floating()
