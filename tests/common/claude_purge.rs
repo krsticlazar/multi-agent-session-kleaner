@@ -770,10 +770,20 @@ fn purges_a_project(driver: Driver, missing: bool, forward: bool) {
     answer.assert_deleted(1);
     assert!(!after.contains_key(&target.data()));
     for other in others {
+        let id = &other.session.id;
         let data = |files: &Snapshot| -> Vec<_> {
-            let entries = files.iter().filter(|(p, _)| p.starts_with(other.data()));
+            let own = |p: &Path| p.starts_with(other.data()) || p.to_string_lossy().contains(id);
+            let entries = files.iter().filter(|(p, _)| own(p));
             entries.map(|entry| format!("{entry:?}")).collect()
         };
+        for place in ["tasks", "file-history", "debug"] {
+            let place = Path::new("claude").join(place);
+            let mut files = before.iter().filter(|(p, _)| p.starts_with(&place));
+            assert!(
+                files.any(|(p, state)| p.to_string_lossy().contains(id) && *state != Entry::Dir),
+                "nothing to compare in {place:?}"
+            );
+        }
         assert_eq!(data(&before), data(&after));
     }
     let state = shared(root);
