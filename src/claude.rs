@@ -246,9 +246,10 @@ pub fn inventory(env: Env, roots: &[Root], transcripts: &mut Memo<Transcript>) -
                         // The user may copy it into a shell.
                         if name.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
                             reason += &format!(
-                                ". To clear it, run `claude rm {name}` in a terminal. The \
-                                 conversation stays, but a worktree that Claude Code made for this \
-                                 session can be removed, so check it for work first"
+                                ". To clear it, run `claude stop {name}`, then `claude rm {name}` \
+                                 in a terminal. The conversation stays, but a worktree that Claude \
+                                 Code made for this session can be removed, so check it for work \
+                                 first"
                             );
                         }
                         block(session, &reason);
@@ -1205,7 +1206,9 @@ mod tests {
         let reasons = find(&fixture.inventory(), A).blocked.clone();
         assert!(
             reasons[0].contains(r"jobs\12345678, so Claude Code could")
-                && reasons[0].contains("run `claude rm 12345678` in a terminal"),
+                && reasons[0].contains(
+                    "run `claude stop 12345678`, then `claude rm 12345678` in a terminal"
+                ),
             "{reasons:?}"
         );
         // No command from a name that a shell can read in another way.
