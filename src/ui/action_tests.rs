@@ -2,7 +2,7 @@ use std::{
     fs,
     sync::{
         Mutex,
-        mpsc::{Sender, channel},
+        mpsc::{SyncSender, sync_channel},
     },
     time::{Duration, Instant},
 };
@@ -25,9 +25,10 @@ use crate::{
 };
 
 /// The window on the lab's fake programs and data. After the plan, each lookup of the program waits
-/// for a message, so that a test decides when the next item goes on.
-fn window<'a>(lab: &Lab) -> (Harness<'a, App>, Sender<()>) {
-    let (go, wait) = channel();
+/// for two messages, so that a test decides when the next item goes on: the first send returns once
+/// the lookup is reached, after the check for a stop, and the second lets it go.
+fn window<'a>(lab: &Lab) -> (Harness<'a, App>, SyncSender<()>) {
+    let (go, wait) = sync_channel(0);
     let wait = Mutex::new((false, wait));
     let program = lab.program();
     let world = World {
@@ -38,6 +39,7 @@ fn window<'a>(lab: &Lab) -> (Harness<'a, App>, Sender<()>) {
             let mut wait = wait.lock().unwrap();
             if std::mem::replace(&mut wait.0, true) {
                 // An error means that the test does not care.
+                let _ = wait.1.recv();
                 let _ = wait.1.recv();
             }
             Ok(run::Program {
@@ -473,6 +475,7 @@ fn a_deletion_and_an_update_block_each_other() {
     wait_for(&mut harness, "Working on item 1 of 1");
     assert!(lock_update(&exe).is_err());
     go.send(()).unwrap();
+    go.send(()).unwrap();
     wait_for(&mut harness, "Everything was done");
     assert_eq!(lab.log(), [A], "the refused start ran nothing");
     // The thread ends just after its last message.
@@ -491,6 +494,7 @@ fn stop_waits_for_the_current_item_and_skips_the_rest() {
     select_and(&mut harness, "Delete selected");
     click_confirm(&mut harness, "Permanently delete 3 sessions");
     wait_for(&mut harness, "Working on item 1 of 3");
+    go.send(()).unwrap();
     assert!(shows(&harness, "a large batch can take minutes"));
     assert!(shows(&harness, "Waiting: "));
     // The run cannot be left.
@@ -529,6 +533,7 @@ fn closing_waits_for_the_current_item_and_stays_open_after_a_failure() {
         select_and(&mut harness, "Delete selected");
         click_confirm(&mut harness, "Permanently delete 2 sessions");
         wait_for(&mut harness, "Working on item 1 of 2");
+        go.send(()).unwrap();
         let viewports = &mut harness.input_mut().viewports;
         let root = viewports.entry(ViewportId::ROOT).or_default();
         root.events.push(ViewportEvent::Close);
