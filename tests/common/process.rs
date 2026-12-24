@@ -447,6 +447,19 @@ pub fn run_in(
     timeout: Duration,
     extra: &[(&str, &str)],
 ) -> io::Result<RunOutput> {
+    run_watched(sandbox, project, name, args, timeout, extra, |_| {})
+}
+
+/// `run_in`, calling `watch` with the program's process ID once it runs.
+pub fn run_watched(
+    sandbox: &Sandbox,
+    project: &Path,
+    name: &str,
+    args: &[&str],
+    timeout: Duration,
+    extra: &[(&str, &str)],
+    watch: impl FnOnce(u32),
+) -> io::Result<RunOutput> {
     let (mut command, home) = prepare(sandbox, project, name, args, extra, false)?;
     let executable = PathBuf::from(command.get_program());
     // Regular temporary files avoid pipe readers hanging on inherited handles.
@@ -463,6 +476,8 @@ pub fn run_in(
     drop(command);
     let process = child.as_raw_handle();
     confine(&job, process, child.id())?;
+    // If it panics, closing the job stops the program.
+    watch(child.id());
     let status = wait_for_exit(process, timeout)?;
     let exit = stop_job(&job, process)?;
     let (stdout, stderr) = (read_capture(stdout)?, read_capture(stderr)?);

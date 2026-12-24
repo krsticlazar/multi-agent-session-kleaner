@@ -331,8 +331,15 @@ impl Lab {
         top: impl Fn(&Sandbox) -> String,
         reply: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
     ) -> Self {
+        Self::within(Sandbox::new().unwrap(), top, reply)
+    }
+
+    fn within(
+        sandbox: Sandbox,
+        top: impl Fn(&Sandbox) -> String,
+        reply: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
         crate::version("codex");
-        let sandbox = Sandbox::new().unwrap();
         for folder in ["one", "two"] {
             fs::create_dir(sandbox.root().join("project").join(folder)).unwrap();
         }
@@ -941,6 +948,67 @@ fn codex_delete_with_custom_sqlite_home() {
     lab.delete(&[A]);
     lab.assert_resumes(B);
     lab.assert_resumes(C);
+    lab.finish();
+}
+
+/// C's project folder is gone. MASKL deletes C; D, from the same folder, stays.
+#[test]
+#[ignore]
+fn codex_executor_deletes_a_session_without_its_folder() {
+    let mut lab = Lab::trio(|_| String::new());
+    lab.create("D", "two", &[]);
+    lab.isolated();
+    let folder = lab.sessions[C].folder.clone();
+    let gone = lab.sandbox.guard().check(&folder).unwrap();
+    fs::remove_dir_all(gone).unwrap();
+    lab.execute(&[C], &[C]);
+    assert!(!folder.exists(), "the project folder came back");
+    lab.assert_resumes(A);
+    lab.assert_resumes(B);
+    // Only to resume D: Codex starts in that folder.
+    fs::create_dir(&folder).unwrap();
+    lab.assert_resumes(3);
+    lab.finish();
+}
+
+/// The Codex home and the project folder have spaces and Unicode in their paths.
+#[test]
+#[ignore]
+fn codex_executor_handles_spaces_and_unicode() {
+    let sandbox = Sandbox::named(" š č 東 ").unwrap();
+    let mut lab = Lab::within(sandbox, |_| String::new(), |_| None);
+    let name = "my project š č 東";
+    fs::create_dir(lab.sandbox.root().join("project").join(name)).unwrap();
+    lab.create("A", name, &[]);
+    lab.create("B", name, &[]);
+    lab.isolated();
+    let home = lab.sandbox.root().join("codex");
+    for path in [&home, &lab.sessions[A].folder] {
+        let path = path.to_str().unwrap();
+        assert!(path.contains(" š č 東 "), "{path}");
+    }
+    let id = &lab.sessions[A].id;
+    let content = |state: &State| {
+        let files = rollouts(&state.files, id);
+        files.values().map(|e| format!("{e:?}")).collect::<Vec<_>>()
+    };
+    let mut before = lab.state();
+    for (mode, status, folder) in [
+        (Mode::Archive, "Archived", "codex/archived_sessions"),
+        (Mode::Unarchive, "Unarchived", "codex/sessions"),
+    ] {
+        let answer = lab.executor(mode, &[A]);
+        let after = lab.state();
+        lab.report("archive", &[A], &before, &after);
+        answer.assert_all(status, 1);
+        let files = rollouts(&after.files, id);
+        assert!(!files.is_empty() && files.keys().all(|path| path.starts_with(folder)));
+        assert_eq!(content(&before), content(&after));
+        before = after;
+    }
+    lab.assert_resumes(A);
+    lab.execute(&[A], &[A]);
+    lab.assert_resumes(B);
     lab.finish();
 }
 

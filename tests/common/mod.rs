@@ -144,6 +144,15 @@ impl Sandbox {
     }
 
     pub fn with_extra_protected(extra: impl IntoIterator<Item = PathBuf>) -> io::Result<Self> {
+        Self::create(extra, "")
+    }
+
+    /// A sandbox whose path, and so every folder in it, also holds `suffix`.
+    pub fn named(suffix: &str) -> io::Result<Self> {
+        Self::create([], suffix)
+    }
+
+    fn create(extra: impl IntoIterator<Item = PathBuf>, suffix: &str) -> io::Result<Self> {
         let mut guard = Guard::inherited()?;
         guard.protected.extend(extra);
         let temp = resolve(&guard.temp)?;
@@ -153,7 +162,7 @@ impl Sandbox {
             }
         }
         let root = tempfile::Builder::new()
-            .prefix("maskl-provider-")
+            .prefix(&format!("maskl-provider-{suffix}"))
             .tempdir_in(env::temp_dir())?
             .keep();
         guard.check(&root)?;

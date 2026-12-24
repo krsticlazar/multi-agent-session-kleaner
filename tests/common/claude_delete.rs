@@ -5,13 +5,21 @@ use super::{
     executor::{self, Driver, Mode},
     link, mock, process, refused, snapshot,
 };
+use crate::{
+    model::{self, Inventory, RunState},
+    proc::{LiveRecord, Processes},
+};
 use std::{
     fs,
     hash::{BuildHasher, RandomState},
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub(super) const TOOLS: &str = "Read,Write,Edit,Grep,Agent,TaskCreate";
@@ -964,4 +972,151 @@ fn claude_single_session_delete() {
         "paths that contain A's marker after all resumes",
         mentions(root, &before, marker_a),
     );
+}
+
+/// A's project folder is gone. MASKL deletes A alone; B and the project memory stay.
+#[test]
+#[ignore]
+fn claude_executor_deletes_a_session_without_its_folder() {
+    let sandbox = Sandbox::new().unwrap();
+    let Trio {
+        mock,
+        bodies,
+        sessions,
+        places,
+        files,
+    } = trio(&sandbox);
+    let [a, b, c] = sessions.as_slice() else {
+        unreachable!()
+    };
+    assert_eq!(a.project, b.project);
+    let memory = a.project.join("memory");
+    fs::create_dir_all(sandbox.root().join(&memory)).unwrap();
+    let memory = memory.join("MEMORY.md");
+    fs::write(sandbox.root().join(&memory), "Disposable memory.\n").unwrap();
+    let folder = &places[0].0;
+    fs::remove_dir_all(sandbox.guard().check(folder).unwrap()).unwrap();
+
+    let before = snapshot(sandbox.root()).unwrap();
+    let owned = owned_paths(a, [b, c], &before);
+    assert_produced(a, &files, &owned);
+    let url = mock.url();
+    let env = crate::claude_env(&url);
+    let answer = executor::run(
+        &sandbox,
+        Driver::Executor,
+        "claude",
+        &[&a.id],
+        Mode::Execute,
+        &env,
+    );
+    let after = snapshot(sandbox.root()).unwrap();
+    print_diff("executor", &before, &after);
+    answer.assert_deleted(1);
+    let result = diff(&before, &after);
+    assert_eq!(result.removed, owned);
+    assert_eq!(result.added, Vec::<PathBuf>::new());
+    assert_eq!(result.changed, Vec::<PathBuf>::new());
+    assert!(after.contains_key(&memory), "the project memory is gone");
+
+    // Only to resume: Claude Code finds a session by the folder it starts in.
+    fs::create_dir(folder).unwrap();
+    for (session, resumes) in [(b, true), (a, false)] {
+        bodies.lock().unwrap().clear();
+        let resume = ["--resume", session.id.as_str()];
+        let output = claude(&sandbox, folder, &url, &resume, "Continue.");
+        let sent = bodies.lock().unwrap();
+        assert!(!sent.iter().any(|body| body.contains(&places[0].1)));
+        if resumes {
+            assert_answered(&output);
+            assert!(
+                sent.iter()
+                    .any(|body| body.contains(&main_prompt(&places[1].1)))
+            );
+        } else {
+            assert!(!output.status.success(), "the deleted session resumed");
+        }
+    }
+    let files = snapshot(sandbox.root()).unwrap();
+    crate::assert_isolated(&sandbox, &files, &[&a.id]);
+}
+
+/// Reads the real process list while a sandbox Claude Code waits for its answer. The user's own
+/// Claude Code may be running, so the entry of this very process ID must count as Claude.
+#[test]
+#[ignore]
+fn claude_running_process_is_recognised() {
+    let sandbox = Sandbox::new().unwrap();
+    crate::version("claude");
+    let asked = Arc::new(AtomicBool::new(false));
+    let asking = Arc::clone(&asked);
+    let mock = mock::Mock::start_with(move |body| {
+        if body.contains(r#""name":"Read""#) && !asking.swap(true, Ordering::Relaxed) {
+            thread::sleep(Duration::from_secs(15));
+        }
+        None
+    })
+    .unwrap();
+    let url = mock.url();
+    let mut pid = None;
+    let output = process::run_watched(
+        &sandbox,
+        &sandbox.root().join("project"),
+        "claude",
+        &[
+            "-p",
+            "--setting-sources",
+            "user",
+            "--strict-mcp-config",
+            "--model",
+            "claude-sonnet-4-6",
+            "--max-turns",
+            "1",
+            "Say hello.",
+        ],
+        Duration::from_secs(90),
+        &crate::claude_env(&url),
+        |id| {
+            let start = Instant::now();
+            while !asked.load(Ordering::Relaxed) {
+                assert!(start.elapsed() < Duration::from_secs(60), "no request");
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert!(counts_as_claude(id), "PID {id} is not seen as Claude");
+            pid = Some(id);
+        },
+    )
+    .unwrap();
+    assert!(
+        output.program.ends_with("claude.exe"),
+        "{:?}",
+        output.program
+    );
+    assert_answered(&output);
+    let pid = pid.unwrap();
+    assert!(!counts_as_claude(pid), "PID {pid} still counts");
+    println!("PID {pid} counted as Claude while it ran, and not after");
+    let files = snapshot(sandbox.root()).unwrap();
+    crate::assert_isolated(&sandbox, &files, &[]);
+}
+
+/// Whether the process list holds `pid` as a Claude process. MASKL tells this
+/// only through the state of a session with a live record, so one is made up for `pid`.
+fn counts_as_claude(pid: u32) -> bool {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let record: LiveRecord = serde_json::from_value(serde_json::json!({
+        "pid": pid,
+        "sessionId": "probe",
+        "startedAt": millis,
+    }))
+    .unwrap();
+    let mut inventory = Inventory {
+        sessions: vec![model::Session::new("probe".into())],
+        ..Inventory::default()
+    };
+    Processes::read().set_claude_states(&[record], &mut inventory);
+    inventory.sessions[0].state == RunState::Alive
 }
