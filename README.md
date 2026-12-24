@@ -2,7 +2,7 @@
 
 MASKL is a Windows desktop app that lists the session data that Codex and Claude Code keep on your computer. It archives Codex sessions and permanently deletes the sessions of both that you select and confirm.
 
-Download MASKL only from the [Releases page of this repository](https://github.com/krsticlazar/multi-agent-session-kleaner/releases). This guide was checked on 2026-12-23.
+Download MASKL only from the [Releases page of this repository](https://github.com/krsticlazar/multi-agent-session-kleaner/releases). This guide was checked on 2026-12-24.
 
 ## What MASKL deletes
 
@@ -152,7 +152,7 @@ Deleting sessions keeps project memory. If a deletion takes all sessions of a pr
 
 ### What is blocked
 
-- Every session while any Claude program runs, also in another project. MASKL cannot be certain which sessions it has open.
+- Every session and every purge while any Claude program runs, also in another project. MASKL cannot be certain which sessions it has open.
 - A session with a background job record in `jobs`. Claude Code could start this session again. The reason names the folder of the record. After `claude stop ID`, `claude rm ID` removes the record and keeps the conversation, but it also removes a worktree that Claude Code made for the session if that has no uncommitted changes. Unpushed commits were not tested.
 - A session whose transcript does not name a project folder. Claude Code left such a transcript when a test killed it right after the prompt.
 - A purge of a Git worktree or of a subfolder of a repository, if it would also remove the main repository's settings entry.
@@ -269,6 +269,7 @@ The tests ran on Windows 11 with the real programs, disposable sessions and a lo
 - MASKL knows a project with a similar name, which can share the memory, only from its sessions or its settings entry.
 - A project without sessions cannot be purged if its path is too long for MASKL to find its data folder, about 200 characters.
 - `--disable=plugins`, which keeps Codex from going online for plugins, was checked only with Codex 0.179.0 and 0.180.0.
+- While one MASKL window deletes, do not make a plan in another one.
 - Programs that run in WSL, in a container or on another computer are not seen. Do not delete while they use the same folder.
 - Sizes are estimates before a deletion. Large batches can take minutes, because each item is checked before and after. The time left is a guess from the items that are done.
 - Windows can show a SmartScreen warning when you start MASKL. It [warns about downloaded programs that are not well known](https://learn.microsoft.com/en-us/windows/security/operating-system-security/virus-and-threat-protection/microsoft-defender-smartscreen/), and MASKL has no code signing certificate.
@@ -279,14 +280,15 @@ The tests ran on Windows 11 with the real programs, disposable sessions and a lo
 - The update check is the only network use that MASKL starts itself. The section "Updates" says what it sends. MASKL has no account, telemetry or upload, and lists, archives and deletes sessions offline.
 - A link in this guide, also one shown as a button, opens in your browser, and only when you click it.
 - To list sessions, MASKL reads their files on this computer. It shows names, paths, dates and sizes, not conversations. It does not check project folders on network drives, because that would contact the server. A session name can be the text of your first prompt.
-- It keeps no log and no copy of deleted data. Results are gone when you close it, unless you copy them with "Copy results". The copy has the names of the sessions.
+- `.claude.json` also has account data and can have secrets. MASKL takes only the project paths from it, and keeps and shows nothing else of that file.
+- It keeps no log and no copy of deleted data. Results are gone when you close it, unless you copy them with "Copy results". The copy has the names of the sessions and can have their IDs and paths.
 - It starts your installed `codex` and `claude` programs for the commands above and for their version. It turns off Codex's plugins and asks Claude Code to skip nonessential traffic and updates. What these programs send is up to them.
 
 ## Updates
 
 MASKL asks GitHub once at each start whether there is a newer release. There is no setting to turn this off. Without a connection, or if anything goes wrong, MASKL says nothing and works as usual. It does not ask again until the next start.
 
-- The check is one request to `api.github.com`. It sends the name and version of MASKL, such as `maskl/0.1.1`. As with every connection, GitHub sees your IP address. Nothing about you, your sessions or your projects is sent.
+- The check is one request to `api.github.com`. It sends the name and version of MASKL, such as `maskl/0.2.0`. As with every connection, GitHub sees your IP address. Nothing about you, your sessions or your projects is sent.
 - If there is a newer release, "Update available" appears next to Information. Nothing is downloaded until you press "Update & restart".
 - An update downloads three files from the release on `github.com`, which sends the download on to GitHub's file servers: the program, a list of checksums and its signature.
 - MASKL installs the program only if the signature is from the key of MASKL's maker and the checksum is right. The public key is part of MASKL.
