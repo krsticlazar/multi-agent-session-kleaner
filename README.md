@@ -17,13 +17,15 @@ MASKL does not delete:
 - Copies on the servers of OpenAI or Anthropic. Deleting local data is not proof that a server copy is gone. See "Delete on server".
 - Your backups.
 
-Some traces stay after every deletion. The sections "Codex" and "Claude Code" list the known ones. A deletion cannot be undone, MASKL makes no backup, and it does not overwrite the disk, so special tools may still recover deleted files. Copy what you want to keep to another folder first.
+Some traces stay after every deletion. The sections "Codex" and "Claude Code" list the known ones. A deletion cannot be undone, MASKL makes no backup, and it does not overwrite the disk, so special tools may still recover deleted files. Copy what you want to keep to another folder first, as "Backup and restore" describes.
 
 ## Actions
 
 Every action first shows a plan with the sessions, files, commands and known leftovers. Near its top is one line for each project, with the number of sessions, the size and the newest activity, so that a wrong selection stands out. Nothing is archived or deleted before you confirm it. Afterwards MASKL reads the storage again and reports each item, so a partial result is not shown as success.
 
 To find sessions, filter the list by text, project, status, size and age. "Folder is missing" in the status filter finds the sessions of project folders that are gone, and a moved or renamed folder counts too. The age counts from the newest activity of a session and everything that is deleted with it. A folder on a drive that was not checked and an unknown date never match.
+
+"No sessions left" in the status filter lists the Claude Code projects that still have a settings entry in `.claude.json` but no session on this computer, with the size of their memory. Open the details of one to purge what is left of it. MASKL found no sessions that ran in these folders. Worktrees are listed separately.
 
 While a program runs that can have sessions open, a line above the list names it with its process ID, but never with its command line, which can hold a prompt. Close it and press "Check again". A plan that is blocked as a whole has the same button.
 
@@ -106,10 +108,14 @@ The Claude folder is `%USERPROFILE%\.claude`, or the folder in `CLAUDE_CONFIG_DI
 
 - The transcripts, task lists, file history and debug logs of every session of the project.
 - The project's memory. In a Git repository, subfolders and worktrees use the same memory and lose it too.
-- The prompts typed in this project, from `history.jsonl`.
+- The prompts typed in this folder and in every folder below it, from `history.jsonl`. These can be prompts of other projects. The plan names the ones that MASKL knows.
 - The project's entry in `.claude.json`: trust, history and MCP servers.
 
 If another project shares the folder with the transcripts, its sessions and the shared memory stay. The plan says which case applies.
+
+If the project folder is gone, nobody can see whether a Git worktree elsewhere still uses the memory. The plan then lists the memory files and needs its own confirmation for them.
+
+The preview starts Claude Code, which can write a backup of its settings or change them. MASKL itself changes nothing before you confirm.
 
 ### Subagents
 
@@ -117,7 +123,7 @@ Subagents are deleted with their session. They cannot be deleted alone.
 
 ### Project memory
 
-Deleting sessions keeps project memory. MASKL lists a project only while it has sessions, so if a deletion takes all of them, the plan reminds you that a purge would also remove the memory, the typed prompts and the settings entry. Only "Purge project data and memory" can remove it. The confirmation says near the top whether memory is kept or deleted.
+Deleting sessions keeps project memory. If a deletion takes all sessions of a project, the plan reminds you that a purge would also remove the memory, the typed prompts and the settings entry. Afterwards you find the project under "No sessions left", if `.claude.json` has an entry for it. Only "Purge project data and memory" can remove it. The confirmation says near the top whether memory is kept or deleted.
 
 ### What stays after deleting a session
 
@@ -141,14 +147,18 @@ Deleting sessions keeps project memory. MASKL lists a project only while it has 
 - Old copies of `.claude.json` in `backups`, which can name the project.
 - Two empty files per session, which Claude Code adds to `state\deleted-transcripts`.
 - Debug logs of other sessions, which can name the project.
-- A settings entry and prompts under another spelling of the path, such as other capital letters, can stay if no session uses that spelling. MASKL does not check this.
+- Prompts under another spelling of the path, such as other capital letters, can stay if no session and no settings entry uses that spelling. MASKL does not check this.
+- If `history.jsonl` or `.claude.json` is in use, a part can stay. The result says what stays, and how to remove it with `claude purge`.
 
 ### What is blocked
 
 - Every session while any Claude program runs, also in another project. MASKL cannot be certain which sessions it has open.
-- A session with a background job record in `jobs`. Claude Code could start this session again. The reason names the folder of the record.
+- A session with a background job record in `jobs`. Claude Code could start this session again. The reason names the folder of the record. After `claude stop ID`, `claude rm ID` removes the record and keeps the conversation, but it also removes a worktree that Claude Code made for the session if that has no uncommitted changes. Unpushed commits were not tested.
 - A session whose transcript does not name a project folder. Claude Code left such a transcript when a test killed it right after the prompt.
-- A purge of a Git worktree, because it would also remove the main repository's settings entry.
+- A purge of a Git worktree or of a subfolder of a repository, if it would also remove the main repository's settings entry.
+- A purge of a folder if a project below it has sessions or its own memory. Delete or purge that one first.
+- A purge that would remove memory which another known project shares. Claude Code uses one folder for names that differ only in special characters, such as `my-app` and `my_app`.
+- Without sessions, also a purge that would remove the memory while a worktree of the repository has sessions, or while the project's drive is not ready.
 - A purge if its preview lists anything that MASKL did not expect.
 - A purge of a project that `.claude.json` lists under two spellings of its path, such as `d:/` and `D:/`.
 
@@ -157,6 +167,39 @@ Deleting sessions keeps project memory. MASKL lists a project only while it has 
 - [Claude Code's local files and claude purge](https://code.claude.com/docs/en/claude-directory)
 - [Claude Code commands](https://code.claude.com/docs/en/cli-reference)
 - [Background sessions and claude rm](https://code.claude.com/docs/en/agent-view)
+
+## Backup and restore
+
+MASKL makes no backup. To be able to bring a session back, copy these files to another folder before you delete. Close every Claude and Codex program first, both for the copy and for the restore. The copy holds the full text of your conversations, so keep it private. The copy still holds everything that you delete in MASKL, so delete it too when you no longer need it.
+
+| Program | Copy |
+| --- | --- |
+| Claude Code | `projects`, `file-history`, `tasks` and `history.jsonl` from the Claude folder |
+| Codex | `sessions`, `archived_sessions`, `session_index.jsonl` and every file with `.sqlite` in its name from the Codex folder |
+
+If `sqlite_home` is set in Codex's `config.toml`, the databases are in that folder instead.
+
+### Bring back one session
+
+This is the safer way, because it leaves everything newer as it is. Copy only the files with the session's ID in their name, each to the place it came from:
+
+- Claude Code: `projects\PROJECT\SESSION-ID.jsonl`, and the folders `projects\PROJECT\SESSION-ID`, `file-history\SESSION-ID` and `tasks\SESSION-ID`, if they exist.
+- Codex: only the session's `.jsonl` file below `sessions`. Do not copy the databases. The session's entry in `session_index.jsonl`, which holds its name, does not come back. MASKL blocks the session until you resume it once.
+
+Then resume it in its project folder with `claude --resume SESSION-ID` or `codex resume SESSION-ID`.
+
+### Bring back everything
+
+This replaces newer data with the state of the copy:
+
+- What you added to a copied session after the copy is lost.
+- A session that you started after the copy stays and can be resumed. For Claude Code, its prompts are lost from `history.jsonl`. For Codex, its name is lost, and MASKL blocks it until you resume it once.
+
+For Codex, first move every current file with `.sqlite` in its name out of the Codex folder, also those that end in `-wal` and `-shm`. Only then copy the files back. Copying over the current databases can damage them: this happened in a test, because newer `-wal` files stayed next to the older databases.
+
+### What was tested
+
+Tested on 2026-12-24 with Codex 0.180.0 and Claude Code 2.1.358, disposable sessions and a local stand-in for the model: copy, delete one session in MASKL, copy back, resume. Both ways brought the conversation back. Not tested: a restore after a purge, of a deleted archived Codex session, of a Codex session with subagents, on another computer, or with the desktop apps.
 
 ## Delete on server
 
@@ -222,6 +265,9 @@ The tests ran on Windows 11 with the real programs, disposable sessions and a lo
 - Any running Claude program blocks all Claude Code sessions. Close every window, and quit the desktop app fully.
 - A Node.js or Bun program blocks them too if it may be Claude Code: it has "claude" in its arguments, or they cannot be read. Close that program.
 - After you delete single sessions, `history.jsonl` still has their prompts, for both programs.
+- A folder that has only memory or only prompts, without an entry in `.claude.json`, is not listed. If that file cannot be read, or if `.config.json` is in the Claude folder, MASKL lists no project without sessions and says why. Projects on network paths are not listed there either.
+- MASKL knows a project with a similar name, which can share the memory, only from its sessions or its settings entry.
+- A project without sessions cannot be purged if its path is too long for MASKL to find its data folder, about 200 characters.
 - `--disable=plugins`, which keeps Codex from going online for plugins, was checked only with Codex 0.179.0 and 0.180.0.
 - Programs that run in WSL, in a container or on another computer are not seen. Do not delete while they use the same folder.
 - Sizes are estimates before a deletion. Large batches can take minutes, because each item is checked before and after. The time left is a guess from the items that are done.
