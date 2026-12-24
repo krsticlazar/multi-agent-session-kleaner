@@ -112,7 +112,12 @@ fn string_setting(config: &str, key: &str) -> Result<Option<String>, &'static st
             top_level = false;
             continue;
         }
-        if line.contains(key) {
+        // Part of a longer word, as `log_dir` in the path `D:\blog_dir`, is not the key.
+        let longer = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+        if line
+            .match_indices(key)
+            .any(|(at, _)| !line[..at].ends_with(longer))
+        {
             if found.is_some() || !top_level {
                 return Err(UNCLEAR);
             }
@@ -1023,6 +1028,13 @@ mod tests {
             string_setting("[projects.'d:\\blog_dir']\n", "log_dir"),
             Ok(None)
         );
+        assert_eq!(
+            string_setting(
+                "[mcp_servers.x]\nargs = [\"D:\\\\blog_dir\\\\x.js\"]",
+                "log_dir"
+            ),
+            Ok(None)
+        );
         for config in [
             "sqlite_home = \"C:\\new\"",
             "sqlite_home = '''C:\\a'''",
@@ -1032,6 +1044,7 @@ mod tests {
             "sqlite_home_2 = 'a'",
             "sqlite_home = 'a'\nsqlite_home = 'b'",
             "[profiles.x]\nsqlite_home = 'a'",
+            "x = { sqlite_home = 'a' }",
             "text = \"\"\"\nsqlite_home = 'a'\n\"\"\"",
         ] {
             assert!(read(config).is_err(), "{config}");
