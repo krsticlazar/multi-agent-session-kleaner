@@ -1981,6 +1981,19 @@ fn main() {
     }
 
     #[test]
+    fn a_transcript_that_grew_after_the_recheck_is_not_deleted() {
+        let lab = claude();
+        let plan = lab.plan(Request::Delete(&ids(&[A])));
+        let operation = &plan.operations[0];
+        let transcript = &operation.files.last().unwrap().file.path;
+        let grown = fs::read_to_string(transcript).unwrap() + "more";
+        write(transcript, &grown);
+        let error = remove(&operation.files, &operation.folders, &none).unwrap_err();
+        assert!(error.contains("has changed"), "{error}");
+        assert_eq!(fs::read_to_string(transcript).unwrap(), grown);
+    }
+
+    #[test]
     fn claude_code_that_starts_late_keeps_the_transcript_and_the_project() {
         for (id, status) in [(A, Partial), (B, Failed)] {
             let mut lab = claude();

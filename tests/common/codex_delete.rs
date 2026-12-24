@@ -1607,8 +1607,7 @@ fn codex_delete_with_side_chat() {
         lab.follow_leftovers(&[A], &after);
     } else {
         lab.assert_untouched(A, &[], &before, &after);
-        lab.delete(&[1]);
-        lab.delete(&[A]);
+        lab.execute(&[A], &[A, 1]);
     }
     lab.finish();
 }
