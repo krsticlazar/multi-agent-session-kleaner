@@ -155,9 +155,10 @@ fn group(sessions: Vec<Session>) -> Vec<Project> {
                 // A missing path only proves the folder is gone if its root is available.
                 folder_missing: match path.as_deref() {
                     None => Some(false),
-                    Some(path) => store::on_local_drive(path).then(|| {
+                    Some(path) => (store::on_local_drive(path)
+                        && path.ancestors().last().is_some_and(Path::is_dir))
+                    .then(|| {
                         fs::metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-                            && path.ancestors().last().is_some_and(|root| root.is_dir())
                     }),
                 },
                 path,

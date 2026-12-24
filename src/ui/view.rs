@@ -663,7 +663,7 @@ fn project_details(loaded: &Loaded, at: usize) -> Details {
     let folder = match project.folder_missing {
         Some(true) => Some("missing from disk"),
         Some(false) => None,
-        None => Some("not checked, because it is not on a drive of this computer"),
+        None => Some("not checked, because its drive is not ready or not on this computer"),
     };
     if let Some(folder) = folder {
         details.properties.push(("Project folder", folder.into()));
