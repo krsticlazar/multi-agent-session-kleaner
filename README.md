@@ -118,7 +118,8 @@ Deleting sessions keeps project memory. Only "Purge project data and memory" can
 ### What stays after deleting a session
 
 - `history.jsonl` keeps the full text of the prompts that you typed. Only a purge removes them.
-- The session ID can stay in `.claude.json`, `debug\latest` and `plugins\store`.
+- The session ID can stay in `.claude.json`, `debug\latest` and `plugins\store`, and after a crash in `sessions` until Claude Code starts again.
+- A fork has its own copy of the conversation, which stays. It can lose the full text of large tool results, because only the source has those files.
 - Pasted text, plans, shell snapshots and numbered scratch folders. MASKL cannot tell which session made them.
 - Files with the session's ID in `uploads`, `image-cache` and `dev-mods`, and transcripts that Claude Code set aside, because no test proved whose they are.
 - A `session-env\SESSION-ID` folder that is not empty.

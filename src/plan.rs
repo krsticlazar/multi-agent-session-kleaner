@@ -889,7 +889,13 @@ fn claude_leftovers(data: &ProviderData, id: &str) -> Vec<String> {
             "{} keeps the full text of prompts typed in this session",
             home.join("history.jsonl").display()
         ),
-        format!("the session ID {id} can stay in .claude.json, debug/latest and plugins/store"),
+        format!(
+            "the session ID {id} can stay in .claude.json, debug/latest and plugins/store, \
+             and after a crash in sessions until Claude Code starts again"
+        ),
+        "a fork of this session, if there is one, keeps its own copy of the conversation, but \
+         loses the full text of large tool results"
+            .into(),
         "pasted text, plans, shell snapshots and numbered scratch folders are shared and stay"
             .into(),
         CLAUDE_OTHER_PLACES.into(),
@@ -1980,7 +1986,13 @@ pub mod tests {
             assert!(operation.kept.iter().any(|k| k.path == path), "{kept}");
         }
         assert!(operation.leftovers[0].contains("history.jsonl"));
-        for stays in ["plans", "usage-data", "child-logs", "feedback-bundles"] {
+        for stays in [
+            "keeps its own copy",
+            "plans",
+            "usage-data",
+            "child-logs",
+            "feedback-bundles",
+        ] {
             assert!(
                 operation.leftovers.iter().any(|l| l.contains(stays)),
                 "{stays}"
