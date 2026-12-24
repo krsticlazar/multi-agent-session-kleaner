@@ -726,7 +726,9 @@ fn still_there(now: &DryRun, path: &Path) -> Vec<String> {
 fn how_to_finish(project: &Path) -> String {
     let project = project.display().to_string();
     // The user may copy it into a shell, which would read these inside quotes.
-    let command = if project.contains(['"', '$', '`', '%', '!']) {
+    // PowerShell takes the curly quotes for `"`.
+    const SPECIAL: [char; 8] = ['"', '\u{201c}', '\u{201d}', '\u{201e}', '$', '`', '%', '!'];
+    let command = if project.contains(SPECIAL) {
         "`claude purge` with its folder".into()
     } else {
         format!("`claude purge \"{project}\"`")
@@ -2605,7 +2607,7 @@ Check that each path belongs to this project, then run `claude purge <path>`.
     fn the_command_to_finish_a_purge_can_be_copied_safely() {
         let text = |path: &str| how_to_finish(Path::new(path));
         assert!(text(r"D:\my app").contains(r#"`claude purge "D:\my app"`"#));
-        for path in [r"D:\$(calc)", r"D:\a`b", r"D:\%TEMP%"] {
+        for path in [r"D:\$(calc)", r"D:\a`b", r"D:\%TEMP%", "D:\\a\u{201d}b"] {
             assert!(!text(path).contains(path));
         }
     }
