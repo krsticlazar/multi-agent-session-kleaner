@@ -280,18 +280,57 @@ fn same_roots(plan: &Contents, data: &ProviderData) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether this is exactly what the dry run of Claude Code 2.1.355 answers if it finds nothing of the
-/// project, neither its own files nor entries in the shared ones.
-fn nothing_left(output: &run::Output, project: &Path, roots: &[Root]) -> bool {
-    let Some(home) = ready_root(roots, RootKind::ClaudeHome) else {
-        return false;
-    };
-    let (project, home) = (project.display(), home.display());
-    let expected = format!("No Claude Code project data found for {project} under {home}.");
-    matches!(output.outcome, Outcome::Exited(1))
-        && !output.truncated
-        && output.stdout.is_empty()
-        && str::from_utf8(&output.stderr).is_ok_and(|text| text.lines().eq([expected.as_str()]))
+/// What Claude Code can say after "No data", with a path of another project or without one.
+const NOTES_AFTER_NO_DATA: [&str; 9] = [
+    "Sessions stay for a folder with a similar name: ",
+    "If that's this project's old path",
+    THESE_STAY,
+    "If no other project needs them",
+    "Transcripts stay for sessions in ",
+    "Git's worktree list can be wrong",
+    "Check that each path belongs",
+    "Memory stays in ",
+    "It belongs to ",
+];
+const THESE_STAY: &str = "These stay, because they may belong to ";
+
+/// Whether this is what the dry run of Claude Code 2.1.358 answers if it finds nothing of the
+/// project, neither its own files nor entries in the shared ones. Then its notes about the data of
+/// other projects, and `None` if it says anything else.
+fn nothing_left(output: &run::Output, project: &Path, roots: &[Root]) -> Option<Vec<String>> {
+    let home = ready_root(roots, RootKind::ClaudeHome)?;
+    // Claude Code shows `\`, whatever it was given.
+    let native = |text: &str| text.replace('/', "\\");
+    let (shown, home) = (project.display(), home.display());
+    let expected = format!("No Claude Code project data found for {shown} under {home}.");
+    if !matches!(output.outcome, Outcome::Exited(1))
+        || output.truncated
+        || !output.stdout.is_empty()
+    {
+        return None;
+    }
+    let mut lines = str::from_utf8(&output.stderr).ok()?.lines();
+    lines
+        .next()
+        .filter(|line| native(line) == native(&expected))?;
+    let mut notes = Vec::new();
+    let mut in_list = false;
+    for line in lines {
+        let note = line.trim();
+        let path = Path::new(note);
+        if !(in_list && path.is_absolute() && path.ends_with("memory")) {
+            let known = NOTES_AFTER_NO_DATA.iter();
+            let rest = known.filter_map(|known| note.strip_prefix(known)).next()?;
+            let named = rest.split(", whose subfolders and worktrees").next()?;
+            // Then something of the project itself is left.
+            if key(Path::new(named.trim_end_matches(':'))) == key(project) {
+                return None;
+            }
+            in_list = note.starts_with(THESE_STAY);
+        }
+        notes.push(note.replace(char::is_control, "\u{fffd}"));
+    }
+    Some(notes)
 }
 
 /// Why the program did not end well.
@@ -580,7 +619,13 @@ impl Executor<'_> {
             let (mut still, mut unchecked) = (Vec::new(), None);
             for path in spellings {
                 let output = again(path);
-                if matches!(&output, Ok(output) if nothing_left(output, path, &before.roots)) {
+                let notes = output.as_ref().ok();
+                if let Some(notes) = notes.and_then(|o| nothing_left(o, path, &before.roots)) {
+                    for note in notes.iter().map(|note| format!("Claude Code says: {note}")) {
+                        if !done.leftovers.contains(&note) {
+                            done.leftovers.push(note);
+                        }
+                    }
                     continue;
                 }
                 match output.and_then(|output| parse_dry_run(&output)) {
@@ -1090,13 +1135,14 @@ fn verify_codex(
 pub mod tests {
     use super::*;
     use crate::{
+        model::Origin,
         plan::{
             Plan, Version,
             tests::{A, B, C, D, Fixture, ids, tested, write},
         },
         proc::tests::{claude_app, claude_terminal, none},
         run::tests::build,
-        store::tests::junction,
+        store::{self, tests::junction},
     };
     use std::{
         cell::Cell,
@@ -2118,7 +2164,7 @@ fn main() {
                 stderr: stderr.into(),
                 truncated,
             };
-            nothing_left(&output, &project, &data.roots)
+            nothing_left(&output, &project, &data.roots).is_some()
         };
         assert!(check(1, "", &good, false));
         for (code, stdout, stderr, truncated) in [
@@ -2133,6 +2179,84 @@ fn main() {
             (1, "", sentence(&project, &project), false),
         ] {
             assert!(!check(code, stdout, &stderr, truncated), "{code} {stderr}");
+        }
+    }
+
+    #[test]
+    fn known_notes_about_other_projects_do_not_hide_that_nothing_is_left() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let roots = [store::root(
+            RootKind::ClaudeHome,
+            Origin::Environment,
+            home.into(),
+        )];
+        let check = |project: &str, before: &str, notes: &str| {
+            let home = home.display();
+            let project = Path::new(project);
+            let shown = project.display().to_string().replace('/', "\\");
+            let output = run::Output {
+                outcome: Outcome::Exited(1),
+                stdout: Vec::new(),
+                stderr: format!(
+                    "{before}No Claude Code project data found for {shown} under {home}.\n{notes}"
+                )
+                .into(),
+                truncated: false,
+            };
+            nothing_left(&output, project, &roots)
+        };
+        // Printed by Claude Code 2.1.358, with shorter folders.
+        let similar = r"Sessions stay for a folder with a similar name: D:\t\project\my_app
+  If that's this project's old path, run `claude purge <path>` for it too.
+These stay, because they may belong to D:\t\project\my_app:
+  D:\t\claude\projects\D--t-project-my-app\memory
+  If no other project needs them, delete them by hand.
+";
+        let subfolder = r"Memory stays in D:\t\claude\projects\D--t-project-repo\memory
+  It belongs to D:\t\project\repo, whose subfolders and worktrees share it.
+";
+        let repository = r"Transcripts stay for sessions in D:\t\project\side
+Git's worktree list can be wrong or miss some worktrees, such as removed ones.
+Check that each path belongs to this project, then run `claude purge <path>`.
+";
+        let parent = r"Memory stays in D:\t\claude\projects\D--t-project-parent-below\memory
+  It belongs to D:\t\project\parent\below, whose subfolders and worktrees may share it.
+";
+        for (project, notes) in [
+            (r"D:\t\project\my-app", similar),
+            ("D:/t/project/my-app", similar),
+            (r"D:\t\project\repo\sub", subfolder),
+            (r"D:\t\project\repo", repository),
+            // The note names a folder below it.
+            (r"D:\t\project\parent", parent),
+        ] {
+            let found = check(project, "", notes).unwrap();
+            assert_eq!(found.len(), notes.lines().count());
+            assert_eq!(check(project, "Warning: x\n", notes), None);
+            for more in [
+                "Something new",
+                "  dir:    D:\\x",
+                "",
+                "D:\\x\\memory",
+                "  2 prompt(s) typed in this project",
+            ] {
+                assert_eq!(check(project, "", &format!("{notes}{more}\n")), None);
+            }
+        }
+        // A listed path must be a memory folder.
+        let other = similar.replace(r"my-app\memory", r"my-app\x.jsonl");
+        assert_eq!(check(r"D:\t\project\my-app", "", &other), None);
+        let relative = similar.replace(r"  D:\t\claude", "  claude");
+        assert_eq!(check(r"D:\t\project\my-app", "", &relative), None);
+        // A note about the purged project itself.
+        for (project, notes) in [
+            (r"D:\t\project\my_app", similar),
+            (r"d:\t\project\repo", subfolder),
+            (r"D:\t\project\side", repository),
+            (r"D:\t\project\parent\below", parent),
+        ] {
+            assert_eq!(check(project, "", notes), None, "{project}");
         }
     }
 
