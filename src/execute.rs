@@ -1619,7 +1619,7 @@ fn main() {
             ("is a fork", |lab| lab.fixture.codex(C, false, "fork", A)),
             ("older", |lab| lab.version.set(Version(0, 178, 0))),
             ("version has changed", |lab| {
-                lab.version.set(Version(0, 180, 0))
+                lab.version.set(Version(0, 181, 0))
             }),
         ];
         for (reason, change) in changes {
@@ -2269,12 +2269,12 @@ fn main() {
     fn another_newer_version_must_be_accepted_again() {
         let lab = Lab::codex(&[A]);
         let [data, _] = lab.fixture.collect();
-        let (seen, request) = (Version(0, 180, 0), Request::Delete(&ids(&[A])));
+        let (seen, request) = (Version(0, 181, 0), Request::Delete(&ids(&[A])));
         let plan = plan::plan(&data, Some(seen), &request, &check_paths);
-        lab.version.set(Version(0, 181, 0));
+        lab.version.set(Version(0, 182, 0));
         let results = lab.execute(&plan);
         assert_eq!(statuses(&results), [Skipped], "{results:?}");
-        assert_reason(&results[0], "0.181.0 is newer");
+        assert_reason(&results[0], "0.182.0 is newer");
         lab.version.set(seen);
         lab.deletes(A, &[A], &[A]);
         assert_eq!(statuses(&lab.execute(&plan)), [Deleted]);

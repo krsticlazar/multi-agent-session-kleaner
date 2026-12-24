@@ -193,10 +193,10 @@ Not confirmed: what you see after pressing Delete, and which accounts have this 
 
 | Program | Oldest tested | Newest tested |
 | --- | --- | --- |
-| Codex | 0.179.0 | 0.179.0 |
+| Codex | 0.179.0 | 0.180.0 |
 | Claude Code | 2.1.355 | 2.1.357 |
 
-The tests ran on Windows 11 with the real programs, disposable sessions and a local stand-in for the model. The last full run was on 2026-12-23, with Codex 0.179.0 and Claude Code 2.1.357. Claude Code 2.1.355 passed the earlier tests of deletion and purge, not the last full run.
+The tests ran on Windows 11 with the real programs, disposable sessions and a local stand-in for the model. The last full run was on 2026-12-24, with Codex 0.180.0 and Claude Code 2.1.357. Codex 0.179.0 passed the full run of 2026-12-23. Claude Code 2.1.355 passed the earlier tests of deletion and purge, not the last full run.
 
 - A version newer than the newest tested one works only after you accept that it was not tested.
 - An older or unknown version is blocked.
@@ -209,7 +209,7 @@ The tests ran on Windows 11 with the real programs, disposable sessions and a lo
 - MASKL needs `claude.exe` or `codex.exe` on PATH. It finds Codex installed with npm on x64, but not Claude Code that runs through `claude.cmd`.
 - Any running Claude program blocks all Claude Code sessions. Close every window, and quit the desktop app fully.
 - After you delete single sessions, `history.jsonl` still has their prompts, for both programs.
-- `--disable=plugins`, which keeps Codex from going online for plugins, was checked only with Codex 0.179.0.
+- `--disable=plugins`, which keeps Codex from going online for plugins, was checked only with Codex 0.179.0 and 0.180.0.
 - Programs that run in WSL, in a container or on another computer are not seen. Do not delete while they use the same folder.
 - Sizes are estimates before a deletion. Large batches can take minutes, because each item is checked before and after.
 - Windows can show a SmartScreen warning when you start MASKL. It [warns about downloaded programs that are not well known](https://learn.microsoft.com/en-us/windows/security/operating-system-security/virus-and-threat-protection/microsoft-defender-smartscreen/), and MASKL has no code signing certificate.

@@ -22,7 +22,7 @@ pub struct Version(pub u32, pub u32, pub u32);
 
 /// The oldest and the newest version that MASKL was tested with.
 pub const TESTED_CLAUDE: [Version; 2] = [Version(2, 1, 355), Version(2, 1, 357)];
-pub const TESTED_CODEX: [Version; 2] = [Version(0, 179, 0), Version(0, 179, 0)];
+pub const TESTED_CODEX: [Version; 2] = [Version(0, 179, 0), Version(0, 180, 0)];
 /// Older versions could purge the data of a project with a similar path.
 pub const SAFE_PURGE: Version = Version(2, 1, 353);
 
@@ -1556,8 +1556,8 @@ pub mod tests {
             (
                 codex,
                 Version(0, 178, 9),
-                vec![Version(0, 179, 0)],
-                Version(0, 179, 1),
+                vec![Version(0, 179, 0), Version(0, 180, 0)],
+                Version(0, 180, 1),
             ),
             (
                 claude,

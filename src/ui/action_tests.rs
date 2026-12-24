@@ -114,7 +114,7 @@ const NEWER: &str = "I accept a version of Codex that MASKL was not tested with.
 #[test]
 fn only_the_confirmed_plan_runs_and_enter_does_not_confirm() {
     let lab = Lab::codex(&[A]);
-    lab.version.set(Version(0, 180, 0));
+    lab.version.set(Version(0, 181, 0));
     lab.deletes(A, &[A], &[A]);
     let (mut harness, go) = window(&lab);
     drop(go);
