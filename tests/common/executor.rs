@@ -24,6 +24,8 @@ pub const REQUEST_FILE: &str = "temp/request.json";
 const ANSWER_FILE: &str = "temp/answer.json";
 const PLANNED_FILE: &str = "temp/planned";
 const GO_FILE: &str = "temp/go";
+/// Tests plant it in settings. No output may show it.
+pub const SECRET: &str = "maskl-planted-secret";
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mode {
@@ -53,6 +55,8 @@ pub struct Answer {
     pub results: Vec<[String; 3]>,
     /// Of all operations. Empty for the window.
     pub leftovers: Vec<String>,
+    /// What the user must accept. Empty for the window.
+    pub accept: Vec<String>,
 }
 
 impl Answer {
@@ -109,13 +113,12 @@ pub fn run(
         extra,
     )
     .unwrap();
+    let text = [&output.stdout, &output.stderr].map(|text| String::from_utf8_lossy(text));
     println!(
         "exit: {} (timeout: {})\nstdout:\n{}\nstderr:\n{}",
-        output.status,
-        output.timed_out,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        output.status, output.timed_out, text[0], text[1]
     );
+    assert!(!text.iter().any(|text| text.contains(SECRET)));
     assert!(!output.timed_out && output.status.success());
     let answer: Value = serde_json::from_slice(&fs::read(file(ANSWER_FILE)).unwrap()).unwrap();
     // The tests compare the whole sandbox.
@@ -131,6 +134,7 @@ pub fn run(
         blocked: serde_json::from_value(answer["blocked"].clone()).unwrap(),
         results: serde_json::from_value(answer["results"].clone()).unwrap(),
         leftovers: serde_json::from_value(answer["leftovers"].clone()).unwrap(),
+        accept: serde_json::from_value(answer["accept"].clone()).unwrap(),
     }
 }
 
@@ -164,7 +168,11 @@ fn executor_process() {
         "TEMP",
         "TMP",
     ] {
-        let folder = PathBuf::from(env::var_os(variable).unwrap());
+        let Some(folder) = env::var_os(variable).map(PathBuf::from) else {
+            // Then it is in the user folder.
+            assert_eq!(variable, "CLAUDE_CONFIG_DIR");
+            continue;
+        };
         assert!(folder.starts_with(root), "{variable} is not isolated");
     }
 
@@ -178,7 +186,7 @@ fn executor_process() {
     if request["window"] == true {
         let results = gui::operate(root, provider, &targets, request["archive"].as_bool());
         // `operate` fails if anything is blocked.
-        let answer = json!({"blocked": [], "results": results, "leftovers": []});
+        let answer = json!({"blocked": [], "results": results, "leftovers": [], "accept": []});
         fs::write(root.join(ANSWER_FILE), answer.to_string()).unwrap();
         return;
     }
@@ -194,7 +202,7 @@ fn executor_process() {
     let request_for_plan = if project.is_absolute() {
         Request::Purge {
             project,
-            dry_run: execute::dry_run(&program, project, &folder, timeout),
+            dry_run: execute::dry_run(&program, &data, project, &folder, timeout),
         }
     } else {
         match request["archive"].as_bool() {
@@ -251,6 +259,9 @@ fn executor_process() {
             results.push([result.item, status, result.reason]);
         }
     }
-    let answer = json!({"blocked": blocked, "results": results, "leftovers": left});
+    let accept = plan.acknowledgements.iter().map(|a| format!("{a:?}"));
+    let accept: Vec<_> = accept.collect();
+    let answer =
+        json!({"blocked": blocked, "results": results, "leftovers": left, "accept": accept});
     fs::write(root.join(ANSWER_FILE), answer.to_string()).unwrap();
 }

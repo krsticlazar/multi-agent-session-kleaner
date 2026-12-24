@@ -607,6 +607,7 @@ fn forget_focus(ctx: &egui::Context) {
 /// Reads the storage again and plans. It changes nothing.
 fn prepare(world: &World, provider: Provider, request: &Request, cache: &mut Cache) -> Preview {
     let program = (world.find)(provider, &world.folder);
+    let mut collect = || inventory::collect_one(&*world.env, provider, cache, world.processes);
     let request = match request {
         Request::Archive(ids) => plan::Request::Archive(ids),
         Request::Unarchive(ids) => plan::Request::Unarchive(ids),
@@ -615,12 +616,14 @@ fn prepare(world: &World, provider: Provider, request: &Request, cache: &mut Cac
         Request::Purge(project) => plan::Request::Purge {
             project,
             dry_run: match &program {
-                Ok(program) => execute::dry_run(program, project, &world.folder, TIMEOUT),
+                Ok(program) => {
+                    execute::dry_run(program, &collect(), project, &world.folder, TIMEOUT)
+                }
                 Err(error) => Err(format!("the program was not found: {error}")),
             },
         },
     };
-    let data = inventory::collect_one(&*world.env, provider, cache, world.processes);
+    let data = collect();
     let version = program.as_ref().ok().and_then(|program| program.version);
     let plan = plan::plan(&data, version, &request, &check_paths);
     let sessions = || data.projects.iter().flat_map(|project| &project.sessions);
@@ -698,6 +701,9 @@ fn summary(request: &Request, preview: &Preview) -> String {
     }
     let (sessions, subagents) = preview.counts();
     let mut parts = vec![provider.to_owned(), count_text(sessions, "session")];
+    if sessions == 0 {
+        parts[1] = "no sessions left".into();
+    }
     if subagents > 0 {
         parts.push(count_text(subagents, "subagent"));
     }
@@ -787,7 +793,8 @@ fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
         section(&mut lines, "Memory", |o| vec![o.memory.clone()]);
     }
     section(&mut lines, "Also changes", |o| o.shared_changes.clone());
-    if !plan.operations.is_empty() {
+    // The memory files of a project without sessions are listed below.
+    if preview.sessions().next().is_some() {
         lines.push(Line::heading(match request {
             Request::Archive(_) => "Will be archived",
             Request::Unarchive(_) => "Will be unarchived",

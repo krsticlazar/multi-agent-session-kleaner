@@ -39,7 +39,7 @@ use super::{
 };
 use crate::{
     inventory::{self, Cache},
-    model::{Provider, RootState, RunState},
+    model::{Project, Provider, RootState, RunState},
     proc::{Processes, running_texts},
 };
 #[cfg(windows)]
@@ -401,6 +401,11 @@ impl App {
         if changed {
             tab.arrange(loaded);
         }
+        if tab.filter.status == Status::NoSessions {
+            let text = "MASKL found no sessions that ran in these folders. Worktrees are listed \
+                        separately.";
+            ui.add(egui::Label::new(egui::RichText::new(text).small()).wrap());
+        }
         if again {
             self.refresh(ui.ctx());
         }
@@ -498,7 +503,11 @@ impl App {
     fn purge_target(&self) -> Result<PathBuf, &'static str> {
         const SELECT: &str = "To purge, select all sessions of one project.";
         let loaded = self.loaded[self.current].as_ref().ok_or(SELECT)?;
-        let selected = &self.tabs[self.current].selected;
+        let tab = &self.tabs[self.current];
+        if tab.filter.status == Status::NoSessions {
+            return Err("To purge, open the details of a project.");
+        }
+        let selected = &tab.selected;
         let first = selected.first().and_then(|id| loaded.node(id));
         let project = loaded.nodes[first.ok_or(SELECT)?].project;
         let path = loaded.data.projects[project].path.clone().ok_or(
@@ -521,11 +530,11 @@ impl App {
         else {
             return;
         };
-        let mut projects = loaded.data.projects.iter();
-        let Some(path) = projects
-            .find(|project| project_key(project) == *key)
-            .and_then(|project| project.path.clone())
-        else {
+        let data = &loaded.data;
+        let mut projects = data.projects.iter().chain(&data.without_sessions);
+        let project = projects.find(|project| project_key(project) == *key);
+        let bare = project.is_some_and(|project| project.sessions.is_empty());
+        let Some(path) = project.and_then(|project| project.path.clone()) else {
             ui.label(
                 "These sessions have no known project. Select them in the list to delete them.",
             );
@@ -534,7 +543,9 @@ impl App {
         let mut request: Option<fn(PathBuf) -> Request> = None;
         let claude = self.current == 1;
         ui.add_enabled_ui(!self.scanning(), |ui| {
-            if widgets::danger_button(ui, Some(icons::TRASH), "Delete all sessions").clicked() {
+            if !bare
+                && widgets::danger_button(ui, Some(icons::TRASH), "Delete all sessions").clicked()
+            {
                 request = Some(Request::DeleteProject);
             }
             if !claude {
@@ -542,16 +553,21 @@ impl App {
                 ui.label("Codex has no command to purge a project, so there is no purge button.");
                 return;
             }
-            ui.label("Project memory is KEPT.");
-            ui.separator();
+            if !bare {
+                ui.label("Project memory is KEPT.");
+                ui.separator();
+            }
             let purge = "Purge project data and memory";
             if widgets::danger_button(ui, Some(icons::ALERT), purge).clicked() {
                 request = Some(Request::Purge);
             }
-            ui.label(
+            ui.label(if bare {
+                "Project memory is DELETED, with typed prompts and the settings entry. If shared \
+                 memory stays, the plan says so."
+            } else {
                 "Project memory is DELETED, with all sessions, typed prompts and the settings \
-                 entry. If shared memory stays, the plan says so.",
-            );
+                 entry. If shared memory stays, the plan says so."
+            });
         });
         ui.separator();
         if let Some(request) = request {
@@ -572,7 +588,7 @@ impl App {
         };
         let tab = &mut self.tabs[self.current];
         if tab.rows.is_empty() {
-            empty(ui, loaded, tab.filter.is_on());
+            empty(ui, loaded, &tab.filter);
             return;
         }
         let mut chosen = None;
@@ -599,15 +615,6 @@ impl App {
                             } else {
                                 format!("{shown} of {total} sessions")
                             };
-                            let mut path = found
-                                .path
-                                .as_deref()
-                                .map_or("Project folder is not known".into(), path_text);
-                            match found.folder_missing {
-                                Some(true) => path = format!("Folder is missing · {path}"),
-                                Some(false) => {}
-                                None => path = format!("Folder is not checked · {path}"),
-                            }
                             let selected = matching.iter().filter(|id| tab.selected.contains(*id));
                             let all_of_them =
                                 !matching.is_empty() && selected.count() == matching.len();
@@ -616,11 +623,12 @@ impl App {
                                 id: Id::unique(("project", self.current, project)),
                                 depth: 0,
                                 expander: Some(open),
+                                checkbox: true,
                                 checked: all_of_them,
                                 mixed: !all_of_them && any,
                                 enabled: !matching.is_empty(),
                                 title: &project_name(found),
-                                detail: &path,
+                                detail: &folder_text(found),
                                 size: &size_text(found.size()),
                                 status: &sessions,
                                 color: theme::TEXT_SECONDARY,
@@ -636,6 +644,29 @@ impl App {
                             }
                             changed |= act.expand;
                             if act.open {
+                                chosen = Some(Chosen::Project(key));
+                            }
+                        }
+                        Row::NoSessions(at) => {
+                            let found = &loaded.data.without_sessions[at];
+                            let key = project_key(found);
+                            let memory = loaded.memory_size(found);
+                            let row = RowText {
+                                id: Id::unique(("no-sessions", at)),
+                                depth: 0,
+                                expander: None,
+                                checkbox: false,
+                                checked: false,
+                                mixed: false,
+                                enabled: false,
+                                title: &project_name(found),
+                                detail: &folder_text(found),
+                                size: &size_text(memory),
+                                status: if memory > 0 { "Memory" } else { "No memory" },
+                                color: theme::TEXT_SECONDARY,
+                                chosen: self.chosen == Some(Chosen::Project(key.clone())),
+                            };
+                            if row.show(ui).open {
                                 chosen = Some(Chosen::Project(key));
                             }
                         }
@@ -679,6 +710,7 @@ impl App {
                                 id: Id::unique(("session", self.current, node)),
                                 depth,
                                 expander: has_children.then_some(open),
+                                checkbox: true,
                                 checked: with_parent || tab.selected.contains(id),
                                 mixed: false,
                                 enabled: !found.subagent,
@@ -909,6 +941,8 @@ struct RowText<'a> {
     depth: usize,
     /// `Some(open)` if the row has something below it.
     expander: Option<bool>,
+    /// Without one, the row cannot be selected.
+    checkbox: bool,
     checked: bool,
     mixed: bool,
     enabled: bool,
@@ -990,6 +1024,9 @@ impl RowText<'_> {
                 .scope_id(self.id.with("check")),
         );
         child.spacing_mut().interact_size = vec2(20.0, 24.0);
+        if !self.checkbox {
+            child.set_invisible();
+        }
         if !self.enabled {
             child.disable();
         }
@@ -1059,6 +1096,17 @@ impl RowText<'_> {
     }
 }
 
+/// The path of a project and what is known about its folder.
+fn folder_text(project: &Project) -> String {
+    let path = project.path.as_deref();
+    let path = path.map_or("Project folder is not known".into(), path_text);
+    match project.folder_missing {
+        Some(true) => format!("Folder is missing · {path}"),
+        Some(false) => path,
+        None => format!("Folder is not checked · {path}"),
+    }
+}
+
 fn reading(ui: &mut Ui) {
     ui.spinner();
     ui.label("Reading session data…");
@@ -1075,6 +1123,11 @@ fn totals(ui: &mut Ui, loaded: &Loaded) {
     );
     if kept > 0 {
         text.push_str(&format!(" · {} outside sessions", size_text(kept)));
+    }
+    let others = loaded.data.without_sessions.len();
+    if others > 0 {
+        let others = count_text(others, "project");
+        text.push_str(&format!(" · {others} without sessions"));
     }
     text.push_str(" · sizes are estimates");
     ui.add(egui::Label::new(egui::RichText::new(text).color(theme::TEXT_SECONDARY)).wrap());
@@ -1175,6 +1228,9 @@ fn filters(ui: &mut Ui, loaded: &Loaded, filter: &mut Filter) {
         )
         .show_ui(ui, |ui| {
             for (status, label) in Status::CHOICES {
+                if status == Status::NoSessions && loaded.data.provider == Provider::Codex {
+                    continue;
+                }
                 let choice = ui.selectable_value(&mut filter.status, status, label);
                 if status == Status::FolderMissing {
                     choice.on_hover_text(MOVED);
@@ -1234,13 +1290,26 @@ fn sort_combo(ui: &mut Ui, sort: &mut Sort) {
 fn name_combo(response: &egui::Response, label: &str) {
     response.widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, label));
 }
-fn empty(ui: &mut Ui, loaded: &Loaded, filtered: bool) {
+fn empty(ui: &mut Ui, loaded: &Loaded, filter: &Filter) {
+    let filtered = filter.is_on();
     let provider = name(loaded.data.provider);
     let (title, detail) = match loaded.home().map(|root| &root.state) {
         Some(RootState::Missing(path)) => (
             format!("No {provider} data found"),
             Some(format!("There is no folder at {}", path_text(path))),
         ),
+        Some(RootState::Ready(_)) if filter.status == Status::NoSessions => {
+            match loaded.data.entries {
+                Ok(_) => (
+                    "No project without sessions matches the filters".into(),
+                    None,
+                ),
+                Err(reason) => (
+                    "Projects without sessions cannot be listed".into(),
+                    Some(format!("The reason: {reason}.")),
+                ),
+            }
+        }
         Some(RootState::Ready(_)) if filtered => ("No session matches the filters".into(), None),
         Some(RootState::Ready(_)) => (format!("No {provider} sessions found"), None),
         _ => (

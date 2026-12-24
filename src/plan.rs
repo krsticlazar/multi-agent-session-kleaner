@@ -600,7 +600,11 @@ pub fn plan(
             }
         },
         Request::Purge { project, dry_run } => {
-            let result = match (obstacle, find(project), dry_run) {
+            let mut others = data.without_sessions.iter();
+            let found = find(project).or_else(|| {
+                others.find(|p| p.path.as_deref().is_some_and(|p| key(p) == key(project)))
+            });
+            let result = match (obstacle, found, dry_run) {
                 (Some(reason), ..) => Err(vec![reason]),
                 (None, None, _) => Err(vec![NO_PROJECT.into()]),
                 (None, _, Err(reason)) => Err(vec![reason.clone()]),
@@ -1198,6 +1202,34 @@ fn purge(
     let (mut files, mut folders) = owned(data, &members).map_err(one)?;
 
     let is = |a: &Path, b: &Path| key(a) == key(b);
+    let entries = data.entries.iter().flatten().map(Path::new);
+    let two_spellings = |a: &str, b: &str| {
+        format!(
+            "Claude Code lists this project under two spellings of its path ({a} and {b}), which \
+             MASKL does not purge"
+        )
+    };
+    // Without sessions, only its name shows which data folder is the project's.
+    let bare = project.sessions.is_empty();
+    let name = folder_name(path);
+    let folder = home.join("projects").join(&name);
+    let mut beside = data.unassigned.iter().filter_map(|kept| kept.path.parent());
+    // As it is written on the disk.
+    let folder = beside.find(|p| is(p, &folder)).unwrap_or(&folder);
+    if bare {
+        // Claude Code shortens a longer name and adds a code.
+        if name.len() > 200 {
+            let reason = "its path is too long for MASKL to find its data folder";
+            return Err(one(reason.into()));
+        }
+        let mut spellings = data.entries.iter().flatten();
+        let mut spellings = spellings
+            .by_ref()
+            .filter(|entry| is(Path::new(entry), path));
+        if let (Some(first), Some(second)) = (spellings.next(), spellings.next()) {
+            return Err(one(two_spellings(first, second)));
+        }
+    }
     // The listed places, and the transcript folders among them with "memory goes" or "stays".
     let mut listed: Vec<&Path> = Vec::new();
     let mut transcripts: Vec<(&Path, bool)> = Vec::new();
@@ -1209,7 +1241,8 @@ fn purge(
                 let own = members
                     .iter()
                     .filter_map(|member| Some(transcript(member.session)?.1))
-                    .find(|folder| is(folder, value));
+                    .find(|folder| is(folder, value))
+                    .or((bare && is(folder, value)).then_some(folder));
                 match (own, item.description.as_str()) {
                     (Some(folder), "project transcripts (.jsonl) and memory/") => {
                         transcripts.push((folder, true));
@@ -1272,12 +1305,7 @@ fn purge(
                 let name = name.and_then(|name| name.strip_suffix("\"]"));
                 name.unwrap_or(&item.value).to_owned()
             };
-            reasons.push(format!(
-                "Claude Code lists this project under two spellings of its path ({} and {}), which \
-                 MASKL does not purge",
-                path(other),
-                path(item)
-            ));
+            reasons.push(two_spellings(&path(other), &path(item)));
         } else if !expected || twice {
             reasons.push(format!(
                 "the dry run has an unexpected item: {}",
@@ -1301,16 +1329,21 @@ fn purge(
             ));
         }
     }
+    if bare && !dry_run.items.iter().any(|i| i.kind == ItemKind::Config) {
+        reasons.push("the dry run does not list the project's settings entry".into());
+    }
     let mut memory_goes = false;
-    let entries = data.entries.iter().flatten().map(Path::new);
 
     let mut others: BTreeSet<String> = BTreeSet::new();
-    for &(folder, goes) in &transcripts {
+    // The dry run does not list a folder of which nothing goes.
+    let stays = (bare && transcripts.is_empty()).then_some((folder, false));
+    for (folder, goes) in transcripts.iter().copied().chain(stays) {
+        let mut has_memory = false;
         memory_goes |= goes;
         let mut shared = false;
         for other in data.projects.iter().filter(|p| !std::ptr::eq(*p, project)) {
             for session in &other.sessions {
-                if transcript(session).is_some_and(|(_, known)| known == folder) {
+                if transcript(session).is_some_and(|(_, known)| is(known, folder)) {
                     shared = true;
                     others.insert(other.path.as_deref().map(key).unwrap_or_default());
                 }
@@ -1334,6 +1367,7 @@ fn purge(
         let unproven = listed_sessions.flat_map(|session| &session.kept);
         for entry in unproven.chain(&data.unassigned) {
             if entry.path == folder.join("memory") {
+                has_memory = true;
                 if !goes {
                     kept.push(entry.clone());
                     continue;
@@ -1354,12 +1388,41 @@ fn purge(
                         entry.path.display()
                     )),
                 }
-            } else if entry.path.starts_with(folder) {
+            } else if entry.path.starts_with(folder) && stays.is_none() {
                 reasons.push(format!(
                     "{} is in the project's folder, and it is not known what a purge does with it",
                     entry.path.display()
                 ));
             }
+        }
+        // What is really there. `check_paths` proves that there is nothing else.
+        if bare && stays.is_none() {
+            if has_memory != goes {
+                reasons.push(format!(
+                    "the dry run and the disk disagree on whether {} has memory",
+                    folder.display()
+                ));
+            }
+            folders.push(PlannedFolder {
+                root: home.into(),
+                path: folder.into(),
+            });
+        }
+    }
+    if bare && memory_goes {
+        const STAY: &str = "Transcripts stay for sessions in ";
+        if let Some(note) = dry_run.notes.iter().find(|note| note.starts_with(STAY)) {
+            reasons.push(format!(
+                "a Git worktree with sessions can use the memory that would go. Claude Code says: \
+                 {note}"
+            ));
+        }
+        if project.folder_missing.is_none() {
+            reasons.push(
+                "its drive is not ready or not on this computer, so nobody can check whether a Git \
+                 worktree uses the memory that would go"
+                    .into(),
+            );
         }
     }
     let similar: BTreeSet<_> = dry_run.similar.iter().map(|path| key(path)).collect();
@@ -1660,6 +1723,49 @@ pub mod tests {
             );
             write(&self.home("projects/p/memory/MEMORY.md"), "12345");
             fs::create_dir_all(self.home(&format!("session-env/{A}"))).unwrap();
+        }
+
+        /// "my app" with a settings entry, prompts and memory, but without sessions.
+        pub fn bare_project(&self) {
+            let project = self.path("my app");
+            fs::create_dir_all(&project).unwrap();
+            self.settings(&[&project.to_str().unwrap().replace('\\', "/")]);
+            write(&self.home("history.jsonl"), "{}\n{}\n");
+            write(&self.bare_folder().join("memory/MEMORY.md"), "12345");
+        }
+
+        /// The data folder of `bare_project`.
+        pub fn bare_folder(&self) -> PathBuf {
+            self.home("projects")
+                .join(folder_name(&self.path("my app")))
+        }
+
+        /// What Claude Code prints for `bare_project`. Without a description, no folder goes.
+        pub fn bare_dry_run(&self, folder: Option<&str>, items: &[&str], notes: &str) -> String {
+            let project = self.path("my app").display().to_string();
+            let folder = folder.map(|description| {
+                format!(
+                    "  dir:    {}\n           {description}",
+                    self.bare_folder().display()
+                )
+            });
+            let entry = format!(
+                "  config: projects[\"{}\"]\n           project entry",
+                project.replace('\\', "/")
+            );
+            let prompts = self.home("history.jsonl");
+            let prompts = format!("  filter: {}\n           2 prompt(s)", prompts.display());
+            let items = items.iter().map(|item| item.to_string());
+            let all: Vec<_> = folder
+                .into_iter()
+                .chain([entry, prompts])
+                .chain(items)
+                .collect();
+            format!(
+                "\nPurge plan for {project}:\n\n{}\n\n\nPurging deletes data only on this computer.\n{notes}Dry run: {} item(s) would be deleted.\n",
+                all.join("\n"),
+                all.len()
+            )
         }
 
         /// What Claude Code prints for `claude_project`, with other items and notes added.
@@ -2564,6 +2670,222 @@ pub mod tests {
             // The memory stays.
             assert_eq!(purge(&data, "").acknowledgements, both[..1]);
         }
+    }
+
+    const ALL: &str = "project transcripts (.jsonl) and memory/";
+    const TRANSCRIPTS: &str = "project transcripts (.jsonl)";
+
+    #[cfg(windows)]
+    #[test]
+    fn a_project_without_sessions_can_be_purged() {
+        let fixture = Fixture::new();
+        fixture.bare_project();
+        let project = &fixture.path("my app");
+        let item = project.to_str().unwrap();
+        let purge = |data: &ProviderData, folder: Option<&str>, items: &[&str], notes: &str| {
+            let dry_run = DryRun::parse(&fixture.bare_dry_run(folder, items, notes), "");
+            tested(data, Request::Purge { project, dry_run })
+        };
+        let [_, data] = fixture.collect();
+        assert!(data.projects.is_empty());
+        let [found] = data.without_sessions.as_slice() else {
+            panic!("one project");
+        };
+        // With `\`, although the entry has `/`.
+        assert_eq!(
+            found.path.as_deref().unwrap().as_os_str(),
+            project.as_os_str()
+        );
+        assert_eq!(found.folder_missing, Some(false));
+
+        let plan = purge(&data, Some(ALL), &[], "");
+        assert_eq!(plan.blocked, []);
+        assert_eq!(plan.acknowledgements, [Acknowledgement::ProjectPurge]);
+        let operation = &plan.operations[0];
+        let folder = fixture.bare_folder();
+        let files: Vec<_> = operation
+            .files
+            .iter()
+            .map(|f| f.file.path.clone())
+            .collect();
+        assert_eq!(files, [folder.join("memory").join("MEMORY.md")]);
+        let folders: Vec<_> = operation.folders.iter().map(|f| f.path.clone()).collect();
+        assert_eq!(folders, [folder.join("memory"), folder.clone()]);
+        assert!(operation.sessions.is_empty());
+        assert!(!format!("{data:?}{plan:?}", data = data.entries).contains("SECRET"));
+
+        // Its sessions cannot be deleted, because there are none.
+        assert!(
+            tested(&data, Request::DeleteProject(project))
+                .operations
+                .is_empty()
+        );
+
+        // What the dry run says must agree with the disk.
+        blocked_by(
+            &purge(&data, Some(TRANSCRIPTS), &[], ""),
+            item,
+            "disagree on whether",
+        );
+        let elsewhere = format!("{ALL}; any memory kept elsewhere stays");
+        blocked_by(
+            &purge(&data, Some(&elsewhere), &[], ""),
+            item,
+            "purge that one first",
+        );
+        let twice = format!("  dir:    {}\n           {ALL}", folder.display());
+        blocked_by(
+            &purge(&data, Some(ALL), &[&twice], ""),
+            item,
+            "unexpected item",
+        );
+        for (kind, place) in [("dir", "projects/other"), ("file", "debug/x.txt")] {
+            let more = format!(
+                "  {kind}:    {}\n           x",
+                fixture.home(place).display()
+            );
+            blocked_by(
+                &purge(&data, Some(ALL), &[&more], ""),
+                item,
+                "unexpected item",
+            );
+        }
+        let main = "  config: projects[\"D:/other\"]\n           project entry";
+        blocked_by(
+            &purge(&data, Some(ALL), &[main], ""),
+            item,
+            "settings entry of D:/other",
+        );
+
+        // A worktree with sessions uses the memory. Without a folder that goes, this is only a note.
+        let note = "Transcripts stay for sessions in D:\\side.\n";
+        blocked_by(
+            &purge(&data, Some(ALL), &[], note),
+            item,
+            "Transcripts stay for sessions in",
+        );
+        let plan = purge(&data, None, &[], note);
+        assert_eq!(plan.blocked, []);
+        assert!(plan.operations[0].files.is_empty());
+        assert!(
+            plan.operations[0]
+                .memory
+                .starts_with("Project memory is KEPT")
+        );
+
+        // Something else is in the folder.
+        let extra = folder.join("extra.txt");
+        write(&extra, "x");
+        let [_, data] = fixture.collect();
+        assert!(purge(&data, Some(ALL), &[], "").operations.is_empty());
+        fs::remove_file(extra).unwrap();
+
+        // MASKL deleted the sessions, and the empty folder stayed.
+        fs::remove_dir_all(folder.join("memory")).unwrap();
+        let [_, data] = fixture.collect();
+        blocked_by(
+            &purge(&data, Some(ALL), &[], ""),
+            item,
+            "disagree on whether",
+        );
+        let plan = purge(&data, Some(TRANSCRIPTS), &[], "");
+        assert_eq!(plan.blocked, []);
+        assert_eq!(plan.operations[0].folders.len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[track_caller]
+    fn blocked_by(plan: &Plan, item: &str, reason: &str) {
+        assert!(plan.operations.is_empty());
+        assert_blocked(plan, item, reason);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn what_else_uses_the_memory_blocks_a_project_without_sessions() {
+        let fixture = Fixture::new();
+        fixture.bare_project();
+        let project = &fixture.path("my app");
+        let item = project.to_str().unwrap();
+        let purge = |data: &ProviderData, folder: Option<&str>, notes: &str| {
+            let dry_run = DryRun::parse(&fixture.bare_dry_run(folder, &[], notes), "");
+            tested(data, Request::Purge { project, dry_run })
+        };
+        // The folder is gone, or nobody can say so.
+        fs::remove_dir(project).unwrap();
+        let [_, mut data] = fixture.collect();
+        let plan = purge(&data, Some(ALL), "");
+        let both = [
+            Acknowledgement::ProjectPurge,
+            Acknowledgement::MemoryUnchecked,
+        ];
+        assert_eq!(plan.acknowledgements, both);
+        assert!(plan.warnings[1].ends_with("MEMORY.md"));
+        data.without_sessions[0].folder_missing = None;
+        blocked_by(&purge(&data, Some(ALL), ""), item, "its drive is not ready");
+        assert_eq!(purge(&data, None, "").operations.len(), 1);
+        fs::create_dir(project).unwrap();
+
+        // Two spellings of the path.
+        let shown = |name: &str| fixture.path(name).display().to_string();
+        fixture.settings(&[item, &item.replace('\\', "/")]);
+        let [_, data] = fixture.collect();
+        assert_eq!(data.without_sessions.len(), 1);
+        blocked_by(&purge(&data, None, ""), item, "under two spellings");
+
+        // A similar name, only in the settings.
+        fixture.settings(&[item, &shown("my_app")]);
+        let [_, data] = fixture.collect();
+        blocked_by(&purge(&data, Some(ALL), ""), item, "my_app shares");
+        assert_eq!(purge(&data, None, "").operations.len(), 1);
+
+        // And with a session in the same data folder, which only the note names.
+        let row = serde_json::json!({"type": "user", "sessionId": C, "cwd": shown("my_app")});
+        let transcript = fixture.bare_folder().join(format!("{C}.jsonl"));
+        write(&transcript, &format!("{row}\n"));
+        let [_, data] = fixture.collect();
+        let note = format!(
+            "Sessions stay for a folder with a similar name: {}\n",
+            shown("my_app")
+        );
+        assert_eq!(purge(&data, None, &note).operations.len(), 1);
+        blocked_by(&purge(&data, None, ""), item, "disagree on which projects");
+        blocked_by(
+            &purge(&data, Some(ALL), &note),
+            item,
+            "another project shares",
+        );
+        fs::remove_file(transcript).unwrap();
+
+        // A project with sessions below it, even if no memory goes.
+        fixture.claude("my app/sub", C);
+        let [_, data] = fixture.collect();
+        blocked_by(
+            &purge(&data, None, ""),
+            item,
+            "is below this folder and has sessions",
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn long_and_remote_projects_without_sessions() {
+        let fixture = Fixture::new();
+        let long = format!(r"D:\{}", "a".repeat(200));
+        fixture.settings(&[&long, r"\\server\share\x", "relative", "/x", "d:/maskl-x"]);
+        let [_, data] = fixture.collect();
+        let paths = data
+            .without_sessions
+            .iter()
+            .map(|p| p.path.as_deref().unwrap());
+        let paths: Vec<_> = paths.map(|path| path.to_str().unwrap()).collect();
+        assert_eq!(paths, [long.as_str(), r"D:\maskl-x"]);
+        let text = fixture.bare_dry_run(None, &[], "");
+        let shown = fixture.path("my app").display().to_string();
+        let project = Path::new(&long);
+        let dry_run = DryRun::parse(&text.replace(&shown, &long), "");
+        let plan = tested(&data, Request::Purge { project, dry_run });
+        blocked_by(&plan, &long, "too long for MASKL to find its data folder");
     }
 
     #[test]

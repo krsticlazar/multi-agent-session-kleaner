@@ -6,13 +6,14 @@ use crate::{
         Inventory, Kept, Memory, Project, Provider, Root, RootKind, Session, SubagentLink,
         ready_root,
     },
+    plan::purge_path,
     proc::{self, LiveRecord, Processes, Running},
     store::{self, Env, Memo},
 };
 use std::{
     collections::BTreeMap,
     fs, io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
 };
 
 pub struct ProviderData {
@@ -36,6 +37,8 @@ pub struct ProviderData {
     pub blocked: Vec<String>,
     /// See `claude::entries`. Not in `notes`, because a deletion does not need them.
     pub entries: Result<Vec<String>, &'static str>,
+    /// The projects of `entries` that are not in `projects`, so these have no sessions.
+    pub without_sessions: Vec<Project>,
 }
 
 /// The content of session files that do not change between two inventories. Reading them, above all
@@ -144,11 +147,13 @@ impl Found {
                 .push("the list of running programs cannot be read");
         }
         let target = |root: &Root| fs::canonicalize(root.ready()?).ok();
+        let projects = group(inventory.sessions);
         ProviderData {
             provider,
+            without_sessions: without_sessions(entries.as_deref().unwrap_or_default(), &projects),
             targets: roots.iter().map(target).collect(),
             roots,
-            projects: group(inventory.sessions),
+            projects,
             links: inventory.links,
             side_chats,
             codex_state: state,
@@ -171,15 +176,7 @@ fn group(sessions: Vec<Session>) -> Vec<Project> {
         projects
             .entry((key.is_none(), key))
             .or_insert_with(|| Project {
-                // A missing path only proves the folder is gone if its root is available.
-                folder_missing: match path.as_deref() {
-                    None => Some(false),
-                    Some(path) => (store::on_local_drive(path)
-                        && path.ancestors().last().is_some_and(Path::is_dir))
-                    .then(|| {
-                        fs::metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-                    }),
-                },
+                folder_missing: path.as_deref().map_or(Some(false), folder_missing),
                 path,
                 sessions: Vec::new(),
             })
@@ -187,6 +184,36 @@ fn group(sessions: Vec<Session>) -> Vec<Project> {
             .push(session);
     }
     projects.into_values().collect()
+}
+
+/// A missing path only proves that the folder is gone if its root is available.
+fn folder_missing(path: &Path) -> Option<bool> {
+    (store::on_local_drive(path) && path.ancestors().last().is_some_and(Path::is_dir))
+        .then(|| fs::metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
+}
+
+/// One project for all spellings of an entry. Only paths with a drive letter.
+fn without_sessions(entries: &[String], projects: &[Project]) -> Vec<Project> {
+    let known = |id: &str| {
+        projects
+            .iter()
+            .any(|p| p.path.as_deref().map(key).as_deref() == Some(id))
+    };
+    let mut found = BTreeMap::new();
+    for entry in entries {
+        let path = purge_path(Path::new(entry));
+        let drive = matches!(path.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)));
+        let id = key(&path);
+        if path.is_absolute() && drive && !known(&id) {
+            found.entry(id).or_insert_with(|| Project {
+                folder_missing: folder_missing(&path),
+                path: Some(path),
+                sessions: Vec::new(),
+            });
+        }
+    }
+    found.into_values().collect()
 }
 
 /// The same for every spelling of one path.

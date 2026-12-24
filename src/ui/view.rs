@@ -8,8 +8,9 @@ use std::{
 };
 
 use crate::{
+    claude::folder_name,
     inventory::{ProviderData, key},
-    model::{Kept, Project, Provider, RootKind, RunState, Session},
+    model::{Kept, Memory, Project, Provider, RootKind, RunState, Session},
     plan::{Graph, Role},
 };
 
@@ -145,6 +146,21 @@ impl Loaded {
         self.node(id).is_some_and(|n| !self.nodes[n].subagent)
     }
 
+    /// The memory in the data folder of a project without sessions.
+    fn memory(&self, project: &Project) -> Option<&Memory> {
+        let name = folder_name(project.path.as_deref()?);
+        let of = |memory: &&Memory| {
+            let folder = memory.path.parent().and_then(Path::file_name);
+            folder.is_some_and(|folder| folder.eq_ignore_ascii_case(&name))
+        };
+        self.data.memories.iter().find(of)
+    }
+
+    pub fn memory_size(&self, project: &Project) -> u64 {
+        let files = self.memory(project).map(|memory| memory.files.iter());
+        files.into_iter().flatten().map(|file| file.size).sum()
+    }
+
     pub fn home(&self) -> Option<&crate::model::Root> {
         let kind = match self.data.provider {
             Provider::Claude => RootKind::ClaudeHome,
@@ -208,10 +224,12 @@ pub enum Status {
     Blocked,
     /// About the session's project.
     FolderMissing,
+    /// Lists `ProviderData::without_sessions` instead of sessions.
+    NoSessions,
 }
 
 impl Status {
-    pub const CHOICES: [(Status, &str); 7] = [
+    pub const CHOICES: [(Status, &str); 8] = [
         (Status::All, "Any status"),
         (Status::Open, "Open"),
         (Status::Closed, "Closed"),
@@ -219,6 +237,7 @@ impl Status {
         (Status::Archived, "Archived"),
         (Status::Blocked, "Blocked"),
         (Status::FolderMissing, "Folder is missing"),
+        (Status::NoSessions, "No sessions left"),
     ];
 
     fn matches(self, session: &Session, project: &Project) -> bool {
@@ -230,6 +249,7 @@ impl Status {
             Status::Archived => session.archived,
             Status::Blocked => !session.blocked.is_empty(),
             Status::FolderMissing => project.folder_missing == Some(true),
+            Status::NoSessions => false,
         }
     }
 }
@@ -323,6 +343,8 @@ pub enum Row {
         open: bool,
         has_children: bool,
     },
+    /// By its place in `ProviderData::without_sessions`.
+    NoSessions(usize),
 }
 
 /// What the user did on one provider's tab. It never mixes with the other provider.
@@ -351,6 +373,28 @@ impl Tab {
         self.rows.clear();
         self.matching.clear();
         let text = self.filter.text.trim().to_lowercase();
+        if self.filter.status == Status::NoSessions {
+            let projects = &loaded.data.without_sessions;
+            let mut found: Vec<usize> = (0..projects.len()).collect();
+            found.retain(|&p| {
+                let path = projects[p]
+                    .path
+                    .as_deref()
+                    .map(path_text)
+                    .unwrap_or_default();
+                let chosen = self.filter.project.as_ref();
+                chosen.is_none_or(|(key, _)| *key == project_key(&projects[p]))
+                    && path.to_lowercase().contains(&text)
+                    && loaded.memory_size(&projects[p]) >= self.filter.min_size
+                    // Its age is not known.
+                    && self.filter.min_age == 0
+            });
+            let size = |p: usize| loaded.memory_size(&projects[p]);
+            self.sort.apply(&mut found, size, |_| None);
+            self.rows.extend(found.into_iter().map(Row::NoSessions));
+            self.hidden = self.selected.len();
+            return;
+        }
         // With a search or a filter, every match is shown without expanding anything.
         let forced = !text.is_empty()
             || self.filter.status != Status::All
@@ -673,25 +717,19 @@ pub fn kept_text(kept: &Kept) -> String {
 pub fn details(loaded: &Loaded, chosen: &Chosen) -> Option<Details> {
     match chosen {
         Chosen::Project(key) => {
-            let at = loaded
-                .data
-                .projects
-                .iter()
-                .position(|p| project_key(p) == *key)?;
-            Some(project_details(loaded, at))
+            let data = &loaded.data;
+            let mut projects = data.projects.iter().chain(&data.without_sessions);
+            let project = projects.find(|p| project_key(p) == *key)?;
+            Some(project_details(loaded, project))
         }
         Chosen::Session(id) => Some(session_details(loaded, loaded.node(id)?)),
     }
 }
 
-fn project_details(loaded: &Loaded, at: usize) -> Details {
-    let project = &loaded.data.projects[at];
+fn project_details(loaded: &Loaded, project: &Project) -> Details {
     let sessions: Vec<&Session> = project.sessions.iter().collect();
-    let subagents = loaded
-        .nodes
-        .iter()
-        .filter(|n| n.project == at && n.subagent);
-    let subagents = subagents.count();
+    let own = |n: &&Node| std::ptr::eq(&loaded.data.projects[n.project], project) && n.subagent;
+    let subagents = loaded.nodes.iter().filter(own).count();
     let mut details = Details {
         title: project_name(project),
         ..Details::default()
@@ -726,7 +764,11 @@ fn project_details(loaded: &Loaded, at: usize) -> Details {
         .data
         .memories
         .iter()
-        .filter(|m| m.path.parent().is_some_and(|p| beside.contains(p)))
+        .filter(|m| {
+            m.path.parent().is_some_and(|p| beside.contains(p))
+                || sessions.is_empty()
+                    && loaded.memory(project).is_some_and(|own| own.path == m.path)
+        })
         .map(|m| {
             let size = m.files.iter().map(|f| f.size).sum();
             format!(

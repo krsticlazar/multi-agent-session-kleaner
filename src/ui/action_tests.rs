@@ -16,7 +16,7 @@ use egui_kittest::{
 
 use super::{tests::harness, *};
 use crate::{
-    execute::tests::{Lab, claude, purge_lab},
+    execute::tests::{Lab, bare_lab, claude, purge_lab},
     plan::{
         Version,
         tests::{A, B, C, ids, write},
@@ -515,6 +515,44 @@ fn a_large_purge_needs_two_acknowledgements_and_unknown_is_no_success() {
     assert!(shows(&harness, "Result unknown: "));
     assert!(shows(&harness, "the result cannot be checked"));
     assert!(shows(&harness, "Left: the prompts and the settings entry"));
+}
+
+#[test]
+fn a_project_without_sessions_is_purged_from_its_details() {
+    let lab = bare_lab();
+    // Gone, so its memory needs its own box.
+    fs::remove_dir(lab.fixture.path("my app")).unwrap();
+    let (mut harness, go) = window(&lab);
+    drop(go);
+    let app = harness.state_mut();
+    app.tabs[1].filter.status = crate::ui::view::Status::NoSessions;
+    app.tabs[1].arrange(app.loaded[1].as_ref().unwrap());
+    harness.run_steps(2);
+    harness.get_by_label_contains("Details of my app").click();
+    harness.run_steps(3);
+    click_confirm(&mut harness, "Purge project data and memory");
+    wait_for(&mut harness, "Program");
+    assert!(shows(&harness, "no sessions left"));
+    assert!(!shows(&harness, "0 sessions") && !shows(&harness, "Will be deleted"));
+    assert!(shows(&harness, "Purge deletes these memory files: "));
+    let purge = "Purge Claude Code data of my app";
+    click(
+        &mut harness,
+        "I accept that a purge removes more than sessions, as listed above.",
+    );
+    click_confirm(&mut harness, purge);
+    assert!(shows(&harness, "Cancel"), "the memory was not accepted");
+    click(
+        &mut harness,
+        "I accept that a Git worktree elsewhere may still use the deleted memory.",
+    );
+    click_confirm(&mut harness, purge);
+    wait_for(&mut harness, "Everything was done");
+    click(&mut harness, "Back to sessions");
+    assert!(shows(
+        &harness,
+        "No project without sessions matches the filters"
+    ));
 }
 
 #[test]

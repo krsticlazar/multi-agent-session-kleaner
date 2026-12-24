@@ -156,6 +156,7 @@ fn sorting_changes_only_the_order() {
         let rows = tab.rows.iter().map(|row| match row {
             Row::Project { project, .. } => ["a", "b", "c"][*project],
             Row::Session { node, .. } => loaded.session(*node).id.as_str(),
+            Row::NoSessions(_) => unreachable!(),
         });
         rows.collect::<Vec<_>>().join(" ")
     };
@@ -431,6 +432,70 @@ fn the_totals_are_not_cut_off_at_the_narrowest_width() {
             if text.galley.text().ends_with("sizes are estimates") && !text.galley.elided)
     });
     assert!(shown);
+}
+
+#[test]
+fn projects_without_sessions_are_listed_apart_and_cannot_be_selected() {
+    let fixture = fixture();
+    let shown = |name: &str| fixture.path(name).display().to_string();
+    fixture.settings(&[&shown("my app"), &shown("old app"), &shown("tiny")]);
+    let folder = crate::claude::folder_name(&fixture.path("old app"));
+    write(
+        &fixture.home(&format!("projects/{folder}/memory/MEMORY.md")),
+        &"x".repeat(2048),
+    );
+    let mut harness = harness(app(fixture.collect()), 680.0);
+    harness.state_mut().current = 1;
+    harness.run();
+    assert!(harness.query_by_label_contains("old app").is_none());
+    harness.get_by_label_contains("2 projects without sessions");
+    harness.state_mut().tabs[1].selected = set(&[B]);
+    harness.state_mut().tabs[1].filter.status = view::Status::NoSessions;
+    harness.state_mut().tabs[1].sort = view::Sort::Largest;
+    let app = harness.state_mut();
+    app.tabs[1].arrange(app.loaded[1].as_ref().unwrap());
+    let rows = [0, 1].map(view::Row::NoSessions);
+    assert_eq!(app.tabs[1].rows, rows);
+    assert!(app.tabs[1].matching.is_empty() && app.tabs[1].hidden == 1);
+    harness.run();
+    harness.get_by_label_contains("MASKL found no sessions that ran in these folders.");
+    harness.get_by_label_contains("1 selected hidden by the filter");
+    // Both rows fit into the smallest window.
+    harness.set_size(egui::vec2(680.0, 400.0));
+    harness.run();
+    let bottom = harness
+        .get_by_label_contains("Details of tiny")
+        .rect()
+        .bottom();
+    let bar = harness.get_by_label("Delete selected").rect().top();
+    assert!(bottom <= bar, "{bottom} {bar}");
+    harness.set_size(egui::vec2(680.0, 680.0));
+    harness.run();
+    // There is nothing to tick, and only one action.
+    let boxes = harness.query_all_by_role(egui::accesskit::Role::CheckBox);
+    assert_eq!(boxes.count(), 0);
+    harness.get_by_label_contains("Details of old app").click();
+    harness.run();
+    assert!(harness.query_by_label("Delete all sessions").is_none());
+    let purge = "Purge project data and memory";
+    let right = harness
+        .get_all_by_label(purge)
+        .last()
+        .unwrap()
+        .rect()
+        .right();
+    assert!(right <= 680.0);
+    let loaded = harness.state().loaded[1].as_ref().unwrap();
+    let project = view::project_key(&loaded.data.without_sessions[0]);
+    let details = view::details(loaded, &Chosen::Project(project)).unwrap();
+    assert!(format!("{:?}", details.sections).contains("Project memory"));
+
+    // The reason, if they are unknown.
+    write(&fixture.home(".claude.json"), "{");
+    let app = harness.state_mut();
+    show(app, fixture.collect());
+    harness.run();
+    harness.get_by_label("Projects without sessions cannot be listed");
 }
 
 #[test]

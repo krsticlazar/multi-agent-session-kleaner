@@ -156,6 +156,22 @@ pub fn execute(plan: ConfirmedPlan, access: &Access) -> Vec<ItemResult> {
             result.after = own.map(Session::size).reduce(|a, b| a + b);
         }
         let mut sessions = operation.sessions.iter();
+        // A project without sessions is known only from its settings entry.
+        if operation.sessions.is_empty()
+            && let Ok(entries) = &data.entries
+        {
+            let project = key(Path::new(&result.item));
+            let there = entries.iter().any(|entry| key(Path::new(entry)) == project);
+            if result.status == Status::Skipped && certain && !there {
+                result.status = Status::Unknown;
+                let reason = "its settings entry is gone, although MASKL did not run a purge";
+                add_reason(&mut result.reason, reason);
+            } else if result.status == Status::Deleted && there {
+                result.status = Status::Partial;
+                let reason = "its settings entry is there again after the purge";
+                add_reason(&mut result.reason, reason);
+            }
+        }
         if result.status == Status::Skipped
             && certain
             && let Some(gone) = sessions.find(|session| !listed.contains(session.id.as_str()))
@@ -205,10 +221,18 @@ fn add_reason(reason: &mut String, more: &str) {
 /// `claude purge PROJECT --dry-run`, for the preview and again right before the purge.
 pub fn dry_run(
     program: &Program,
+    data: &ProviderData,
     project: &Path,
     folder: &Path,
     timeout: Duration,
 ) -> Result<DryRun, String> {
+    let mut paths = data.projects.iter().filter_map(|p| p.path.as_deref());
+    // It can create the settings or copy damaged ones, and without them there is no such project.
+    if !paths.any(|path| key(path) == key(project))
+        && let Err(reason) = data.entries
+    {
+        return Err(format!("no dry run was made: {reason}"));
+    }
     parse_dry_run(&run_dry_run(program, project, folder, timeout)?)
 }
 
@@ -561,10 +585,10 @@ impl Executor<'_> {
             Err(reason) => return skipped(reason),
         };
         // Reads the session files now, so that little time passes between the dry run and the purge.
-        self.collect();
+        let data = self.collect();
         let request = Request::Purge {
             project,
-            dry_run: dry_run(&program, project, access.folder, access.timeout),
+            dry_run: dry_run(&program, &data, project, access.folder, access.timeout),
         };
         let before = match self.plan_again(&program, &request) {
             // Everything, also the notes of the dry run and the files of the memory.
@@ -591,6 +615,12 @@ impl Executor<'_> {
             && let Err(reason) = readable(home)
         {
             return unchecked_result(reason);
+        }
+        // Nor may a dry run make the settings again, which would then have no entry.
+        if operation.sessions.is_empty()
+            && let Err(reason) = claude::entries(&before.roots)
+        {
+            return unchecked_result(reason.into());
         }
         let left = remaining(operation);
         let total = operation.files.len() + operation.folders.len();
@@ -895,7 +925,8 @@ fn judge(
     left: Vec<String>,
     lost: Vec<String>,
 ) -> Done {
-    let complete = gone == total && left.is_empty();
+    // Without files, only the program says that something failed.
+    let complete = gone == total && left.is_empty() && (total > 0 || failure.is_none());
     let unknown = matches!(failure, Some((Status::Unknown, _)));
     let status = if unknown {
         Status::Unknown
@@ -1379,7 +1410,8 @@ fn main() {
         fn dry_run(&self) -> Result<DryRun, String> {
             let project = self.fixture.path("my app");
             let folder = self.fixture.path("bin");
-            dry_run(&self.program(), &project, &folder, self.timeout)
+            let [_, data] = self.fixture.collect();
+            dry_run(&self.program(), &data, &project, &folder, self.timeout)
         }
 
         fn purge(&self, dry_run: Result<DryRun, String>) -> Plan {
@@ -2135,6 +2167,107 @@ fn main() {
         let results = lab.delete(&[A, B]);
         assert_eq!(statuses(&results), [Partial, Deleted], "{results:?}");
         assert_reason(&results[0], "listed again");
+    }
+
+    /// `bare_project` with a program that purges its memory, prompts and entry.
+    pub fn bare_lab() -> Lab {
+        let lab = Lab::new();
+        lab.fixture.bare_project();
+        let all = "project transcripts (.jsonl) and memory/";
+        let text = lab.fixture.bare_dry_run(Some(all), &[], "");
+        write(&lab.fixture.path("bin/plan"), &text);
+        let show = format!("show|{}", lab.fixture.path("bin/plan").display());
+        lab.script("--dry-run", &[show]);
+        write(&lab.fixture.path("bin/settings"), r#"{"projects": {}}"#);
+        lab.script(
+            "--yes",
+            &[
+                format!("remove folder|{}", lab.fixture.bare_folder().display()),
+                new_settings(&lab),
+            ],
+        );
+        nothing_after(&lab);
+        lab
+    }
+
+    fn new_settings(lab: &Lab) -> String {
+        let (new, old) = (
+            lab.fixture.path("bin/settings"),
+            lab.fixture.home(".claude.json"),
+        );
+        format!("copy|{}|{}", new.display(), old.display())
+    }
+
+    #[test]
+    fn a_project_without_sessions_is_purged_and_checked() {
+        let edit = |lab: &Lab, change: &dyn Fn(String) -> String| {
+            let script = lab.fixture.path("bin/--yes.txt");
+            fs::write(&script, change(fs::read_to_string(&script).unwrap())).unwrap();
+        };
+        let lab = bare_lab();
+        let results = lab.execute(&lab.purge(lab.dry_run()));
+        assert_eq!(statuses(&results), [Deleted], "{results:?}");
+        assert!(!lab.fixture.bare_folder().exists());
+
+        // The program says that all went well, but the entry is still there.
+        let lab = bare_lab();
+        edit(&lab, &|text| text.replace(&(new_settings(&lab) + "\n"), ""));
+        let results = lab.execute(&lab.purge(lab.dry_run()));
+        assert_eq!(statuses(&results), [Partial], "{results:?}");
+        assert_reason(&results[0], "claude purge");
+
+        // Or the settings are gone or damaged, and no dry run may make new ones.
+        for settings in ["", "{"] {
+            let lab = bare_lab();
+            write(&lab.fixture.path("bin/settings"), settings);
+            let results = lab.execute(&lab.purge(lab.dry_run()));
+            assert_eq!(statuses(&results), [Unknown], "{results:?}");
+            assert!(lab.log().last().unwrap().ends_with("--yes"));
+        }
+
+        // Nothing changed, with memory and without any file.
+        for memory in [true, false] {
+            let lab = bare_lab();
+            if !memory {
+                fs::remove_dir_all(lab.fixture.bare_folder()).unwrap();
+                let text = lab.fixture.bare_dry_run(None, &[], "");
+                fs::write(lab.fixture.path("bin/plan"), text).unwrap();
+            }
+            lab.script("--yes", &["fail".into()]);
+            let results = lab.execute(&lab.purge(lab.dry_run()));
+            assert_eq!(statuses(&results), [Failed], "{results:?}");
+        }
+    }
+
+    #[test]
+    fn a_project_without_sessions_needs_readable_settings() {
+        let lab = bare_lab();
+        let plan = lab.purge(lab.dry_run());
+        let settings = lab.fixture.home(".claude.json");
+        let saved = fs::read(&settings).unwrap();
+        let started = lab.log().len();
+        for (file, text) in [(".claude.json", "{"), (".config.json", "{}")] {
+            write(&lab.fixture.home(file), text);
+            assert!(
+                lab.dry_run()
+                    .unwrap_err()
+                    .starts_with("no dry run was made")
+            );
+            let results = lab.execute(&plan);
+            assert_eq!(statuses(&results), [Skipped], "{results:?}");
+            fs::write(&settings, &saved).unwrap();
+        }
+        fs::remove_file(lab.fixture.home(".config.json")).unwrap();
+        // Another program removed the entry.
+        fs::write(&settings, r#"{"projects": {}}"#).unwrap();
+        let results = lab.execute(&plan);
+        assert_eq!(statuses(&results), [Unknown], "{results:?}");
+        assert!(
+            !lab.log()[started..]
+                .iter()
+                .any(|line| line.ends_with("--yes"))
+        );
+        assert!(lab.fixture.bare_folder().join("memory/MEMORY.md").exists());
     }
 
     /// `claude_project` with a program that purges it.

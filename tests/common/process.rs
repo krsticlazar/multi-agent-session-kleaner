@@ -350,6 +350,10 @@ fn prepare(
     terminal: bool,
 ) -> io::Result<(Command, Option<PathBuf>)> {
     for (key, value) in extra {
+        // Unset, so that Claude Code uses its default home in the sandbox's profile.
+        if (*key, *value) == ("CLAUDE_CONFIG_DIR", "") {
+            continue;
+        }
         // Only another spelling of the same folder.
         let claude = sandbox.root().join("claude");
         if *key == "CLAUDE_CONFIG_DIR"
@@ -438,6 +442,9 @@ fn prepare(
         .env("HTTPS_PROXY", "http://127.0.0.1:1")
         .env("NO_PROXY", "127.0.0.1,localhost");
     command.envs(extra.iter().copied());
+    if extra.contains(&("CLAUDE_CONFIG_DIR", "")) {
+        command.env_remove("CLAUDE_CONFIG_DIR");
+    }
     if own {
         let request = sandbox.root().join(executor::REQUEST_FILE);
         command.env(executor::REQUEST, request);

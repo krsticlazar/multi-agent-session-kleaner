@@ -43,7 +43,7 @@ pub(super) fn slashes(text: &str) -> String {
 }
 
 /// Every drive path in `text` that is not `root` or below it.
-fn outside(text: &str, root: &Path) -> Vec<String> {
+pub(super) fn outside(text: &str, root: &Path) -> Vec<String> {
     let text = slashes(text).to_lowercase();
     let root = slashes(root.to_str().unwrap()).to_lowercase();
     text.match_indices(":/")
@@ -206,14 +206,14 @@ fn members_splits_only_the_top_level() {
     assert!(members("{}").is_empty());
 }
 
-struct Project {
+pub(super) struct Project {
     folder: PathBuf,
     marker: String,
-    session: Session,
+    pub(super) session: Session,
 }
 
 impl Project {
-    fn path(&self) -> &str {
+    pub(super) fn path(&self) -> &str {
         self.folder.to_str().unwrap()
     }
 
@@ -223,14 +223,14 @@ impl Project {
     }
 }
 
-struct Case {
+pub(super) struct Case {
     // Fields drop in order: the server stops before its sandbox goes.
-    mock: Mock,
-    projects: [Project; 3],
-    sandbox: Sandbox,
+    pub(super) mock: Mock,
+    pub(super) projects: [Project; 3],
+    pub(super) sandbox: Sandbox,
 }
 
-fn git(sandbox: &Sandbox, folder: &Path, args: &[&str]) {
+pub(super) fn git(sandbox: &Sandbox, folder: &Path, args: &[&str]) {
     println!("\ncommand: git {args:?}\nin: {}", folder.display());
     let timeout = Duration::from_secs(30);
     let output = process::run_in(sandbox, folder, "git", args, timeout, &[]).unwrap();
@@ -240,7 +240,7 @@ fn git(sandbox: &Sandbox, folder: &Path, args: &[&str]) {
 
 /// Creates one session with tool calls in each of three sandbox projects, then adds the fixtures.
 /// With `worktree`, the second project is a git worktree of the first.
-fn setup(names: [&str; 3], worktree: bool) -> Case {
+pub(super) fn setup(names: [&str; 3], worktree: bool) -> Case {
     crate::version("claude");
     let sandbox = Sandbox::new().unwrap();
     let root = sandbox.root();
@@ -365,7 +365,7 @@ fn remove_folder(sandbox: &Sandbox, folder: &Path) {
 }
 
 /// An open session can hold or remove a file while we read.
-fn settled(root: &Path) -> Snapshot {
+pub(super) fn settled(root: &Path) -> Snapshot {
     let start = Instant::now();
     loop {
         match snapshot(root) {
