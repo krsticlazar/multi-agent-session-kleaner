@@ -878,6 +878,10 @@ fn session_operation(
     })
 }
 
+/// Places that Claude Code's documentation names for session data; no test showed what stays there.
+const CLAUDE_OTHER_PLACES: &str = "usage reports and their data (usage-data), remote control logs \
+     (child-logs) and feedback archives (feedback-bundles) can stay";
+
 fn claude_leftovers(data: &ProviderData, id: &str) -> Vec<String> {
     let home = ready_root(&data.roots, RootKind::ClaudeHome).unwrap_or(Path::new(""));
     let mut leftovers = vec![
@@ -888,6 +892,7 @@ fn claude_leftovers(data: &ProviderData, id: &str) -> Vec<String> {
         format!("the session ID {id} can stay in .claude.json, debug/latest and plugins/store"),
         "pasted text, plans, shell snapshots and numbered scratch folders are shared and stay"
             .into(),
+        CLAUDE_OTHER_PLACES.into(),
         "the Claude desktop app can still list the session, but cannot open it".into(),
         "project files that the session changed stay as they are".into(),
     ];
@@ -1271,6 +1276,9 @@ fn purge(
             .into(),
         "the Claude desktop app can still list the sessions, but cannot open them".into(),
         "the project's own files stay as they are".into(),
+        "pasted text, plans and shell snapshots can stay".into(),
+        CLAUDE_OTHER_PLACES.into(),
+        "files saved from a connector (connector-downloads) can stay".into(),
     ]);
     if ready_root(&data.roots, RootKind::ClaudeTemp).is_none() {
         leftovers.push("files in Claude Code's temp folder stay".into());
@@ -1968,6 +1976,12 @@ pub mod tests {
             assert!(operation.kept.iter().any(|k| k.path == path), "{kept}");
         }
         assert!(operation.leftovers[0].contains("history.jsonl"));
+        for stays in ["plans", "usage-data", "child-logs", "feedback-bundles"] {
+            assert!(
+                operation.leftovers.iter().any(|l| l.contains(stays)),
+                "{stays}"
+            );
+        }
 
         // The whole project: the same rule for each session, and the memory stays.
         let project = fixture.path("my app");
@@ -2095,8 +2109,16 @@ pub mod tests {
         assert!(operation.memory.contains("is DELETED") && operation.memory.contains("worktrees"));
         let files: u64 = operation.files.iter().map(|f| f.file.size).sum();
         assert_eq!(plan.reclaimed(), files);
-        // The dry run does not mention these two.
-        for stays in ["x.output", "session-env"] {
+        // The dry run does not mention these.
+        for stays in [
+            "x.output",
+            "session-env",
+            "pasted text, plans and shell snapshots can stay",
+            "usage-data",
+            "child-logs",
+            "feedback-bundles",
+            "connector-downloads",
+        ] {
             assert!(
                 operation.leftovers.iter().any(|l| l.contains(stays)),
                 "{stays}"

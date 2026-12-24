@@ -121,13 +121,17 @@ Deleting sessions keeps project memory. Only "Purge project data and memory" can
 - The session ID can stay in `.claude.json`, `debug\latest` and `plugins\store`.
 - Pasted text, plans, shell snapshots and numbered scratch folders. MASKL cannot tell which session made them.
 - Files with the session's ID in `uploads`, `image-cache` and `dev-mods`, and transcripts that Claude Code set aside, because no test proved whose they are.
+- A `session-env\SESSION-ID` folder that is not empty.
+- Usage reports and their data in `usage-data`, remote control logs in `child-logs` and feedback archives in `feedback-bundles` can stay. No test checked these places.
 
 ### What stays after a purge
 
 - The session's folder in `%TEMP%\claude`, with its scratch files and pasted images.
 - `session-env\SESSION-ID`.
 - The session IDs in `plugins\store`.
-- Shell snapshots and pasted text.
+- Shell snapshots, pasted text and plans can stay.
+- Usage reports and their data in `usage-data`, remote control logs in `child-logs` and feedback archives in `feedback-bundles` can stay. No test checked these places.
+- Files saved from a connector, in `connector-downloads`, can stay.
 - Files with the session's ID in `uploads`, `image-cache` and `dev-mods`.
 - Old copies of `.claude.json` in `backups`, which can name the project.
 - Two empty files per session, which Claude Code adds to `state\deleted-transcripts`.
