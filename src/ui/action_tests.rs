@@ -158,6 +158,13 @@ fn only_the_confirmed_plan_runs_and_enter_does_not_confirm() {
     assert!(lab.fixture.rollout(B).exists());
 
     click(&mut harness, "Back to sessions");
+    // The old list has the same count, so only the end of the rescan shows that it is new.
+    let start = Instant::now();
+    while harness.state().scanning() {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(5));
+        harness.step();
+    }
     wait_for(&mut harness, "Codex: 1 session");
     assert!(harness.state().selection().is_empty());
 }
