@@ -1440,6 +1440,61 @@ fn codex_delete_of_compressed_session() {
     lab.finish();
 }
 
+/// A and B have the same attached image. Each delete takes only its own session's copy, and the
+/// user's image file stays.
+#[test]
+#[ignore]
+fn codex_executor_deletes_sessions_with_an_image() {
+    let mut lab = Lab::new(|_| String::new(), |_| None);
+    let image = lab.sandbox.root().join("project/one/image.png");
+    fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icon.png"),
+        &image,
+    )
+    .unwrap();
+    let args = ["--image", image.to_str().unwrap(), "--"];
+    lab.create("A", "one", &args);
+    lab.create("B", "one", &args);
+    lab.isolated();
+
+    const URL: &str = "data:image/png;base64,";
+    assert!(lab.sent(URL), "the image did not reach the model");
+    let state = lab.state();
+    let mut rollout = rollouts(&state.files, &lab.sessions[A].id).into_keys();
+    let text = lab.read(rollout.next().unwrap());
+    let start = text.find(URL).expect("the rollout has no image") + URL.len();
+    let data = text[start..].split('"').next().unwrap();
+    println!("image in the rollout: {} characters", data.len());
+    let part = &data[data.len() / 2..][..60];
+    // Copies of the image, as text or as the same file.
+    let own = Path::new("project/one/image.png");
+    let copies = |title: &str, state: &State, owners: &[usize]| {
+        let mut found = mentions(lab.sandbox.root(), &state.files, part);
+        let same = state
+            .files
+            .iter()
+            .filter(|(path, entry)| *path != own && **entry == state.files[own]);
+        found.extend(same.map(|(path, _)| (path.clone(), "same file")));
+        print_list(title, &found);
+        assert_eq!(found.len(), owners.len());
+        for &n in owners {
+            let id = &lab.sessions[n].id;
+            assert!(found.iter().any(|(path, _)| {
+                path.starts_with("codex/sessions") && path.to_string_lossy().contains(id.as_str())
+            }));
+        }
+    };
+    copies("copies of the image before the deletes", &state, &[A, B]);
+    lab.execute(&[A], &[A]);
+    let state = lab.state();
+    copies("copies of the image after the delete of A", &state, &[B]);
+    lab.assert_resumes(B);
+    assert!(lab.sent(part), "B lost its image");
+    lab.execute(&[B], &[B]);
+    copies("copies of the image after both deletes", &lab.state(), &[]);
+    lab.finish();
+}
+
 #[test]
 #[ignore]
 fn codex_interactive_session_delete() {

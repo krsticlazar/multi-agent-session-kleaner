@@ -1,10 +1,15 @@
 //! Repeats the single session delete with interactive sessions, typed into a pseudo console.
 
-use super::{Entry, Sandbox, Snapshot, claude_delete::*, diff, process, snapshot};
+use super::{Entry, Sandbox, Snapshot, claude_delete::*, diff, mock, process, snapshot};
 use std::{
     fs,
     hash::{BuildHasher, RandomState},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -534,4 +539,114 @@ fn delete_interactive_session(shell: bool) {
         [],
         "unknown leftovers after all resumes"
     );
+}
+
+/// An interactive Claude Code is killed while it waits for an answer. MASKL deletes its session.
+#[test]
+#[ignore]
+fn claude_executor_deletes_a_crashed_interactive_session() {
+    crate::version("claude");
+    let sandbox = Sandbox::new().unwrap();
+    let root = sandbox.root();
+    let folder = root.join("project").join("shared");
+    fs::create_dir(&folder).unwrap();
+    seed_config(&sandbox, [&folder, &folder]);
+    let marker = |label| format!("marker-{label}-{:016x}", RandomState::new().hash_one(root));
+    let (kept, crashed) = (marker("B"), marker("A"));
+    let prompt = main_prompt(&crashed);
+
+    let held = Arc::new(AtomicBool::new(false));
+    let (hold, held_prompt) = (Arc::clone(&held), prompt.clone());
+    let mock = mock::Mock::start_with(move |body| {
+        // Side requests, such as titles, carry no tools.
+        if body.contains(&held_prompt) && body.contains(r#""name":"Read""#) {
+            hold.store(true, Ordering::Relaxed);
+            let start = Instant::now();
+            while hold.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(60) {
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        None
+    })
+    .unwrap();
+    let url = mock.url();
+    let before = snapshot(root).unwrap();
+    interactive(&sandbox, &folder, &url, &[], &main_prompt(&kept), false);
+    let files = snapshot(root).unwrap();
+    let b = new_session("B", root, &before, &files);
+
+    let (mut typed, mut since) = (false, Instant::now());
+    let output = process::run_terminal(
+        &sandbox,
+        &folder,
+        "claude",
+        &[
+            "--debug",
+            "--setting-sources",
+            "user",
+            "--strict-mcp-config",
+            "--model",
+            "claude-sonnet-4-6",
+            "--permission-mode",
+            "acceptEdits",
+            "--tools",
+            TOOLS,
+        ],
+        Duration::from_secs(25),
+        &crate::claude_env(&url),
+        |screen| {
+            let keys = if !typed {
+                screen.contains("accepteditson").then_some(prompt.as_str())
+            } else {
+                // Enter can be lost.
+                let due = since.elapsed() >= Duration::from_secs(3);
+                (due && !held.load(Ordering::Relaxed)).then_some("\r")
+            }?;
+            (typed, since) = (true, Instant::now());
+            Some(keys.to_owned())
+        },
+    )
+    .unwrap();
+    let reached = held.swap(false, Ordering::Relaxed);
+    assert!(output.timed_out, "Claude Code ended by itself");
+    assert!(reached, "the prompt was not sent");
+    let killed = snapshot(root).unwrap();
+    print_diff("crash A", &files, &killed);
+    let a = new_session("A", root, &files, &killed);
+    print_end(&root.join(a.transcript()));
+    let after = execute_delete(&sandbox, &url, &a, [&b, &b]);
+    for needle in [&a.id, &crashed] {
+        print_list(
+            &format!("paths that mention {needle} after the delete"),
+            mentions(root, &after, needle),
+        );
+    }
+    let unknown = unknown_leftovers(root, &after, [&a.id, &crashed], false);
+    print_list("unknown leftovers", &unknown);
+    // The record of the killed process, which the next start of Claude Code removes.
+    let record = |path: &Path| {
+        path.parent() == Some(Path::new("claude/sessions"))
+            && path.extension().is_some_and(|ext| ext == "json")
+    };
+    assert!(
+        unknown
+            .iter()
+            .all(|(path, place)| record(path) && *place == "content")
+    );
+
+    interactive(
+        &sandbox,
+        &folder,
+        &url,
+        &["--resume", &b.id],
+        "Continue.",
+        false,
+    );
+    let files = snapshot(root).unwrap();
+    print_diff("resume B", &after, &files);
+    assert_eq!(
+        unknown_leftovers(root, &files, [&a.id, &crashed], false),
+        []
+    );
+    crate::assert_isolated(&sandbox, &files, &[&a.id]);
 }

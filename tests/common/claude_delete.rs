@@ -462,6 +462,22 @@ pub(super) fn claude(
     before: &[&str],
     prompt: &str,
 ) -> process::RunOutput {
+    let timeout = Duration::from_secs(90);
+    let output = claude_watched(sandbox, folder, url, before, prompt, timeout, |_| {});
+    assert!(!output.timed_out);
+    output
+}
+
+/// `claude`, calling `watch` once it runs. It is killed `timeout` after `watch` returns.
+fn claude_watched(
+    sandbox: &Sandbox,
+    folder: &Path,
+    url: &str,
+    before: &[&str],
+    prompt: &str,
+    timeout: Duration,
+    watch: impl FnOnce(u32),
+) -> process::RunOutput {
     let mut args = before.to_vec();
     args.extend([
         "--debug",
@@ -483,15 +499,8 @@ pub(super) fn claude(
     let mut env = crate::claude_env(url);
     // Print mode keeps no file history without this.
     env.push(("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "1"));
-    let output = process::run_in(
-        sandbox,
-        folder,
-        "claude",
-        &args,
-        Duration::from_secs(90),
-        &env,
-    )
-    .unwrap();
+    let output =
+        process::run_watched(sandbox, folder, "claude", &args, timeout, &env, watch).unwrap();
     println!(
         "exit: {} (timeout: {})\nstdout:\n{}\nstderr:\n{}",
         output.status,
@@ -499,7 +508,6 @@ pub(super) fn claude(
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(!output.timed_out);
     output
 }
 
@@ -1119,4 +1127,290 @@ fn counts_as_claude(pid: u32) -> bool {
     };
     Processes::read().set_claude_states(&[record], &mut inventory);
     inventory.sessions[0].state == RunState::Alive
+}
+
+/// Deletes `gone` through the executor and proves that only its own files are removed.
+pub(super) fn execute_delete(
+    sandbox: &Sandbox,
+    url: &str,
+    gone: &Session,
+    others: [&Session; 2],
+) -> Snapshot {
+    let before = snapshot(sandbox.root()).unwrap();
+    let owned = owned_paths(gone, others, &before);
+    let env = crate::claude_env(url);
+    let answer = executor::run(
+        sandbox,
+        Driver::Executor,
+        "claude",
+        &[&gone.id],
+        Mode::Execute,
+        &env,
+    );
+    let after = snapshot(sandbox.root()).unwrap();
+    print_diff(&format!("delete {}", gone.label), &before, &after);
+    answer.assert_deleted(1);
+    let result = diff(&before, &after);
+    assert_eq!(result.removed, owned);
+    assert_eq!(result.added, Vec::<PathBuf>::new());
+    assert_eq!(result.changed, Vec::<PathBuf>::new());
+    after
+}
+
+/// The tool results in the conversation that a request sends.
+fn tool_results(body: &str) -> Vec<serde_json::Value> {
+    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    let blocks = messages.iter().filter_map(|m| m["content"].as_array());
+    blocks
+        .flatten()
+        .filter(|block| block["type"] == "tool_result")
+        .map(|block| block["content"].clone())
+        .collect()
+}
+
+/// F and G are forks of A, which has a subagent and tool results. H is a fork of C, which has none.
+/// Deleting a fork leaves its source and the other fork. A fork of a deleted source still resumes,
+/// but the files of the source's large tool results are gone.
+#[test]
+#[ignore]
+fn claude_executor_deletes_forks_and_their_sources() {
+    let sandbox = Sandbox::new().unwrap();
+    let root = sandbox.root();
+    let Trio {
+        mock,
+        bodies,
+        sessions,
+        places,
+        ..
+    } = trio(&sandbox);
+    let [a, b, c] = sessions.as_slice() else {
+        unreachable!()
+    };
+    let url = mock.url();
+    let resume = |session: &Session, folder: &Path, marker: &str, extra: &[&str]| {
+        bodies.lock().unwrap().clear();
+        let mut args = vec!["--resume", session.id.as_str()];
+        args.extend(extra);
+        assert_answered(&claude(&sandbox, folder, &url, &args, "Continue."));
+        let sent = bodies.lock().unwrap();
+        assert!(
+            sent.iter().any(|body| body.contains(&main_prompt(marker))),
+            "the earlier conversation was not loaded"
+        );
+        let sent = sent.iter().find(|body| body.contains(r#""name":"Write""#));
+        tool_results(sent.expect("no request of the main conversation"))
+    };
+    let fork = |label, source: &Session, (folder, marker): &(PathBuf, String)| {
+        let before = snapshot(root).unwrap();
+        resume(source, folder, marker, &["--fork-session"]);
+        let after = snapshot(root).unwrap();
+        print_diff(&format!("fork {label}"), &before, &after);
+        assert_eq!(before[&source.transcript()], after[&source.transcript()]);
+        new_session(label, root, &before, &after)
+    };
+    let f = fork("F", a, &places[0]);
+    let g = fork("G", a, &places[0]);
+    let h = fork("H", c, &places[2]);
+
+    execute_delete(&sandbox, &url, &f, [a, &g]);
+    resume(a, &places[0].0, &places[0].1, &[]);
+    resume(&g, &places[0].0, &places[0].1, &[]);
+    for (source, fork, place) in [(a, &g, &places[0]), (c, &h, &places[2])] {
+        let results = resume(fork, &place.0, &place.1, &[]);
+        let before = snapshot(root).unwrap();
+        // A large tool result is a file in the source's folder, and the fork only names it.
+        let text = fs::read_to_string(root.join(fork.transcript())).unwrap();
+        let named: Vec<_> = owned_paths(source, [fork, b], &before)
+            .into_iter()
+            .filter(|path| matches!(before[path], Entry::File { .. }))
+            .filter(|path| {
+                let full = format!("{:?}", root.join(path).to_str().unwrap());
+                let escaped = format!("{full:?}");
+                [full.trim_matches('"'), escaped.trim_matches(['"', '\\'])]
+                    .iter()
+                    .any(|path| text.contains(path))
+            })
+            .collect();
+        print_list(
+            &format!("files of {} that {} names", source.label, fork.label),
+            &named,
+        );
+        let shared = source.project.join(&source.id).join("tool-results");
+        assert!(named.iter().all(|path| path.starts_with(&shared)));
+        assert_eq!(named.is_empty(), source.id == c.id);
+        let after = execute_delete(&sandbox, &url, source, [fork, b]);
+        print_list(
+            &format!("paths that mention {} after its delete", source.label),
+            mentions(root, &after, &source.id),
+        );
+        // The fork sends the same as before, so it loses only the files named above.
+        assert_eq!(resume(fork, &place.0, &place.1, &[]), results);
+    }
+    resume(b, &places[1].0, &places[1].1, &[]);
+    let files = snapshot(root).unwrap();
+    crate::assert_isolated(&sandbox, &files, &[&f.id, &a.id, &c.id]);
+}
+
+/// Prints how the file ends, without its content.
+pub(super) fn print_end(path: &Path) {
+    let bytes = fs::read(path).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    let last = text.lines().last().unwrap_or_default();
+    let kind = serde_json::from_str::<serde_json::Value>(last).map(|v| v["type"].to_string());
+    println!(
+        "\n{}: {} line(s), ends with a newline: {}, type of the last record: {kind:?}",
+        path.display(),
+        text.lines().count(),
+        bytes.ends_with(b"\n")
+    );
+}
+
+/// Claude Code is killed in the middle of a turn: right after the prompt, while it waits for the
+/// first answer, after tool calls, and while a subagent waits. MASKL deletes each session, except
+/// one that was killed before its transcript named the project folder. B stays.
+#[test]
+#[ignore]
+fn claude_executor_deletes_crashed_sessions() {
+    let sandbox = Sandbox::new().unwrap();
+    crate::version("claude");
+    let root = sandbox.root();
+    let folder = root.join("project").join("crash");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("notes.txt"), "alpha\nbeta\n").unwrap();
+    let large: String = (0..600)
+        .map(|n| format!("needle {n:04} {}\n", "x".repeat(80)))
+        .collect();
+    fs::write(folder.join("large.txt"), large).unwrap();
+    let marker = |label| format!("marker-{label}-{:016x}", RandomState::new().hash_one(root));
+    let kept = marker("B");
+    let [early, first, tools, agent] = ["early", "first", "tools", "agent"].map(marker);
+    let scripts = [
+        (early.clone(), Vec::new()),
+        (first.clone(), Vec::new()),
+        (
+            tools.clone(),
+            script(&sandbox, &folder, "tools", "alpha", &tools),
+        ),
+        (
+            agent.clone(),
+            script(&sandbox, &folder, "agent", "beta", &agent),
+        ),
+    ];
+
+    let held = Arc::new(AtomicBool::new(false));
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (hold, log) = (Arc::clone(&held), Arc::clone(&bodies));
+    let subagent = format!("Subagent of {agent}");
+    let mock = mock::Mock::start_with(move |body| {
+        log.lock().unwrap().push(body.to_owned());
+        // Side requests, such as titles, carry no tools.
+        if !body.contains(r#""name":"Read""#) {
+            return None;
+        }
+        let script = scripts
+            .iter()
+            .find(|(marker, _)| body.contains(&main_prompt(marker)));
+        if let Some((marker, steps)) = script {
+            let next = steps.iter().enumerate().find_map(|(n, (name, input))| {
+                let id = format!("toolu_{marker}_{n}");
+                (!body.contains(&format!(r#""tool_use_id":"{id}""#)))
+                    .then(|| mock::tool_call(&id, name, input))
+            });
+            if next.is_some() {
+                return next;
+            }
+        } else if !body.contains(&subagent) {
+            return None;
+        }
+        hold.store(true, Ordering::Relaxed);
+        let start = Instant::now();
+        while hold.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(60) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        None
+    })
+    .unwrap();
+    let url = mock.url();
+
+    let before = snapshot(root).unwrap();
+    assert_answered(&claude(&sandbox, &folder, &url, &[], &main_prompt(&kept)));
+    let b = new_session("B", root, &before, &snapshot(root).unwrap());
+    let mut ids = Vec::new();
+    for (label, marker) in [
+        ("early", &early),
+        ("first", &first),
+        ("tools", &tools),
+        ("agent", &agent),
+    ] {
+        let before = snapshot(root).unwrap();
+        let output = claude_watched(
+            &sandbox,
+            &folder,
+            &url,
+            &[],
+            &main_prompt(marker),
+            Duration::ZERO,
+            |_| {
+                let start = Instant::now();
+                while !held.load(Ordering::Relaxed) {
+                    assert!(start.elapsed() < Duration::from_secs(60), "no request");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                // Claude Code writes the transcript in the background.
+                if label != "early" {
+                    thread::sleep(Duration::from_secs(2));
+                }
+            },
+        );
+        held.store(false, Ordering::Relaxed);
+        assert!(output.timed_out, "Claude Code ended by itself");
+        let files = snapshot(root).unwrap();
+        print_diff(&format!("crash {label}"), &before, &files);
+        let crashed = new_session(label, root, &before, &files);
+        for path in owned_paths(&crashed, [&b, &b], &files) {
+            if path.extension().is_some_and(|ext| ext == "jsonl") {
+                print_end(&root.join(path));
+            }
+        }
+        ids.push(crashed.id.clone());
+        let text = fs::read_to_string(root.join(crashed.transcript())).unwrap();
+        // How much an early kill leaves depends on timing.
+        if label == "early" && !text.contains(r#""cwd":"#) {
+            let env = crate::claude_env(&url);
+            let answer = executor::run(
+                &sandbox,
+                Driver::Executor,
+                "claude",
+                &[&crashed.id],
+                Mode::Execute,
+                &env,
+            );
+            assert_eq!(
+                answer.blocked,
+                ["its transcript does not name a project folder"]
+            );
+            assert_eq!(snapshot(root).unwrap(), files);
+            continue;
+        }
+        let after = execute_delete(&sandbox, &url, &crashed, [&b, &b]);
+        print_list(
+            &format!("paths that mention {label} after its delete"),
+            mentions(root, &after, &crashed.id),
+        );
+        assert_eq!(mentions(root, &after, marker), []);
+    }
+    bodies.lock().unwrap().clear();
+    let resume = ["--resume", b.id.as_str()];
+    assert_answered(&claude(&sandbox, &folder, &url, &resume, "Continue."));
+    assert!(
+        bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|body| body.contains(&main_prompt(&kept)))
+    );
+    let files = snapshot(root).unwrap();
+    let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+    crate::assert_isolated(&sandbox, &files, &ids);
 }

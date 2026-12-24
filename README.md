@@ -46,7 +46,7 @@ MASKL never edits Codex's files or databases. It runs Codex's own commands with 
 
 ### What a delete removes
 
-- The session's transcript, a `.jsonl` or `.jsonl.zst` file.
+- The session's transcript, a `.jsonl` or `.jsonl.zst` file. In the test with an image attached by `codex exec --image`, the only copy found was in the transcript and went with it. The image file itself stayed.
 - Its rows in Codex's databases, with the exceptions below.
 - Its lines in `session_index.jsonl`.
 
@@ -142,6 +142,7 @@ Deleting sessions keeps project memory. Only "Purge project data and memory" can
 
 - Every session while any Claude program runs, also in another project. MASKL cannot be certain which sessions it has open.
 - A session with a background job record in `jobs`.
+- A session whose transcript does not name a project folder. Claude Code left such a transcript when a test killed it right after the prompt.
 - A purge of a Git worktree, because it would also remove the main repository's settings entry.
 - A purge if its preview lists anything that MASKL did not expect.
 
