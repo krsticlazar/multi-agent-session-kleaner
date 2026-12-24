@@ -776,8 +776,10 @@ impl App {
         );
         let frame = egui::Frame::new().inner_margin(egui::Margin::symmetric(theme::M4, theme::M2));
         #[cfg(windows)]
+        let selected = (!self.scanning()).then(|| self.tabs[self.current].selected.len());
+        #[cfg(windows)]
         if let Some(action) = &mut self.action {
-            if let Some(exit) = action.show(ui, frame) {
+            if let Some(exit) = action.show(ui, frame, selected) {
                 self.action = None;
                 if let Exit::Again(request) = exit {
                     self.request(request, ui.ctx());

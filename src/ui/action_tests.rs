@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use eframe::egui::{Event, Key, ViewportCommand, ViewportEvent, ViewportId};
+use eframe::egui::{Event, Key, OutputCommand, ViewportCommand, ViewportEvent, ViewportId};
 use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
@@ -653,6 +653,33 @@ fn stop_waits_for_the_current_item_and_skips_the_rest() {
     assert!(shows(&harness, "you stopped the batch"));
     assert_eq!(lab.log(), [A]);
     assert!(lab.fixture.rollout(B).exists());
+    wait_for(&mut harness, "2 sessions are still selected.");
+}
+
+#[test]
+fn the_time_left_is_shown_after_three_items() {
+    const D: &str = "dddddddd-0000-4000-8000-000000000004";
+    let lab = Lab::codex(&[A, B, C, D]);
+    lab.deletes(A, &[A], &[A]);
+    lab.deletes(B, &[B], &[A, B]);
+    lab.deletes(C, &[C], &[A, B, C]);
+    lab.deletes(D, &[D], &[A, B, C, D]);
+    let (mut harness, go) = window(&lab);
+    select_and(&mut harness, "Delete selected");
+    click_confirm(&mut harness, "Permanently delete 4 sessions");
+    for item in 1..=4 {
+        wait_for(&mut harness, &format!("Working on item {item} of 4"));
+        assert_eq!(shows(&harness, "About 1 minute left."), item == 4, "{item}");
+        go.send(()).unwrap();
+        go.send(()).unwrap();
+    }
+    wait_for(&mut harness, "Everything was done");
+    while harness.state().scanning() {
+        std::thread::sleep(Duration::from_millis(5));
+        harness.step();
+    }
+    harness.run_steps(2);
+    assert!(!shows(&harness, "still selected"));
 }
 
 pub fn click_confirm(harness: &mut Harness<App>, label: &str) {
@@ -718,6 +745,28 @@ fn a_partial_result_shows_its_reason_and_leftovers() {
         "ended without an error, but something is still there"
     ));
     assert!(shows(&harness, "Left: 1 row(s) of"));
+    harness.get_by_label("Copy results").click();
+    let copied = (0..3).find_map(|_| {
+        harness.step();
+        let commands = &harness.output().platform_output.commands;
+        commands.iter().find_map(|command| match command {
+            OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        })
+    });
+    let copied = copied.unwrap();
+    assert!(copied.starts_with("Not everything was done\nYou confirmed: Permanently delete 2"));
+    // All of it is on the screen.
+    for line in copied.lines() {
+        assert!(shows(&harness, line.trim()), "{line}");
+    }
+    for text in [
+        "Only partly done: Unnamed session",
+        "Left: 1 row(s) of",
+        "Skipped: Unnamed",
+    ] {
+        assert!(copied.contains(text), "{copied}");
+    }
 }
 
 #[test]

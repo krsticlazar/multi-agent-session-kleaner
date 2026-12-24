@@ -10,7 +10,7 @@ use std::{
         mpsc::{Receiver, TryRecvError, channel},
     },
     thread,
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 use eframe::egui::{
@@ -126,9 +126,17 @@ enum Stage {
         steps: Receiver<Step>,
         results: Vec<ItemResult>,
         stop: Arc<AtomicBool>,
+        started: Instant,
+        /// How long the rest will take, once enough items are done to say it.
+        left: Option<String>,
     },
-    /// What the user confirmed, and what came of it.
-    Done(String, Vec<ItemResult>),
+    Done {
+        results: Vec<ItemResult>,
+        /// The lines of the header, the title first.
+        header: Vec<String>,
+        /// Everything that is shown, for the clipboard.
+        copy: String,
+    },
     /// The planning thread ended without a plan.
     Broken,
 }
@@ -222,6 +230,8 @@ impl Action {
                 preview,
                 steps,
                 results,
+                started,
+                left,
                 ..
             } => {
                 let mut finished = false;
@@ -229,6 +239,8 @@ impl Action {
                     match steps.try_recv() {
                         Ok(Step::Progress(now)) => {
                             *results = now;
+                            let all = preview.plan.operations.len();
+                            *left = time_left(started.elapsed(), results.len(), all);
                             self.lines = Lines::new(progress(preview, results));
                         }
                         Ok(Step::Finished(all)) => {
@@ -268,7 +280,18 @@ impl Action {
                 if self.closing && results.iter().all(expected) {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
-                self.stage = Stage::Done(question(&self.request, preview), results);
+                let confirmed = question(&self.request, preview);
+                let header = result_header(self.provider, &self.request, &confirmed, &results);
+                let lines = self.lines.lines.iter().map(|line| match line.style {
+                    Style::Text => format!("  {}", line.text),
+                    _ => line.text.clone(),
+                });
+                let copy: Vec<_> = header.iter().cloned().chain(lines).collect();
+                self.stage = Stage::Done {
+                    results,
+                    header,
+                    copy: copy.join("\n"),
+                };
                 Some(Event::Finished)
             }
             _ => None,
@@ -327,21 +350,29 @@ impl Action {
             steps,
             results: Vec::new(),
             stop,
+            started: Instant::now(),
+            left: None,
         };
     }
 
-    /// Fills the window until the user leaves.
-    pub fn show(&mut self, ui: &mut Ui, frame: egui::Frame) -> Option<Exit> {
+    /// Fills the window until the user leaves. `selected` is how many sessions of the list are
+    /// selected, if the list is up to date.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        frame: egui::Frame,
+        selected: Option<usize>,
+    ) -> Option<Exit> {
         // Each stage has its own IDs, so that a key press meant for one never reaches the next.
         let stage = match &self.stage {
             Stage::Planning(_) | Stage::Broken => "action-planning",
             Stage::Confirm(..) => "action-confirm",
             Stage::Running { .. } => "action-running",
-            Stage::Done(..) => "action-done",
+            Stage::Done { .. } => "action-done",
         };
         egui::Panel::top((stage, "top"))
             .frame(frame)
-            .show(ui, |ui| self.header(ui));
+            .show(ui, |ui| self.header(ui, selected));
         let (mut leave, mut run) = (false, false);
         egui::Panel::bottom((stage, "bottom"))
             .frame(frame)
@@ -360,7 +391,7 @@ impl Action {
             .then_some(Exit::Back)
     }
 
-    fn header(&self, ui: &mut Ui) {
+    fn header(&self, ui: &mut Ui, selected: Option<usize>) {
         let (icon, color) = if self.request.deletes() {
             (icons::TRASH, theme::DANGER)
         } else {
@@ -409,6 +440,7 @@ impl Action {
                 preview,
                 results,
                 stop,
+                left,
                 ..
             } => {
                 let operations = &preview.plan.operations;
@@ -425,7 +457,7 @@ impl Action {
                     } else if stop.load(Relaxed) {
                         "Stopping after the current item."
                     } else {
-                        TAKES_TIME
+                        left.as_deref().unwrap_or(TAKES_TIME)
                     });
                 });
                 let done = results.len() as f32 / operations.len() as f32;
@@ -434,19 +466,24 @@ impl Action {
                 ui.ctx()
                     .accesskit_node_builder(bar.id, |node| node.set_label("Progress"));
             }
-            Stage::Done(confirmed, results) => {
-                if results.iter().all(is_clean) {
-                    title(ui, icons::CHECK, theme::RUNNING, "Everything was done");
+            Stage::Done {
+                results, header, ..
+            } => {
+                let (icon, color) = if results.iter().all(is_clean) {
+                    (icons::CHECK, theme::RUNNING)
                 } else {
-                    title(ui, icons::ALERT, theme::WAITING, "Not everything was done");
+                    (icons::ALERT, theme::WAITING)
+                };
+                title(ui, icon, color, &header[0]);
+                let confirmed = RichText::new(&header[1]).color(theme::TEXT_PRIMARY);
+                ui.add(egui::Label::new(confirmed).wrap());
+                for text in &header[2..] {
+                    ui.label(text);
                 }
-                let confirmed = RichText::new(format!("You confirmed: {confirmed}"));
-                ui.add(egui::Label::new(confirmed.color(theme::TEXT_PRIMARY)).wrap());
-                ui.label(totals(self.provider, &self.request, results));
-                let removed =
-                    |r: &ItemResult| matches!(r.status, Status::Deleted | Status::Partial);
-                if self.request.deletes() && results.iter().any(removed) {
-                    ui.label("Only data on this computer was deleted, not server copies.");
+                if let Some(selected @ 1..) = selected {
+                    let are = if selected == 1 { "is" } else { "are" };
+                    let sessions = count_text(selected, "session");
+                    ui.label(format!("{sessions} {are} still selected."));
                 }
             }
         }
@@ -470,10 +507,14 @@ impl Action {
                 });
                 (back.inner, false)
             }
-            Stage::Done(..) => (
-                widgets::button(ui, None, "Back to sessions").clicked(),
-                false,
-            ),
+            Stage::Done { copy, .. } => {
+                let back = ui.horizontal(|ui| {
+                    let back = widgets::button(ui, None, "Back to sessions").clicked();
+                    widgets::copy_button(ui, "copy-results", "Copy results", copy);
+                    back
+                });
+                (back.inner, false)
+            }
             Stage::Running { stop, .. } => {
                 ui.add_enabled_ui(!stop.load(Relaxed), |ui| {
                     if widgets::button(ui, None, "Stop after this item").clicked() {
@@ -926,6 +967,39 @@ fn totals(provider: Provider, request: &Request, results: &[ItemResult]) -> Stri
     parts.join(" · ")
 }
 
+/// From the average of the items that are done. The first ones say too little.
+fn time_left(elapsed: Duration, done: usize, all: usize) -> Option<String> {
+    if done < 3 || done >= all {
+        return None;
+    }
+    let left = elapsed.as_secs_f64() / done as f64 * (all - done) as f64;
+    let minutes = (left / 60.0).ceil().max(1.0) as usize;
+    Some(format!("About {} left.", count_text(minutes, "minute")))
+}
+
+fn result_header(
+    provider: Provider,
+    request: &Request,
+    confirmed: &str,
+    results: &[ItemResult],
+) -> Vec<String> {
+    let title = if results.iter().all(is_clean) {
+        "Everything was done"
+    } else {
+        "Not everything was done"
+    };
+    let mut lines = vec![
+        title.into(),
+        format!("You confirmed: {confirmed}"),
+        totals(provider, request, results),
+    ];
+    let removed = |r: &ItemResult| matches!(r.status, Status::Deleted | Status::Partial);
+    if request.deletes() && results.iter().any(removed) {
+        lines.push("Only data on this computer was deleted, not server copies.".into());
+    }
+    lines
+}
+
 /// Every result with its reason and what was found afterwards.
 fn outcome(request: &Request, preview: &Preview, results: &[ItemResult]) -> Vec<Line> {
     let mut lines = Vec::new();
@@ -1086,5 +1160,18 @@ impl Lines {
                 });
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_time_left_follows_the_average() {
+        let left = |secs, done, all| time_left(Duration::from_secs(secs), done, all);
+        assert_eq!(left(60, 2, 9), None);
+        assert_eq!(left(90, 3, 13).as_deref(), Some("About 5 minutes left."));
+        assert_eq!(left(90, 3, 3), None);
     }
 }

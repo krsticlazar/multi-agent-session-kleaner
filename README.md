@@ -224,7 +224,7 @@ The tests ran on Windows 11 with the real programs, disposable sessions and a lo
 - After you delete single sessions, `history.jsonl` still has their prompts, for both programs.
 - `--disable=plugins`, which keeps Codex from going online for plugins, was checked only with Codex 0.179.0 and 0.180.0.
 - Programs that run in WSL, in a container or on another computer are not seen. Do not delete while they use the same folder.
-- Sizes are estimates before a deletion. Large batches can take minutes, because each item is checked before and after.
+- Sizes are estimates before a deletion. Large batches can take minutes, because each item is checked before and after. The time left is a guess from the items that are done.
 - Windows can show a SmartScreen warning when you start MASKL. It [warns about downloaded programs that are not well known](https://learn.microsoft.com/en-us/windows/security/operating-system-security/virus-and-threat-protection/microsoft-defender-smartscreen/), and MASKL has no code signing certificate.
 - Put MASKL in a folder of its own, not in Downloads. Windows can load some system libraries from the folder of a program, so a harmful DLL file next to MASKL would run with it.
 
@@ -233,7 +233,7 @@ The tests ran on Windows 11 with the real programs, disposable sessions and a lo
 - The update check is the only network use that MASKL starts itself. The section "Updates" says what it sends. MASKL has no account, telemetry or upload, and lists, archives and deletes sessions offline.
 - A link in this guide, also one shown as a button, opens in your browser, and only when you click it.
 - To list sessions, MASKL reads their files on this computer. It shows names, paths, dates and sizes, not conversations. It does not check project folders on network drives, because that would contact the server. A session name can be the text of your first prompt.
-- It keeps no log and no copy of deleted data. Results are gone when you close it.
+- It keeps no log and no copy of deleted data. Results are gone when you close it, unless you copy them with "Copy results". The copy has the names of the sessions.
 - It starts your installed `codex` and `claude` programs for the commands above and for their version. It turns off Codex's plugins and asks Claude Code to skip nonessential traffic and updates. What these programs send is up to them.
 
 ## Updates
