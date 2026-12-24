@@ -4,7 +4,7 @@ use std::{
         Mutex,
         mpsc::{SyncSender, sync_channel},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use eframe::egui::{Event, Key, ViewportCommand, ViewportEvent, ViewportId};
@@ -217,6 +217,66 @@ fn the_plan_holds_the_selected_sessions_after_sorting() {
 }
 
 #[test]
+fn the_plan_sums_up_each_project_and_warns_before_it_takes_every_session() {
+    const KEEPS: &str = "This keeps the project's memory, typed prompts and settings entry. To \
+                         remove them too, go back and purge the project instead.";
+    let lab = claude();
+    let other = "eeeeeeee-0000-4000-8000-00000000000";
+    for (number, project) in [(1, "large"), (2, "large"), (3, "stray"), (4, "stray")] {
+        let id = format!("{other}{number}");
+        lab.fixture.claude(project, &id);
+        let path = lab.fixture.home(&format!("projects/p/{id}.jsonl"));
+        if project == "large" {
+            let text = fs::read_to_string(&path).unwrap();
+            write(&path, &text.repeat(20));
+        }
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_797_940_800 + number * 60);
+        file.set_modified(time).unwrap();
+    }
+    let (mut harness, go) = window(&lab);
+    drop(go);
+    let selected = |ids: &[String]| ids.iter().cloned().collect();
+    // All of "large", one of two of "stray", and A with its subagent, but not B.
+    let some = [1, 2, 3].map(|number| format!("{other}{number}"));
+    harness.state_mut().tabs[1].selected = selected(&[&some[..], &ids(&[A])].concat());
+    harness.run_steps(2);
+    click(&mut harness, "Delete selected");
+    wait_for(&mut harness, "Program");
+    let path = |name: &str| lab.fixture.path(name).display().to_string();
+    let line = |harness: &Harness<App>, start: &str| {
+        let start = format!("{start} · ");
+        let line = harness.get_by_label_contains(&start);
+        let text = line.accesskit_node().value().unwrap();
+        (line.rect().top(), text)
+    };
+    let (large, text) = line(&harness, &format!("{} · 2 sessions", path("large")));
+    assert!(
+        text.ends_with(" KB · newest activity 2026-12-22 12:02 UTC"),
+        "{text}"
+    );
+    let (app, text) = line(&harness, &format!("{} · 1 session", path("my app")));
+    assert!(text.contains("1 session · 1 subagent · "), "{text}");
+    let (stray, text) = line(&harness, &format!("{} · 1 session", path("stray")));
+    assert!(
+        text.ends_with(" · newest activity 2026-12-22 12:03 UTC"),
+        "{text}"
+    );
+    // Below its project, and before the next one.
+    let warning = harness.get_by_label(KEEPS).rect().top();
+    let all = harness.get_by_label("Will be deleted").rect().top();
+    let rest = app.min(stray);
+    assert!(large < warning && warning < rest && app.max(stray) < all);
+
+    click(&mut harness, "Cancel");
+    harness.state_mut().tabs[1].selected = selected(&ids(&[A, B]));
+    harness.run_steps(2);
+    click(&mut harness, "Delete selected");
+    wait_for(&mut harness, "Program");
+    harness.get_by_label(KEEPS);
+}
+
+#[test]
 fn nothing_is_planned_while_either_provider_is_read() {
     for (lab, current) in [(Lab::codex(&[A]), 0), (claude(), 1)] {
         let (mut harness, _go) = window(&lab);
@@ -319,6 +379,7 @@ fn the_bottom_bar_purges_one_whole_project_and_says_why_it_cannot() {
         harness.set_size(egui::vec2(size.x, 6000.0));
         wait_for(&mut harness, "Program");
         assert!(shows(&harness, "Purge Claude Code data of my app"));
+        assert!(!shows(&harness, "This keeps the project's memory"));
         let path = lab.fixture.path("my app").display().to_string();
         assert!(shows(&harness, &path), "{path}");
         assert!(lab.log().iter().all(|line| line.ends_with("--dry-run")));
@@ -456,6 +517,7 @@ fn deleting_the_sessions_and_purging_cannot_be_confused() {
     click(&mut harness, DELETE);
     wait_for(&mut harness, "Program");
     assert!(shows(&harness, "Codex may keep memories"));
+    assert!(!shows(&harness, "This keeps the project's memory"));
     assert!(!shows(&harness, "Project memory"));
 }
 

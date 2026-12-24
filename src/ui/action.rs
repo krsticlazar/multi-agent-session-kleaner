@@ -1,14 +1,16 @@
 //! An archive or a deletion: its plan, the user's confirmation, its progress and its results.
 
 use std::{
-    collections::{HashMap, HashSet},
-    path::PathBuf,
+    cmp::Reverse,
+    collections::{BTreeMap, HashMap, HashSet},
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering::Relaxed},
         mpsc::{Receiver, TryRecvError, channel},
     },
     thread,
+    time::SystemTime,
 };
 
 use eframe::egui::{
@@ -19,14 +21,16 @@ use super::{
     fonts, icons,
     screen::{World, name, problem},
     theme,
-    view::{count_text, kept_text, path_text, session_name, size_text},
+    view::{count_text, date_text, kept_text, path_text, session_name, size_text},
     widgets,
 };
 use crate::{
     execute::{self, Access, ItemResult, Status, TIMEOUT},
-    inventory::{self, Cache},
-    model::Provider,
-    plan::{self, Acknowledgement, Contents, Method, Operation, Plan, Role, check_paths},
+    inventory::{self, Cache, key},
+    model::{Provider, Session},
+    plan::{
+        self, Acknowledgement, Contents, Method, Operation, Plan, PlannedSession, Role, check_paths,
+    },
 };
 
 /// From here on, a deletion needs an extra acknowledgement.
@@ -57,6 +61,10 @@ impl Request {
 struct Preview {
     plan: Plan,
     names: HashMap<String, String>,
+    /// The last activity of each session, if it is known.
+    active: HashMap<String, SystemTime>,
+    /// How many sessions and subagents each project has, by its `project`.
+    totals: HashMap<String, usize>,
     program: String,
 }
 
@@ -76,13 +84,25 @@ impl Preview {
         }
     }
 
-    /// The number of sessions with their side chats, and of subagents.
-    fn counts(&self) -> (usize, usize) {
-        let sessions = self.plan.operations.iter().flat_map(|o| &o.sessions);
-        let (subagents, sessions): (Vec<_>, Vec<_>) =
-            sessions.partition(|session| session.role == Role::Subagent);
-        (sessions.len(), subagents.len())
+    fn sessions(&self) -> impl Iterator<Item = &PlannedSession> {
+        self.plan.operations.iter().flat_map(|o| &o.sessions)
     }
+
+    fn counts(&self) -> (usize, usize) {
+        counts(self.sessions())
+    }
+}
+
+/// The number of sessions with their side chats, and of subagents.
+fn counts<'a>(sessions: impl Iterator<Item = &'a PlannedSession>) -> (usize, usize) {
+    let (subagents, sessions): (Vec<_>, Vec<_>) =
+        sessions.partition(|session| session.role == Role::Subagent);
+    (sessions.len(), subagents.len())
+}
+
+/// The same for every spelling of the project of a session; empty if it is unknown.
+fn project(path: Option<&Path>) -> String {
+    path.map(key).unwrap_or_default()
 }
 
 /// Something that the user must accept, each on its own.
@@ -542,10 +562,19 @@ fn prepare(world: &World, provider: Provider, request: &Request, cache: &mut Cac
     let data = inventory::collect_one(&*world.env, provider, cache, world.processes);
     let version = program.as_ref().ok().and_then(|program| program.version);
     let plan = plan::plan(&data, version, &request, &check_paths);
-    let sessions = data.projects.iter().flat_map(|project| &project.sessions);
+    let sessions = || data.projects.iter().flat_map(|project| &project.sessions);
+    let mut totals = HashMap::new();
+    for session in sessions() {
+        *totals.entry(project(session.cwd.as_deref())).or_default() += 1;
+    }
+    let active = |s: &Session| Some((s.id.clone(), s.last_activity()?));
     Preview {
         plan,
-        names: sessions.map(|s| (s.id.clone(), session_name(s))).collect(),
+        names: sessions()
+            .map(|s| (s.id.clone(), session_name(s)))
+            .collect(),
+        active: sessions().filter_map(active).collect(),
+        totals,
         program: match program {
             Ok(program) => {
                 let version = program.version.map(|version| version.to_string());
@@ -653,6 +682,7 @@ fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
     let unseen = plan.notes.iter();
     lines.extend(unseen.map(|note| Line::warning(format!("Not everything was read: {note}"))));
 
+    projects(&mut lines, request, preview);
     if !plan.blocked.is_empty() {
         lines.push(Line::heading("Left out, because it is blocked"));
         for blocked in &plan.blocked {
@@ -683,7 +713,7 @@ fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
             _ => "Will be deleted",
         }));
     }
-    for session in plan.operations.iter().flat_map(|o| &o.sessions) {
+    for session in preview.sessions() {
         let role = match session.role {
             Role::Session => "Session",
             Role::Subagent => "Subagent",
@@ -730,6 +760,51 @@ fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
     lines.push(Line::heading("Program"));
     lines.push(Line::text(&preview.program));
     lines
+}
+
+/// One line for each project, so that a session that was selected by mistake stands out.
+fn projects(lines: &mut Vec<Line>, request: &Request, preview: &Preview) {
+    let mut projects = BTreeMap::<String, Vec<&PlannedSession>>::new();
+    for session in preview.sessions() {
+        let key = project(session.project.as_deref());
+        projects.entry(key).or_default().push(session);
+    }
+    if projects.is_empty() {
+        return;
+    }
+    let size = |sessions: &[&PlannedSession]| sessions.iter().map(|s| s.size).sum::<u64>();
+    let mut projects: Vec<_> = projects.into_iter().collect();
+    projects.sort_by_key(|(_, sessions)| Reverse(size(sessions)));
+    lines.push(Line::heading("Projects"));
+    for (key, sessions) in projects {
+        let path = sessions[0].project.as_deref();
+        let (count, subagents) = counts(sessions.iter().copied());
+        let mut parts = vec![
+            path.map_or("Unknown project".into(), path_text),
+            count_text(count, "session"),
+        ];
+        if subagents > 0 {
+            parts.push(count_text(subagents, "subagent"));
+        }
+        let newest = sessions.iter().filter_map(|s| preview.active.get(&s.id));
+        parts.push(size_text(size(&sessions)));
+        parts.push(match newest.max() {
+            Some(&time) => format!("newest activity {} UTC", date_text(Some(time))),
+            None => "newest activity unknown".into(),
+        });
+        lines.push(Line::item(parts.join(" · ")));
+        // Without a known project there is nothing to purge.
+        if preview.plan.provider == Provider::Claude
+            && matches!(request, Request::Delete(_) | Request::DeleteProject(_))
+            && !key.is_empty()
+            && preview.totals.get(&key) == Some(&sessions.len())
+        {
+            lines.push(Line::warning(
+                "This keeps the project's memory, typed prompts and settings entry. To remove them \
+                 too, go back and purge the project instead.",
+            ));
+        }
+    }
 }
 
 fn progress(preview: &Preview, results: &[ItemResult]) -> Vec<Line> {

@@ -21,7 +21,7 @@ Some traces stay after every deletion. The sections "Codex" and "Claude Code" li
 
 ## Actions
 
-Every action first shows a plan with the sessions, files, commands and known leftovers. Nothing is archived or deleted before you confirm it. Afterwards MASKL reads the storage again and reports each item, so a partial result is not shown as success.
+Every action first shows a plan with the sessions, files, commands and known leftovers. Near its top is one line for each project, with the number of sessions, the size and the newest activity, so that a wrong selection stands out. Nothing is archived or deleted before you confirm it. Afterwards MASKL reads the storage again and reports each item, so a partial result is not shown as success.
 
 To find sessions, filter the list by text, project, status, size and age. "Folder is missing" in the status filter finds the sessions of project folders that are gone, and a moved or renamed folder counts too. The age counts from the newest activity of a session and everything that is deleted with it. A folder on a drive that was not checked and an unknown date never match.
 
@@ -115,7 +115,7 @@ Subagents are deleted with their session. They cannot be deleted alone.
 
 ### Project memory
 
-Deleting sessions keeps project memory. Only "Purge project data and memory" can remove it. The confirmation says near the top whether memory is kept or deleted.
+Deleting sessions keeps project memory. MASKL lists a project only while it has sessions, so if a deletion takes all of them, the plan reminds you that a purge would also remove the memory, the typed prompts and the settings entry. Only "Purge project data and memory" can remove it. The confirmation says near the top whether memory is kept or deleted.
 
 ### What stays after deleting a session
 
