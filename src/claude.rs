@@ -6,7 +6,7 @@ use crate::{
     },
     store::{self, Env, Memo},
 };
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Map, Value};
 use std::{
     collections::HashMap,
@@ -52,6 +52,41 @@ fn settings(home: &Path) -> Option<Vec<String>> {
         None => Some(Vec::new()),
         Some(env) => Some(env.as_object()?.keys().cloned().collect()),
     }
+}
+
+/// The keys of `projects` in `.claude.json`, as they are written there, or why they are unknown. The
+/// file also has account data and secrets, so nothing else is kept, not even from an error.
+pub fn entries(roots: &[Root]) -> Result<Vec<String>, &'static str> {
+    #[derive(Deserialize)]
+    struct Settings {
+        #[serde(default)]
+        projects: HashMap<String, IgnoredAny>,
+    }
+    const UNREAD: &str = ".claude.json is missing or cannot be read";
+    let mut homes = roots
+        .iter()
+        .filter(|root| root.kind == RootKind::ClaudeHome);
+    let (Some(root), None) = (homes.next(), homes.next()) else {
+        return Err("there may be a second Claude folder");
+    };
+    let home = root.ready().ok_or("the Claude home cannot be read")?;
+    // Claude Code uses it instead of `.claude.json`.
+    match fs::symlink_metadata(home.join(".config.json")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        _ => return Err("the Claude home has a .config.json, which MASKL does not read"),
+    }
+    let folder = match root.origin {
+        Origin::Default => home.parent().ok_or(UNREAD)?,
+        _ => home,
+    };
+    let text = store::read_settings(folder, ".claude.json");
+    let text = text.ok().flatten().ok_or(UNREAD)?;
+    // Serde would also accept an array.
+    let text = Some(text).filter(|text| text.trim_start().starts_with('{'));
+    let settings: Option<Settings> = text.and_then(|text| serde_json::from_str(&text).ok());
+    let mut keys: Vec<_> = settings.ok_or(UNREAD)?.projects.into_keys().collect();
+    keys.sort();
+    Ok(keys)
 }
 
 /// The `env` block of the settings can move folders. Its values are not used: a mention, or
@@ -204,10 +239,18 @@ pub fn inventory(env: Env, roots: &[Root], transcripts: &mut Memo<Transcript>) -
                 for (name, ids) in &jobs {
                     // The folder name is a short ID, which may be the start of the session ID.
                     if session.id.starts_with(name) || ids.contains(&session.id) {
-                        let reason = format!(
+                        let mut reason = format!(
                             "it has a background job record in jobs\\{name}, so Claude Code could \
                              start this session again"
                         );
+                        // The user may copy it into a shell.
+                        if name.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+                            reason += &format!(
+                                ". To clear it, run `claude rm {name}` in a terminal. The \
+                                 conversation stays, but a worktree that Claude Code made for this \
+                                 session can be removed, so check it for work first"
+                            );
+                        }
                         block(session, &reason);
                     }
                 }
@@ -218,11 +261,12 @@ pub fn inventory(env: Env, roots: &[Root], transcripts: &mut Memo<Transcript>) -
     for session in &mut out.sessions {
         session.check_file_times();
     }
-    for reason in block_all {
+    for reason in &block_all {
         for session in &mut out.sessions {
-            block(session, &reason);
+            block(session, reason);
         }
     }
+    out.blocked = block_all;
     // A subagent has no life of its own, so what blocks its session blocks it too.
     for (parent, child) in families {
         for reason in out.sessions[parent].blocked.clone() {
@@ -560,7 +604,7 @@ fn project(cwds: &[PathBuf], folder: &str) -> Result<PathBuf, &'static str> {
 }
 
 /// How Claude Code names a project's folder: everything but ASCII letters and digits becomes `-`.
-fn folder_name(path: &Path) -> String {
+pub fn folder_name(path: &Path) -> String {
     path.to_string_lossy()
         .encode_utf16()
         .map(|unit| match u8::try_from(unit) {
@@ -1107,6 +1151,33 @@ mod tests {
     }
 
     #[test]
+    fn only_the_project_paths_are_read_from_the_settings_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join(".claude");
+        fs::create_dir(&home).unwrap();
+        let text = r#"{"token": "SECRET", "projects": {"D:/b": {"env": "SECRET"}, "d:/b": 1}}"#;
+        fs::write(temp.path().join(".claude.json"), text).unwrap();
+        let default = || entries(&roots(&env(&[("USERPROFILE", temp.path())])));
+        let custom = || entries(&roots(&env(&[("CLAUDE_CONFIG_DIR", &home)])));
+        assert_eq!(default().unwrap(), ["D:/b", "d:/b"]);
+        // With the variable, the file is in the folder.
+        assert!(custom().is_err());
+        fs::write(home.join(".claude.json"), "{}").unwrap();
+        assert_eq!(custom().unwrap(), [""; 0]);
+        for bad in ["", "[]", "[{}]", r#"{"projects": ["#, r#"{"projects": 1}"#] {
+            fs::write(home.join(".claude.json"), bad).unwrap();
+            assert!(custom().unwrap_err().contains("cannot be read"), "{bad}");
+        }
+        fs::write(home.join(".config.json"), "{}").unwrap();
+        assert!(default().unwrap_err().contains(".config.json"));
+        fs::remove_file(home.join(".config.json")).unwrap();
+        // Another folder may be in use.
+        let settings = r#"{"env": {"CLAUDE_CONFIG_DIR": "x"}}"#;
+        fs::write(home.join("settings.json"), settings).unwrap();
+        assert!(default().is_err());
+    }
+
+    #[test]
     fn background_jobs_block_their_session() {
         let fixture = Fixture::new();
         fixture.session("demo", A);
@@ -1122,9 +1193,17 @@ mod tests {
         assert_eq!(blocked(), [true, false]);
         let reasons = find(&fixture.inventory(), A).blocked.clone();
         assert!(
-            reasons[0].contains(r"jobs\12345678, so Claude Code could"),
+            reasons[0].contains(r"jobs\12345678, so Claude Code could")
+                && reasons[0].contains("run `claude rm 12345678` in a terminal"),
             "{reasons:?}"
         );
+        // No command from a name that a shell can read in another way.
+        let odd = fixture.path("home/jobs/$(x)");
+        fs::rename(fixture.path("home/jobs/12345678"), &odd).unwrap();
+        let inventory = fixture.inventory();
+        let mut reasons = inventory.sessions.iter().flat_map(|s| &s.blocked);
+        assert!(!reasons.any(|reason| reason.contains("claude rm")));
+        fs::rename(&odd, fixture.path("home/jobs/12345678")).unwrap();
         fixture.write(
             "home/jobs/bbbbbbbb/state.json",
             &format!("{{\"sessionId\":\"{C}\"}}"),

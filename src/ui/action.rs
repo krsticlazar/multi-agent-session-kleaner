@@ -665,6 +665,10 @@ fn accepts(request: &Request, preview: &Preview) -> Vec<Accept> {
                 Acknowledgement::ProjectPurge => {
                     "I accept that a purge removes more than sessions, as listed above.".into()
                 }
+                Acknowledgement::MemoryUnchecked => {
+                    "I accept that a Git worktree elsewhere may still use the deleted memory."
+                        .into()
+                }
             },
             accepted: false,
         })

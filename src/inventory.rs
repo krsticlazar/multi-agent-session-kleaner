@@ -32,6 +32,10 @@ pub struct ProviderData {
     pub notes: Vec<&'static str>,
     /// Programs of the provider, which can have sessions open.
     pub running: Vec<Running>,
+    /// Why no project may be purged, whatever its sessions say.
+    pub blocked: Vec<String>,
+    /// See `claude::entries`. Not in `notes`, because a deletion does not need them.
+    pub entries: Result<Vec<String>, &'static str>,
 }
 
 /// The content of session files that do not change between two inventories. Reading them, above all
@@ -69,6 +73,7 @@ struct Found {
     side_chats: Vec<String>,
     state: codex::State,
     records: Vec<LiveRecord>,
+    entries: Result<Vec<String>, &'static str>,
 }
 
 impl Found {
@@ -84,6 +89,7 @@ impl Found {
                     side_chats: found.side_chats,
                     state: found.state,
                     records: Vec::new(),
+                    entries: Ok(Vec::new()),
                 }
             }
             Provider::Claude => {
@@ -92,6 +98,7 @@ impl Found {
                 let records = ready_root(&roots, RootKind::ClaudeHome).map(proc::live_records);
                 Self {
                     provider,
+                    entries: claude::entries(&roots),
                     roots,
                     inventory,
                     side_chats: Vec::new(),
@@ -110,6 +117,7 @@ impl Found {
             side_chats,
             state,
             records,
+            entries,
         } = self;
         match provider {
             Provider::Codex => {
@@ -117,6 +125,8 @@ impl Found {
             }
             Provider::Claude => {
                 processes.set_claude_states(&records, &mut inventory);
+                let running = processes.claude_running().map(str::to_owned);
+                inventory.blocked.extend(running);
             }
         }
         let node = match provider {
@@ -146,6 +156,8 @@ impl Found {
             memories: inventory.memories,
             notes: inventory.notes,
             running: processes.running(provider),
+            blocked: inventory.blocked,
+            entries,
         }
     }
 }

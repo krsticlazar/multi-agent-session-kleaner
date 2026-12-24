@@ -99,6 +99,7 @@ fn describe(plan: &Plan) -> String {
         let needed = match acknowledgement {
             Acknowledgement::NewerVersion => "the newer version",
             Acknowledgement::ProjectPurge => "that a purge removes more than sessions",
+            Acknowledgement::MemoryUnchecked => "that a Git worktree may still use the memory",
         };
         line(format!("must be accepted: {needed}"));
     }

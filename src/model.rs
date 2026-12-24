@@ -108,6 +108,8 @@ pub struct Inventory {
     pub memories: Vec<Memory>,
     /// What the inventory could not see.
     pub notes: Vec<&'static str>,
+    /// Why nothing may be deleted, with or without a session.
+    pub blocked: Vec<String>,
 }
 
 /// A session or a subagent. `SubagentLink` tells them apart.

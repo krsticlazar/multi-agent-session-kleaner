@@ -2,12 +2,12 @@
 //! disk and the databases show afterwards decides the result, never an exit code.
 
 use crate::{
-    codex,
+    claude, codex,
     inventory::{self, Cache, ProviderData, key},
     model::{Root, RootKind, RootState, Session, ready_root},
     plan::{
         self, Acknowledgement, ConfirmedPlan, Contents, DryRun, Method, Operation, PlannedFile,
-        PlannedFolder, Request, SAFE_PURGE, check_paths, unpacked,
+        PlannedFolder, Request, SAFE_PURGE, check_paths, purge_path, unpacked,
     },
     proc::Processes,
     run::{self, Outcome, Program},
@@ -225,6 +225,7 @@ fn run_dry_run(
     if !project.is_absolute() {
         return Err("the project path is not absolute".into());
     }
+    let project = purge_path(project);
     let arguments: [&OsStr; 3] = ["purge".as_ref(), project.as_ref(), "--dry-run".as_ref()];
     Ok(run::run(
         &program.path,
@@ -419,6 +420,7 @@ impl Executor<'_> {
             let what = match new {
                 Acknowledgement::NewerVersion => "the program's version has changed",
                 Acknowledgement::ProjectPurge => "it became the purge of a project",
+                Acknowledgement::MemoryUnchecked => "the project's folder is gone",
             };
             return Err(format!("{what} since the preview"));
         }
@@ -584,6 +586,12 @@ impl Executor<'_> {
             access.timeout,
             OUTPUT_LIMIT,
         );
+        // A dry run makes a missing home again and then says that there is no data.
+        if let Some(home) = ready_root(&before.roots, RootKind::ClaudeHome)
+            && let Err(reason) = readable(home)
+        {
+            return unchecked_result(reason);
+        }
         let left = remaining(operation);
         let total = operation.files.len() + operation.folders.len();
         let gone = total - left.len();
@@ -592,32 +600,40 @@ impl Executor<'_> {
         let mut done = judge(gone, total, failure, left, lost(operation, &before));
 
         let again = |path| run_dry_run(&program, path, access.folder, access.timeout);
-        if done.status == Status::Failed && !matches!(output.outcome, Outcome::NotStarted(_)) {
+        let started = !matches!(output.outcome, Outcome::NotStarted(_));
+        if matches!(done.status, Status::Failed | Status::Partial) && started {
             // The purge can have removed only what the inventory does not list.
             let now = again(project).and_then(|output| parse_dry_run(&output));
-            let same = matches!((&operation.method, now),
-                (Method::Purge { dry_run, .. }, Ok(now)) if *dry_run == now);
-            if !same {
+            let same = matches!((&operation.method, &now),
+                (Method::Purge { dry_run, .. }, Ok(now)) if dry_run == now);
+            if done.status == Status::Failed && !same {
                 done.status = Status::Partial;
                 done.reason += "; some of the project's other data is gone or cannot be checked";
+            }
+            if done.status == Status::Partial
+                && let Ok(now) = now
+            {
+                done.leftovers.extend(still_there(&now, project));
+                add_reason(&mut done.reason, &how_to_finish(project));
             }
         } else if done.status == Status::Deleted {
             // Claude Code can leave the entry and the prompts of another spelling of the path, and
             // its dry run then says that nothing is left.
-            let mut spellings = vec![project];
-            for other in operation
-                .sessions
-                .iter()
+            let mut spellings = vec![purge_path(project)];
+            let sessions = operation.sessions.iter();
+            let entries = before.entries.iter().flatten().map(Path::new);
+            for other in sessions
                 .filter_map(|s| s.project.as_deref())
+                .chain(entries)
+                .filter(|other| key(other) == key(project))
+                .map(purge_path)
             {
-                // Not as paths: `d:` and `D:` are equal then.
-                let known = |path: &&Path| path.as_os_str() == other.as_os_str();
-                if key(other) == key(project) && !spellings.iter().any(known) {
+                if !spellings.contains(&other) {
                     spellings.push(other);
                 }
             }
             let (mut still, mut unchecked) = (Vec::new(), None);
-            for path in spellings {
+            for path in &spellings {
                 let output = again(path);
                 let notes = output.as_ref().ok();
                 if let Some(notes) = notes.and_then(|o| nothing_left(o, path, &before.roots)) {
@@ -629,11 +645,21 @@ impl Executor<'_> {
                     continue;
                 }
                 match output.and_then(|output| parse_dry_run(&output)) {
-                    Ok(now) => still.extend(
-                        now.shared()
-                            .map(|item| format!("{item} still has data of {}", path.display())),
-                    ),
+                    Ok(now) => still.extend(still_there(&now, path)),
                     Err(reason) => unchecked = Some(reason),
+                }
+            }
+            match (&before.entries, claude::entries(&before.roots)) {
+                // The plan said that they are unknown.
+                (Err(_), _) => {}
+                (Ok(_), Err(reason)) => unchecked = Some(reason.into()),
+                (Ok(_), Ok(now)) => {
+                    let own = now.iter().filter(|k| key(Path::new(k)) == key(project));
+                    for entry in own {
+                        if !still.iter().any(|line: &String| line.contains(entry)) {
+                            still.push(format!("projects[\"{entry}\"] is still in .claude.json"));
+                        }
+                    }
                 }
             }
             if !still.is_empty() {
@@ -641,6 +667,7 @@ impl Executor<'_> {
                 done.surprise = true;
                 let reason = "not everything was removed from the shared files";
                 add_reason(&mut done.reason, reason);
+                add_reason(&mut done.reason, &how_to_finish(project));
                 done.leftovers.extend(still);
             }
             if let Some(reason) = unchecked {
@@ -657,6 +684,24 @@ impl Executor<'_> {
         }
         checked_roots(operation, done)
     }
+}
+
+/// The settings entry and the prompts that a later dry run still lists.
+fn still_there(now: &DryRun, path: &Path) -> Vec<String> {
+    let line = |item| format!("{item} still has data of {}", path.display());
+    now.shared().map(line).collect()
+}
+
+/// Without its sessions and its settings entry, MASKL does not list the project any more.
+fn how_to_finish(project: &Path) -> String {
+    let project = project.display().to_string();
+    // The user may copy it into a shell, which would read these inside quotes.
+    let command = if project.contains(['"', '$', '`', '%', '!']) {
+        "`claude purge` with its folder".into()
+    } else {
+        format!("`claude purge \"{project}\"`")
+    };
+    format!("MASKL may no longer list the project; to remove the rest, run {command} in a terminal")
 }
 
 /// Whether the operation archives (`true`) or unarchives (`false`) a session.
@@ -762,23 +807,29 @@ fn check_roots(operation: &Operation) -> Result<(), String> {
     let files = operation.files.iter().map(|planned| &planned.root);
     let folders = operation.folders.iter().map(|planned| &planned.root);
     let roots: BTreeSet<_> = files.chain(folders).collect();
-    roots.into_iter().try_for_each(|root| {
-        fs::read_dir(root)
-            .map(drop)
-            .map_err(|error| format!("{} cannot be read: {error}", root.display()))
-    })
+    roots.into_iter().try_for_each(|root| readable(root))
+}
+
+fn readable(root: &Path) -> Result<(), String> {
+    fs::read_dir(root)
+        .map(drop)
+        .map_err(|error| format!("{} cannot be read: {error}", root.display()))
+}
+
+fn unchecked_result(reason: String) -> Done {
+    Done {
+        status: Status::Unknown,
+        reason: format!("the result cannot be checked: {reason}"),
+        leftovers: Vec::new(),
+        surprise: true,
+    }
 }
 
 /// Call it after everything else was checked.
 fn checked_roots(operation: &Operation, done: Done) -> Done {
     match check_roots(operation) {
         Ok(()) => done,
-        Err(reason) => Done {
-            status: Status::Unknown,
-            reason: format!("the result cannot be checked: {reason}"),
-            leftovers: Vec::new(),
-            surprise: true,
-        },
+        Err(reason) => unchecked_result(reason),
     }
 }
 
@@ -807,7 +858,13 @@ fn lost(operation: &Operation, before: &ProviderData) -> Vec<String> {
     let files = others
         .flat_map(|session| &session.files)
         .map(|file| &file.path);
+    let planned: HashSet<_> = operation.files.iter().map(|f| &f.file.path).collect();
+    let memories = before.memories.iter().flat_map(|memory| &memory.files);
+    let memories = memories
+        .map(|file| &file.path)
+        .filter(|path| !planned.contains(path));
     files
+        .chain(memories)
         .chain(operation.kept.iter().map(|kept| &kept.path))
         .filter(|path| is_gone(path))
         .map(|path| format!("{} is gone too, which the plan did not say", path.display()))
@@ -2140,17 +2197,7 @@ fn main() {
             format!("No Claude Code project data found for {project} under {home}.\n")
         };
         let good = sentence(&project, &home);
-        let reply = lab.fixture.path("bin/reply");
-        write(&reply, &good);
-        lab.script("purged", &[format!("complain|{}", reply.display())]);
-        let script = lab.fixture.path("bin/--yes.txt");
-        let copy = format!(
-            "copy|{}|{}\n",
-            lab.fixture.path("bin/purged.txt").display(),
-            lab.fixture.path("bin/--dry-run.txt").display()
-        );
-        let text = fs::read_to_string(&script).unwrap();
-        fs::write(&script, text + &copy).unwrap();
+        nothing_after(&lab);
         let results = lab.execute(&lab.purge(lab.dry_run()));
         assert_eq!(statuses(&results), [Deleted], "{results:?}");
         assert_eq!(results[0].reason, "");
@@ -2303,7 +2350,7 @@ Check that each path belongs to this project, then run `claude purge <path>`.
                 let text = lab.fixture.dry_run(" and memory/", &[], "Something new\n");
                 rewrite(lab, &text);
             }),
-            ("unexpected item", &|lab| {
+            ("settings entry of D:/other", &|lab| {
                 let item = "  config: projects[\"D:/other\"]";
                 rewrite(lab, &lab.fixture.dry_run(" and memory/", &[item], ""));
             }),
@@ -2366,6 +2413,70 @@ Check that each path belongs to this project, then run `claude purge <path>`.
         assert_reason(&results[0], "removed from the shared files");
     }
 
+    /// After `--yes`, the dry run says that nothing is left.
+    fn nothing_after(lab: &Lab) {
+        let (project, home) = (lab.fixture.path("my app"), lab.fixture.home(""));
+        let (project, home) = (project.display(), home.display());
+        let reply = lab.fixture.path("bin/reply");
+        write(
+            &reply,
+            &format!("No Claude Code project data found for {project} under {home}.\n"),
+        );
+        lab.script("purged", &[format!("complain|{}", reply.display())]);
+        let script = lab.fixture.path("bin/--yes.txt");
+        let copy = format!(
+            "copy|{}|{}\n",
+            lab.fixture.path("bin/purged.txt").display(),
+            lab.fixture.path("bin/--dry-run.txt").display()
+        );
+        let text = fs::read_to_string(&script).unwrap();
+        fs::write(&script, text + &copy).unwrap();
+    }
+
+    #[test]
+    fn a_purge_reads_the_settings_and_other_memories_again() {
+        type Prepare = fn(&Lab);
+        let cases: [(Status, &str, Prepare); 4] = [
+            (Deleted, "", |_| {}),
+            // The dry run says nothing about an entry that is still there.
+            (Partial, "claude purge", |lab| {
+                let project = lab.fixture.path("my app");
+                lab.fixture.settings(&[project.to_str().unwrap()]);
+            }),
+            (Unknown, ".claude.json is missing", |lab| {
+                let settings = lab.fixture.home(".claude.json");
+                add(lab, &format!("remove|{}", settings.display()));
+            }),
+            (Deleted, "MEMORY.md is gone too", |lab| {
+                let other = lab.fixture.home("projects/other/memory/MEMORY.md");
+                write(&other, "x");
+                add(lab, &format!("remove|{}", other.display()));
+            }),
+        ];
+        fn add(lab: &Lab, line: &str) {
+            let script = lab.fixture.path("bin/--yes.txt");
+            let text = fs::read_to_string(&script).unwrap();
+            fs::write(&script, format!("{line}\n{text}")).unwrap();
+        }
+        for (status, reason, prepare) in cases {
+            let lab = purge_lab();
+            nothing_after(&lab);
+            prepare(&lab);
+            let results = lab.execute(&lab.purge(lab.dry_run()));
+            assert_eq!(statuses(&results), [status], "{results:?}");
+            assert_reason(&results[0], reason);
+        }
+    }
+
+    #[test]
+    fn the_command_to_finish_a_purge_can_be_copied_safely() {
+        let text = |path: &str| how_to_finish(Path::new(path));
+        assert!(text(r"D:\my app").contains(r#"`claude purge "D:\my app"`"#));
+        for path in [r"D:\$(calc)", r"D:\a`b", r"D:\%TEMP%"] {
+            assert!(!text(path).contains(path));
+        }
+    }
+
     #[test]
     fn a_failed_purge_that_took_the_memory_is_partial() {
         let lab = purge_lab();
@@ -2375,6 +2486,10 @@ Check that each path belongs to this project, then run `claude purge <path>`.
         let results = lab.execute(&lab.purge(lab.dry_run()));
         assert_eq!(statuses(&results), [Partial], "{results:?}");
         assert_reason(&results[0], "code 1: Error: refused");
+        // It names what is still there and how to finish.
+        assert_reason(&results[0], "to remove the rest, run `claude purge \"");
+        let mut left = results[0].leftovers.iter();
+        assert!(left.any(|line| line.contains("history.jsonl still has data of")));
     }
 
     #[test]
@@ -2415,6 +2530,8 @@ Check that each path belongs to this project, then run `claude purge <path>`.
         );
         let results = lab.execute(&plan);
         assert_eq!(statuses(&results), [Unknown], "{results:?}");
+        // A dry run would make the home again.
+        assert!(lab.log().last().unwrap().ends_with("--yes"));
         let [_, claude] = lab.fixture.collect();
         assert!(claude.notes[0].contains("home is missing"));
     }

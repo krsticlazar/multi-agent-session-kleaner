@@ -2,6 +2,7 @@
 //! planner works on a fresh inventory, and the only function that looks at the disk is `check_paths`.
 
 use crate::{
+    claude::folder_name,
     codex,
     inventory::{ProviderData, key},
     model::{
@@ -71,6 +72,8 @@ pub enum Acknowledgement {
     NewerVersion,
     /// A purge removes more than sessions: memory, prompts and the project's settings.
     ProjectPurge,
+    /// Without the project's folder, nobody can say whether a worktree uses the memory that goes.
+    MemoryUnchecked,
 }
 
 /// Read-only: its contents can be seen, but not changed.
@@ -606,7 +609,7 @@ pub fn plan(
                 }
             };
             match result {
-                Ok(operation) => {
+                Ok((operation, warnings)) => {
                     plan.warnings.push(operation.memory.clone());
                     if let Method::Purge { dry_run, .. } = &operation.method {
                         let notes = dry_run.notes.iter();
@@ -614,6 +617,11 @@ pub fn plan(
                             .extend(notes.map(|note| format!("Claude Code says: {note}")));
                     }
                     plan.acknowledgements.push(Acknowledgement::ProjectPurge);
+                    if warnings.memory_unchecked.is_some() {
+                        plan.acknowledgements.push(Acknowledgement::MemoryUnchecked);
+                    }
+                    plan.warnings.extend(warnings.memory_unchecked);
+                    plan.warnings.extend(warnings.others);
                     plan.operations.push(operation);
                 }
                 Err(reasons) => block(project.display().to_string(), reasons),
@@ -1102,6 +1110,26 @@ fn unexplained(line: &str) -> Option<String> {
     (!explained).then(|| line.replace(char::is_control, "\u{fffd}"))
 }
 
+/// How a project is named to `claude purge`. For `d:`, its dry run lists one data folder twice, and
+/// its answers always have `\`. A purge with `D:` also takes what is recorded with `d:`.
+pub fn purge_path(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.into();
+    };
+    let mut text = text.replace('/', "\\");
+    if text.as_bytes().get(1) == Some(&b':') {
+        text[..1].make_ascii_uppercase();
+    }
+    text.into()
+}
+
+/// What the user must know about a purge in addition to its operation.
+struct PurgeWarnings {
+    /// Must be accepted on its own.
+    memory_unchecked: Option<String>,
+    others: Vec<String>,
+}
+
 /// The scope comes from the dry run. The inventory is only used to check and describe it.
 fn purge(
     data: &ProviderData,
@@ -1110,7 +1138,7 @@ fn purge(
     project: &Project,
     dry_run: &DryRun,
     check_paths: PathCheck,
-) -> Result<Operation, Vec<String>> {
+) -> Result<(Operation, PurgeWarnings), Vec<String>> {
     let mut members = Vec::new();
     // Each reason once, with the sessions that have it.
     let mut found: Vec<(String, Vec<&str>)> = Vec::new();
@@ -1139,11 +1167,26 @@ fn purge(
         ids => format!("{} sessions: {reason} ({})", ids.len(), ids.join(", ")),
     });
     let mut reasons: Vec<_> = grouped.collect();
+    if reasons.is_empty() {
+        reasons.extend(data.blocked.iter().cloned());
+        reasons.dedup();
+    }
+    let one = |reason: String| vec![reason];
+    // Its data would go too.
+    let inside = key(path) + "\\";
+    let below = |other: &Path| key(other).starts_with(&inside);
+    let projects = data.projects.iter().filter_map(|p| p.path.as_deref());
+    reasons.extend(projects.clone().filter(|p| below(p)).map(|p| {
+        format!(
+            "{} is below this folder and has sessions. Delete or purge it first",
+            p.display()
+        )
+    }));
     if !reasons.is_empty() {
         return Err(reasons);
     }
-    let one = |reason: String| vec![reason];
-    let argument = path
+    let argument = purge_path(path);
+    let argument = argument
         .to_str()
         .filter(|path| Path::new(path).is_absolute() && !path.contains(char::is_control))
         .ok_or_else(|| one("the project path cannot be passed to Claude Code".into()))?;
@@ -1176,7 +1219,15 @@ fn purge(
                         transcripts.push((folder, false));
                         true
                     }
-                    (Some(_), _) => false,
+                    (Some(_), description) => {
+                        if description.ends_with("; any memory kept elsewhere stays") {
+                            reasons.push(
+                                "a folder below this one has memory of its own; purge that one first"
+                                    .into(),
+                            );
+                        }
+                        false
+                    }
                     (None, _) => folders.iter().any(|folder| is(&folder.path, value)),
                 }
             }
@@ -1188,11 +1239,21 @@ fn purge(
                     "the project's entry in .claude.json is removed: trust, history, MCP servers"
                         .into(),
                 );
-                name.is_some_and(|name| is(Path::new(name), path))
+                if let Some(other) = name.filter(|name| !is(Path::new(name), path)) {
+                    // The main repository's, if this is a subfolder or a worktree of it.
+                    reasons.push(format!(
+                        "the purge would also remove the settings entry of {other}"
+                    ));
+                    continue;
+                }
+                name.is_some()
             }
             ItemKind::Filter => {
+                let count = item.description.split_once(" prompt(s)");
+                let count = count.map_or("all", |(count, _)| count);
                 shared_changes.push(format!(
-                    "the prompts typed in this project are removed from {}",
+                    "{count} prompt(s) typed in this folder and in every folder below it are \
+                     removed from {}",
                     item.value
                 ));
                 is(value, &home.join("history.jsonl"))
@@ -1241,6 +1302,7 @@ fn purge(
         }
     }
     let mut memory_goes = false;
+    let entries = data.entries.iter().flatten().map(Path::new);
 
     let mut others: BTreeSet<String> = BTreeSet::new();
     for &(folder, goes) in &transcripts {
@@ -1256,6 +1318,17 @@ fn purge(
         }
         if shared && goes {
             reasons.push("the dry run removes memory that another project shares".into());
+        } else if goes {
+            // Claude Code says nothing if the other project has no sessions.
+            let same_folder = |other: &&Path| {
+                !is(other, path) && folder_name(other).eq_ignore_ascii_case(&folder_name(path))
+            };
+            if let Some(other) = projects.clone().chain(entries.clone()).find(same_folder) {
+                reasons.push(format!(
+                    "the dry run removes memory that {} shares, because its name is similar",
+                    other.display()
+                ));
+            }
         }
         let listed_sessions = data.projects.iter().flat_map(|project| &project.sessions);
         let unproven = listed_sessions.flat_map(|session| &session.kept);
@@ -1347,14 +1420,52 @@ fn purge(
     if ready_root(&data.roots, RootKind::ClaudeTemp).is_none() {
         leftovers.push("files in Claude Code's temp folder stay".into());
     }
-    let memory = if memory_goes {
-        "Project memory is DELETED. If this is a Git repository, its subfolders and worktrees use \
-         the same memory and lose it too."
-    } else {
-        "Project memory is KEPT. If this is a Git repository, its subfolders and worktrees use the \
-         same memory."
+    let memory = match transcripts.iter().find(|(_, goes)| *goes) {
+        Some((folder, _)) => format!(
+            "Project memory is DELETED. It is in {}. If this is a Git repository, its subfolders and \
+             worktrees use the same memory and lose it too. Folders with a similar name, such as \
+             my-app and my_app, also use the same one. MASKL knows of no other here.",
+            folder.join("memory").display()
+        ),
+        None => {
+            "Project memory is KEPT. If this is a Git repository, its subfolders and worktrees \
+                 use the same memory."
+                .into()
+        }
     };
-    Ok(Operation {
+    let mut warnings = PurgeWarnings {
+        memory_unchecked: None,
+        others: Vec::new(),
+    };
+    let missing = match project.folder_missing {
+        Some(false) => None,
+        Some(true) => Some("This folder no longer exists"),
+        None => Some("This folder was not checked"),
+    };
+    if let Some(missing) = missing.filter(|_| memory_goes) {
+        let memory = purged_memory(&files, &transcripts);
+        warnings.memory_unchecked = Some(format!(
+            "{missing}, so MASKL cannot check whether a Git worktree elsewhere uses this memory. \
+             Purge deletes these memory files: {memory}"
+        ));
+    }
+    if let Err(reason) = data.entries {
+        warnings.others.push(format!(
+            "MASKL could not check completely which projects are below this folder or share its \
+             memory: {reason}"
+        ));
+    }
+    if dry_run.items.iter().any(|i| i.kind == ItemKind::Filter) {
+        let mut seen = HashSet::new();
+        let known = entries.filter(|p| below(p) && seen.insert(key(p)));
+        warnings.others.extend(known.map(|p| {
+            format!(
+                "{} is below this folder, so the prompts typed there are removed too",
+                p.display()
+            )
+        }));
+    }
+    let operation = Operation {
         sessions: planned(&members),
         method: Method::Purge {
             command: ["claude", "purge", argument, "--yes"]
@@ -1365,11 +1476,26 @@ fn purge(
         reclaimed: total(&files),
         files,
         folders: purged_folders,
-        memory: memory.into(),
+        memory,
         shared_changes,
         kept,
         leftovers,
-    })
+    };
+    Ok((operation, warnings))
+}
+
+/// The paths of the memory files, in one line.
+fn purged_memory(files: &[PlannedFile], transcripts: &[(&Path, bool)]) -> String {
+    let memory = |path: &Path| {
+        let mut going = transcripts.iter().filter(|(_, goes)| *goes);
+        going.any(|(folder, _)| path.starts_with(folder.join("memory")))
+    };
+    let paths = files.iter().map(|planned| &planned.file.path);
+    let paths: Vec<_> = paths
+        .filter(|path| memory(path))
+        .map(|path| path.display().to_string())
+        .collect();
+    paths.join(", ")
 }
 
 #[cfg(test)]
@@ -1504,8 +1630,21 @@ pub mod tests {
             write(&path, &format!("{row}\n"));
         }
 
+        /// `.claude.json` with these projects, and with a secret in each.
+        pub fn settings(&self, projects: &[&str]) {
+            let entry = serde_json::json!({"mcpServers": {"x": {"env": {"TOKEN": "SECRET"}}}});
+            let entries = projects
+                .iter()
+                .map(|path| (path.to_string(), entry.clone()));
+            let entries: serde_json::Map<_, _> = entries.collect();
+            let settings = serde_json::json!({"userID": "SECRET", "projects": entries});
+            write(&self.home(".claude.json"), &settings.to_string());
+        }
+
         /// A with a subagent and data in every place, and B in the same project.
         pub fn claude_project(&self) {
+            fs::create_dir_all(self.path("my app")).unwrap();
+            self.settings(&[]);
             self.claude("my app", A);
             self.claude("my app", B);
             let agent = serde_json::json!({"type": "user", "sessionId": A, "agentId": "a1"});
@@ -2265,8 +2404,6 @@ pub mod tests {
             assert_blocked(&plan, path, reason);
         };
         for item in [
-            // The main repository of a worktree.
-            "  config: projects[\"D:/other\"]".into(),
             "  config: mcpServers".into(),
             format!("  dir:    {}", shown(&format!("tasks/{C}"))),
             format!("  dir:    {}", shown("projects/other")),
@@ -2278,6 +2415,12 @@ pub mod tests {
             let text = fixture.dry_run(" and memory/", &[&item], "");
             blocked(&text, "unexpected item");
         }
+        // The main repository of a worktree.
+        let item = "  config: projects[\"D:/other\"]";
+        let text = fixture.dry_run(" and memory/", &[item], "");
+        blocked(&text, "also remove the settings entry of D:/other");
+        let elsewhere = " and memory/; any memory kept elsewhere stays";
+        blocked(&fixture.dry_run(elsewhere, &[], ""), "purge that one first");
         // The same project with another drive letter. A third entry of the same spelling is not
         // that.
         let config = |path: &str| format!("  config: projects[\"{path}\"]");
@@ -2323,6 +2466,104 @@ pub mod tests {
         write(&fixture.home("projects/p/notes.txt"), "x");
         let [_, data] = fixture.collect();
         assert_blocked(&purge(&data, TESTED_CLAUDE[1], &good), path, "not known");
+    }
+
+    #[test]
+    fn purge_paths_have_one_form() {
+        for (path, expected) in [
+            ("d:/x/My app", r"D:\x\My app"),
+            (r"D:\x", r"D:\x"),
+            (r"\\server\x", r"\\server\x"),
+        ] {
+            // Not as paths, because `d:` and `D:` are equal then.
+            assert_eq!(purge_path(Path::new(path)).as_os_str(), expected);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn other_projects_can_block_a_purge_or_are_named_in_its_plan() {
+        let fixture = Fixture::new();
+        fixture.claude_project();
+        let project = fixture.path("my app");
+        let item = project.to_str().unwrap();
+        let shown = |name: &str| fixture.path(name).display().to_string();
+        let purge = |data: &ProviderData, memory: &str| {
+            let dry_run = DryRun::parse(&fixture.dry_run(memory, &[], ""), "");
+            let project = &project;
+            tested(data, Request::Purge { project, dry_run })
+        };
+        let gone = " and memory/";
+        let [_, mut data] = fixture.collect();
+        let plan = purge(&data, gone);
+        assert_eq!(plan.acknowledgements, [Acknowledgement::ProjectPurge]);
+        assert_eq!(plan.warnings.len(), 1);
+        let operation = &plan.operations[0];
+        let memory = fixture.home("projects/p/memory").display().to_string();
+        assert!(operation.memory.contains(&memory) && operation.memory.contains("my_app"));
+        let prompts = &operation.shared_changes[1];
+        assert!(prompts.starts_with("2 prompt(s) typed in this folder and in every folder below"));
+
+        // What blocks every session blocks the project once.
+        data.blocked = vec!["reason".into(), "reason".into()];
+        assert_eq!(purge(&data, gone).blocked[0].reasons, ["reason"]);
+        let [_, data] = collect(&fixture.env(), claude_in_node);
+        assert!(!data.blocked.is_empty());
+
+        // A similar name matters only if the memory goes, a longer one never.
+        fixture.settings(&[&shown("MY-APP"), &shown("my app 2"), &shown("my")]);
+        let [_, data] = fixture.collect();
+        assert_blocked(&purge(&data, gone), item, "MY-APP shares");
+        assert_eq!(purge(&data, "").blocked, []);
+        assert_eq!(purge(&data, "").warnings.len(), 1);
+
+        // A project below it, once for both spellings, and then with a session.
+        let below = shown("my app/sub");
+        fixture.settings(&[&below, &below.replace('\\', "/")]);
+        let [_, data] = fixture.collect();
+        let plan = purge(&data, gone);
+        assert_eq!((plan.operations.len(), plan.warnings.len()), (1, 2));
+        assert!(plan.warnings[1].ends_with("the prompts typed there are removed too"));
+        fixture.claude("my app/sub", C);
+        let [_, data] = fixture.collect();
+        let reason = format!("{below} is below this folder and has sessions");
+        assert_blocked(&purge(&data, ""), item, &reason);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_purge_says_what_it_cannot_check() {
+        let fixture = Fixture::new();
+        fixture.claude_project();
+        let project = &fixture.path("my app");
+        let purge = |data: &ProviderData, memory: &str| {
+            let dry_run = DryRun::parse(&fixture.dry_run(memory, &[], ""), "");
+            tested(data, Request::Purge { project, dry_run })
+        };
+        write(&fixture.home(".claude.json"), "{\"projects\": SECRET");
+        let [_, data] = fixture.collect();
+        let plan = purge(&data, "");
+        assert_eq!((plan.operations.len(), plan.warnings.len()), (1, 2));
+        assert!(plan.warnings[1].contains("could not check completely"));
+        assert!(!format!("{plan:?}").contains("SECRET"));
+
+        fixture.settings(&[]);
+        fs::remove_dir(project).unwrap();
+        let [_, mut data] = fixture.collect();
+        let both = [
+            Acknowledgement::ProjectPurge,
+            Acknowledgement::MemoryUnchecked,
+        ];
+        for (missing, text) in [(Some(true), "no longer exists"), (None, "not checked")] {
+            data.projects[0].folder_missing = missing;
+            let plan = purge(&data, " and memory/");
+            assert_eq!(plan.acknowledgements, both);
+            assert!(plan.confirm(&both[..1]).is_none() && plan.confirm(&both).is_some());
+            assert!(plan.warnings[1].contains(text));
+            assert!(plan.warnings[1].ends_with("MEMORY.md"));
+            // The memory stays.
+            assert_eq!(purge(&data, "").acknowledgements, both[..1]);
+        }
     }
 
     #[test]
