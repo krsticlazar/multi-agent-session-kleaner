@@ -77,28 +77,32 @@ fn resolve(provider: Provider, search: &OsStr, excluded: &[&Path]) -> io::Result
         dir.is_absolute() && fs::canonicalize(dir).is_ok_and(|dir| !excluded.contains(&dir))
     });
     for dir in dirs {
-        let name = match provider {
-            Provider::Claude => "claude",
-            Provider::Codex => "codex",
+        // npm puts a `.cmd` on PATH, which needs a shell, so the program behind it is run instead.
+        // shortcut: npm's x64 layouts only, extend it when another layout is in use.
+        let (name, behind) = match provider {
+            Provider::Claude => (
+                "claude",
+                r"node_modules\@anthropic-ai\claude-code\bin\claude.exe",
+            ),
+            Provider::Codex => (
+                "codex",
+                r"node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe",
+            ),
         };
         let program = dir.join(format!("{name}.exe"));
         if program.is_file() {
             return Ok(program);
         }
-        // npm's `codex.cmd` needs a shell, so the program behind it is run instead.
-        // shortcut: npm's nested x64 package only, extend it when another layout is in use.
-        // shortcut: other scripts, such as an npm `claude.cmd`, are passed over.
-        if provider == Provider::Codex && dir.join("codex.cmd").is_file() {
-            let native = dir.join(
-                r"node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe",
-            );
+        let shim = dir.join(format!("{name}.cmd"));
+        if shim.is_file() {
+            let native = dir.join(behind);
             // Do not fall through to a later install than the one the user's terminal runs.
             return if native.is_file() {
                 Ok(native)
             } else {
                 Err(io::Error::new(
                     io::ErrorKind::NotFound,
-                    format!("no codex.exe behind {}", dir.join("codex.cmd").display()),
+                    format!("no {name}.exe behind {}", shim.display()),
                 ))
             };
         }
@@ -546,6 +550,29 @@ fn main() {
         assert_eq!(
             find(Provider::Codex, &[&npm, &bin]).unwrap(),
             native.join("codex.exe")
+        );
+
+        // The same rule for npm's `claude.cmd`.
+        fs::write(npm.join("claude.cmd"), "").unwrap();
+        let error = find(Provider::Claude, &[&npm, &bin]).unwrap_err();
+        assert!(error.to_string().contains("claude.cmd"), "{error}");
+        let native = npm.join("node_modules/@anthropic-ai/claude-code/bin");
+        fs::create_dir_all(&native).unwrap();
+        // npm's package holds a text file there until its install script has run.
+        let placeholder = native.join("claude.exe");
+        fs::write(&placeholder, "echo \"Error: not installed.\" >&2\nexit 1\n").unwrap();
+        assert_eq!(find(Provider::Claude, &[&npm, &bin]).unwrap(), placeholder);
+        let output = run(&placeholder, &["--version"], &work, VERSION_TIMEOUT, 100);
+        assert!(
+            matches!(output.outcome, Outcome::NotStarted(_)),
+            "{output:?}"
+        );
+        assert_eq!(version(Provider::Claude, &placeholder, &work), None);
+        // A `claude.exe` in the same folder comes before the shim.
+        fs::write(npm.join("claude.exe"), "").unwrap();
+        assert_eq!(
+            find(Provider::Claude, &[&npm, &bin]).unwrap(),
+            npm.join("claude.exe")
         );
     }
 }
