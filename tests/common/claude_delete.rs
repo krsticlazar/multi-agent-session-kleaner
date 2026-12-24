@@ -634,6 +634,130 @@ fn deletes_one_session(driver: Driver) {
     crate::assert_isolated(&sandbox, &files, &targets);
 }
 
+/// A subagent spawns a subagent of its own; deleting the session takes the files of both levels.
+#[test]
+#[ignore]
+fn claude_executor_deletes_nested_subagents() {
+    let sandbox = Sandbox::new().unwrap();
+    crate::version("claude");
+    let root = sandbox.root();
+    let folder = root.join("project").join("nested");
+    fs::create_dir(&folder).unwrap();
+    let marker = format!("marker-A-{:016x}", RandomState::new().hash_one(root));
+    let kept = format!("marker-B-{:016x}", RandomState::new().hash_one(root));
+    // Each prompt is what tells the three conversations apart.
+    let prompts = [
+        main_prompt(&marker),
+        format!("Subagent of {marker}"),
+        format!("Nested subagent of {marker}"),
+    ];
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (log, levels) = (Arc::clone(&bodies), prompts.clone());
+    let mock = mock::Mock::start_with(move |body| {
+        log.lock().unwrap().push(body.to_owned());
+        // Side requests, such as titles, carry no tools.
+        if !body.contains(r#""name":"Read""#) {
+            return None;
+        }
+        // A conversation also quotes the prompt it gave its child, never its parent's.
+        let level = levels.iter().position(|prompt| body.contains(prompt))?;
+        let prompt = levels.get(level + 1)?;
+        let id = format!("toolu_level_{level}");
+        (!body.contains(&format!(r#""tool_use_id":"{id}""#))).then(|| {
+            let input = format!(
+                r#"{{"description":"Disposable subagent","prompt":"{prompt}","subagent_type":"general-purpose","run_in_background":false}}"#
+            );
+            mock::tool_call(&id, "Agent", &input)
+        })
+    })
+    .unwrap();
+    let url = mock.url();
+
+    let mut files = snapshot(root).unwrap();
+    let mut sessions = Vec::new();
+    for (label, prompt) in [("A", prompts[0].clone()), ("B", main_prompt(&kept))] {
+        assert_answered(&claude(&sandbox, &folder, &url, &[], &prompt));
+        let after = snapshot(root).unwrap();
+        print_diff(&format!("session {label}"), &files, &after);
+        sessions.push(new_session(label, root, &files, &after));
+        files = after;
+    }
+    crate::assert_isolated(&sandbox, &files, &[]);
+    let [a, b] = sessions.as_slice() else {
+        unreachable!()
+    };
+
+    // The nested subagent ran and its parent got an answer, not a refusal.
+    let sent = std::mem::take(&mut *bodies.lock().unwrap());
+    assert!(
+        sent.iter()
+            .any(|body| body.contains(&prompts[2]) && !body.contains(&prompts[1])),
+        "no nested subagent ran"
+    );
+    let owned = owned_paths(a, [b, b], &files);
+    let subagents = a.project.join(&a.id).join("subagents");
+    for prompt in &prompts[1..] {
+        let transcripts: Vec<_> = owned
+            .iter()
+            .filter(|path| {
+                path.starts_with(&subagents)
+                    && path.extension().is_some_and(|ext| ext == "jsonl")
+                    && fs::read_to_string(root.join(path))
+                        .unwrap()
+                        .lines()
+                        .next()
+                        .is_some_and(|line| line.contains(prompt.as_str()))
+            })
+            .collect();
+        assert_eq!(transcripts.len(), 1, "transcript of {prompt:?}");
+        let meta = transcripts[0].with_extension("meta.json");
+        let text = fs::read_to_string(root.join(&meta)).unwrap();
+        println!("\n{}\n{}\n{text}", transcripts[0].display(), meta.display());
+    }
+
+    let env = crate::claude_env(&url);
+    let answer = executor::run(
+        &sandbox,
+        Driver::Executor,
+        "claude",
+        &[&a.id],
+        Mode::Execute,
+        &env,
+    );
+    let after = snapshot(root).unwrap();
+    print_diff("executor", &files, &after);
+    answer.assert_deleted(1);
+    let result = diff(&files, &after);
+    assert_eq!(result.removed, owned);
+    assert_eq!(result.added, Vec::<PathBuf>::new());
+    assert_eq!(result.changed, Vec::<PathBuf>::new());
+    for needle in [&a.id, &marker] {
+        let left = mentions(root, &after, needle);
+        assert!(left.is_empty(), "A is still in {left:?}");
+    }
+
+    for (session, resumes) in [(b, true), (a, false)] {
+        bodies.lock().unwrap().clear();
+        let output = claude(
+            &sandbox,
+            &folder,
+            &url,
+            &["--resume", &session.id],
+            "Continue.",
+        );
+        let sent = bodies.lock().unwrap();
+        assert!(!sent.iter().any(|body| body.contains(&marker)));
+        if resumes {
+            assert_answered(&output);
+            assert!(sent.iter().any(|body| body.contains(&main_prompt(&kept))));
+        } else {
+            assert!(!output.status.success(), "the deleted session resumed");
+        }
+    }
+    crate::assert_isolated(&sandbox, &snapshot(root).unwrap(), &[&a.id]);
+}
+
 fn can_link(root: &Path) -> bool {
     let probe = root.join("link-probe");
     #[cfg(windows)]
