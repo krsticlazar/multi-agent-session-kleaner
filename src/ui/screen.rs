@@ -1088,7 +1088,7 @@ pub fn problem(ui: &mut Ui, color: Color32, text: &str) {
     });
 }
 
-/// What runs, storage that cannot be read, and what the inventory could not see. `true` if the user
+/// Storage that cannot be read, what runs, and what the inventory could not see. `true` if the user
 /// wants to check again.
 fn problems(ui: &mut Ui, loaded: &Loaded, scanning: bool) -> bool {
     // A provider that is not there is not an error; the empty list says so.
@@ -1119,13 +1119,13 @@ fn problems(ui: &mut Ui, loaded: &Loaded, scanning: bool) -> bool {
             .min_scrolled_height(0.0)
             .max_height(if low { theme::CONTROL_HEIGHT } else { 52.0 })
             .show(ui, |ui| {
+                for error in &errors {
+                    problem(ui, theme::INTERRUPTED, error);
+                }
                 if !running.is_empty() {
                     let running = running.join(". Also, ");
                     let text = format!("Sessions that are or may be open are blocked: {running}.");
                     problem(ui, theme::WAITING, &text);
-                }
-                for error in &errors {
-                    problem(ui, theme::INTERRUPTED, error);
                 }
                 for note in notes {
                     problem(ui, theme::WAITING, &format!("Note: {note}"));

@@ -204,10 +204,15 @@ impl Processes {
                     RunningKind::Unreadable
                 } else if matches!(process.name.as_str(), "node" | "bun") {
                     RunningKind::MaybeClaude
-                } else if process.is_server()
-                    // Claude Code's supervisor of background sessions.
-                    || process.args.get(1).is_some_and(|arg| arg == "daemon")
-                {
+                } else if match provider {
+                    // The supervisor of background sessions.
+                    Provider::Claude => process.args.get(1).is_some_and(|arg| arg == "daemon"),
+                    // Stricter than `is_server`, because a prompt can have "-server" in it too.
+                    Provider::Codex => process
+                        .args
+                        .iter()
+                        .any(|arg| arg.ends_with("-server") && !arg.contains(char::is_whitespace)),
+                } {
                     RunningKind::Server
                 } else {
                     RunningKind::Terminal
@@ -604,6 +609,24 @@ pub mod tests {
             all += &format!("{running:?} {texts:?}");
         }
         assert!(all.contains("claude") && !all.contains("SECRET"), "{all}");
+
+        // A search helper and prompts only look like servers.
+        const PROMPT: &str = "fix the web-server";
+        let codex = running([process(r"C:\npm\codex.exe", &["codex", PROMPT])]);
+        let claude = running([
+            process(CLI, &["claude.exe", "rg", "--ant-search-server"]),
+            process(CLI, &["claude", PROMPT]),
+        ]);
+        for (provider, processes) in [(Provider::Claude, &claude), (Provider::Codex, &codex)] {
+            let running = processes.running(provider);
+            assert!(!running.is_empty() && running.iter().all(|r| r.kind == Terminal));
+        }
+        // The label changes nothing about what blocks.
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join(LOCKS)).unwrap();
+        let mut inventory = inventory();
+        codex.set_codex_states(Some(temp.path()), &mut inventory);
+        assert_eq!(states(&inventory), [RunState::Unknown; 3]);
         assert_eq!(none().running(Provider::Codex), []);
         assert_eq!(Processes(None).running(Provider::Claude), []);
     }
