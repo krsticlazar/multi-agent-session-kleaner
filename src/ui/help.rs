@@ -1,4 +1,4 @@
-//! The Information and "Delete on server" pages. Both show parts of the README, which is embedded,
+//! The Information and "Delete on server" pages. Both show parts of docs/GUIDE.md. It is embedded,
 //! so there is no second text that could differ from it. Information also shows the third-party
 //! notices, because an update replaces only the exe.
 
@@ -8,7 +8,7 @@ use eframe::egui::{self, FontId, RichText, Ui, vec2};
 
 use super::{fonts, icons, screen::problem, theme, widgets};
 
-const README: &str = include_str!("../../README.md");
+const GUIDE: &str = include_str!("../../docs/GUIDE.md");
 const NOTICES: &str = include_str!("../../THIRD-PARTY-NOTICES.txt");
 const SERVER: &str = "Delete on server";
 /// Longer lines are hard to read.
@@ -43,9 +43,9 @@ struct Section {
     blocks: Vec<Block>,
 }
 
-/// Reads the Markdown that the README uses, one section for each `##`.
+/// Reads the Markdown that the guide uses, one section for each `##`.
 // shortcut: a paragraph or an item must be one line, and there is no bold text or code block; add
-// them when the README needs them.
+// them when the guide needs them.
 fn parse(text: &str) -> Vec<Section> {
     let mut sections = vec![Section {
         title: "About MASKL".into(),
@@ -165,7 +165,7 @@ pub struct Help {
 
 impl Help {
     pub fn new() -> Self {
-        let mut sections = parse(README);
+        let mut sections = parse(GUIDE);
         sections.push(notices());
         Self {
             sections,
@@ -293,7 +293,7 @@ impl Help {
     }
 }
 
-/// The introduction of the README's section and the part for one provider.
+/// The introduction of the guide's section and the part for one provider.
 fn server_blocks(sections: &[Section], claude: bool) -> Vec<&Block> {
     let wanted = if claude { "Anthropic:" } else { "OpenAI:" };
     let mut shown = true;
@@ -431,8 +431,8 @@ mod tests {
     }
 
     #[test]
-    fn the_readme_has_every_required_section_in_a_form_the_app_can_show() {
-        let sections = parse(README);
+    fn the_guide_has_every_required_section_in_a_form_the_app_can_show() {
+        let sections = parse(GUIDE);
         let of = |title: &str| {
             let section = sections.iter().find(|section| section.title == title);
             let section = section.unwrap_or_else(|| panic!("no section {title:?}"));
@@ -494,8 +494,8 @@ mod tests {
         );
 
         // Markdown that `parse` does not know would show its signs.
-        assert!(!README.contains("**") && !README.contains("```"));
-        let lines: Vec<_> = README.lines().collect();
+        assert!(!GUIDE.contains("**") && !GUIDE.contains("```"));
+        let lines: Vec<_> = GUIDE.lines().collect();
         for pair in lines.windows(2) {
             let plain = |line: &str| line.starts_with(char::is_alphanumeric);
             assert!(!plain(pair[1]) || pair[0].is_empty(), "{:?}", pair[1]);
@@ -549,17 +549,17 @@ mod tests {
     }
 
     #[test]
-    fn the_readme_names_the_tested_versions() {
+    fn the_guide_names_the_tested_versions() {
         use crate::plan::{TESTED_CLAUDE, TESTED_CODEX};
         for (name, [oldest, newest]) in [("Codex", TESTED_CODEX), ("Claude Code", TESTED_CLAUDE)] {
             let row = format!("| {name} | {oldest} | {newest} |");
-            assert!(README.contains(&row), "{row}");
+            assert!(GUIDE.contains(&row), "{row}");
         }
     }
 
     #[test]
     fn delete_on_server_has_one_provider_one_button_and_no_command() {
-        let sections = parse(README);
+        let sections = parse(GUIDE);
         for (claude, own, other, page) in [
             (
                 false,
