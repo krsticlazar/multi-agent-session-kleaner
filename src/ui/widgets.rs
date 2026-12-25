@@ -4,9 +4,8 @@
 use std::{sync::Arc, time::Duration};
 
 use eframe::egui::{
-    self, Align, Color32, Direction, FontId, Galley, Id, Key, Layout, Margin, Painter, Rect,
-    Response, RichText, Role, Sense, Shape, Stroke, StrokeKind, Ui, WidgetInfo, pos2,
-    style::ScrollAnimation, vec2,
+    self, Align, Color32, FontId, Galley, Id, Key, Layout, Margin, Painter, Rect, Response,
+    RichText, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, style::ScrollAnimation, vec2,
 };
 
 use super::{fonts, icons, motion, theme};
@@ -33,11 +32,12 @@ fn paint_parts(painter: &Painter, rect: Rect, parts: &[&Arc<Galley>], gap: f32, 
     }
 }
 
+/// The gap to the control keeps the ring visible on red and on the accent.
 pub fn focus_ring(painter: &Painter, rect: Rect, radius: egui::CornerRadius) {
     painter.rect_stroke(
-        rect.expand(1.0),
+        rect.expand(2.0),
         radius,
-        Stroke::new(1.5, theme::ACCENT),
+        Stroke::new(2.0, theme::ACCENT),
         StrokeKind::Outside,
     );
 }
@@ -78,28 +78,9 @@ pub fn scroll_keys(ui: &Ui) {
     }
 }
 
-/// With `glass` the canvas is translucent so the OS backdrop (Mica) shows through.
-pub fn paint_backdrop(painter: &Painter, rect: Rect, glass: bool) {
-    let tint = |c: Color32| {
-        if glass {
-            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 110)
-        } else {
-            c
-        }
-    };
-    let canvas = tint(theme::CANVAS);
-    let top = Rect::from_min_size(rect.min, vec2(rect.width(), rect.height() * 0.4));
-    // Below the gradient only: translucent layers must not overlap or the seam shows.
-    painter.rect_filled(
-        Rect::from_min_max(pos2(rect.left(), top.bottom()), rect.max),
-        0,
-        canvas,
-    );
-    painter.add(Shape::gradient_rect(
-        top,
-        Direction::TopDown,
-        [tint(theme::BACKDROP_TOP), canvas],
-    ));
+/// Solid, also where Windows would show the wallpaper through the window: it would tint the grey.
+pub fn paint_backdrop(painter: &Painter, rect: Rect) {
+    painter.rect_filled(rect, 0, theme::CANVAS);
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -157,6 +138,7 @@ fn named_control(
         response.id.with("press"),
         response.is_pointer_button_down_on(),
     );
+    let (accent, danger) = (theme::accent_states(), theme::danger_states());
     let (rest, over, down, stroke_rest, stroke_over, text_rest, text_over) = match kind {
         Kind::Secondary => (
             theme::CONTROL,
@@ -168,18 +150,18 @@ fn named_control(
             theme::TEXT_PRIMARY,
         ),
         Kind::Primary => (
-            theme::ACCENT,
-            theme::ACCENT.lerp_to_gamma(Color32::WHITE, 0.12),
-            theme::ACCENT.lerp_to_gamma(Color32::BLACK, 0.12),
+            accent[0],
+            accent[1],
+            accent[2],
             Color32::TRANSPARENT,
             Color32::TRANSPARENT,
             theme::ON_ACCENT,
             theme::ON_ACCENT,
         ),
         Kind::Danger => (
-            theme::DANGER,
-            theme::DANGER.lerp_to_gamma(Color32::BLACK, 0.12),
-            theme::DANGER.lerp_to_gamma(Color32::BLACK, 0.24),
+            danger[0],
+            danger[1],
+            danger[2],
             Color32::TRANSPARENT,
             Color32::TRANSPARENT,
             theme::TEXT_PRIMARY,
@@ -195,19 +177,18 @@ fn named_control(
             theme::TEXT_PRIMARY,
         ),
     };
-    let fill = rest.lerp_to_gamma(over, hover).lerp_to_gamma(down, press);
-    let outline = stroke_rest.lerp_to_gamma(stroke_over, hover);
+    let mut fill = rest.lerp_to_gamma(over, hover).lerp_to_gamma(down, press);
+    let mut outline = stroke_rest.lerp_to_gamma(stroke_over, hover);
+    let mut color = text_rest.lerp_to_gamma(text_over, hover);
+    if !enabled {
+        fill = if ghost { rest } else { theme::CANVAS };
+        (outline, color) = (Color32::TRANSPARENT, theme::TEXT_TERTIARY);
+    }
     let radius = if ghost { theme::R_SM } else { theme::R_MD };
     let painter = ui.painter();
     painter.rect_filled(rect, radius, fill);
     painter.rect_stroke(rect, radius, Stroke::new(1.0, outline), StrokeKind::Inside);
-    paint_parts(
-        painter,
-        rect,
-        &parts,
-        gap,
-        text_rest.lerp_to_gamma(text_over, hover),
-    );
+    paint_parts(painter, rect, &parts, gap, color);
     if response.has_focus() {
         focus_ring(painter, rect, radius);
     }
@@ -273,6 +254,68 @@ pub fn help(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui)) {
                     add(ui);
                 });
         });
+}
+
+/// For the checkboxes in `ui`. The box has its own colors: those of a button would hide its outline.
+pub fn checkbox_style(ui: &mut Ui, on: bool) {
+    let accent = theme::accent_states();
+    let off = !ui.is_enabled();
+    let w = &mut ui.visuals_mut().widgets;
+    for (state, line, fill, mark) in [
+        (
+            &mut w.inactive,
+            theme::TEXT_TERTIARY,
+            Color32::TRANSPARENT,
+            accent[0],
+        ),
+        (
+            &mut w.hovered,
+            theme::TEXT_PRIMARY,
+            theme::CONTROL_HOVER,
+            accent[1],
+        ),
+        (
+            &mut w.active,
+            theme::TEXT_PRIMARY,
+            theme::CONTROL_ACTIVE,
+            accent[2],
+        ),
+    ] {
+        state.bg_fill = if on { mark } else { fill };
+        state.bg_stroke = Stroke::new(1.0, if on { mark } else { line });
+        state.fg_stroke = Stroke::new(1.5, theme::ON_ACCENT);
+    }
+    if off {
+        // egui draws a box that is off like one at rest.
+        w.inactive.bg_fill = Color32::TRANSPARENT;
+        w.inactive.bg_stroke = Stroke::new(1.0, theme::TEXT_TERTIARY);
+        w.inactive.fg_stroke = Stroke::new(1.5, theme::TEXT_TERTIARY);
+    }
+}
+
+pub fn checkbox(ui: &mut Ui, on: &mut bool, text: &str) -> Response {
+    checkbox_style(ui, *on);
+    let color = if ui.is_enabled() {
+        theme::TEXT_PRIMARY
+    } else {
+        theme::TEXT_TERTIARY
+    };
+    let response = ui.checkbox(on, RichText::new(text).color(color));
+    if response.has_focus() {
+        focus_ring(ui.painter(), response.rect, theme::R_SM);
+    }
+    response
+}
+
+/// Marks what is chosen, with a bar at its left or, for a tab, on its top.
+pub fn chosen_bar(painter: &Painter, rect: Rect, top: bool) {
+    let mut bar = rect;
+    if top {
+        bar.max.y = rect.top() + 3.0;
+    } else {
+        bar.max.x = rect.left() + 3.0;
+    }
+    painter.rect_filled(bar, 0, theme::ACCENT);
 }
 
 pub fn wrapped(ui: &mut Ui, text: &str) {
@@ -375,25 +418,34 @@ pub fn copy_button(ui: &mut Ui, id_salt: &str, label: &str, value: &str) {
     }
 }
 
-pub fn row_background(ui: &Ui, rect: Rect, id: Id, hovered: bool, selected: bool, focused: bool) {
+/// `fill` is what the row has when nothing happens to it.
+pub fn row_background(
+    ui: &Ui,
+    rect: Rect,
+    id: Id,
+    fill: Color32,
+    hovered: bool,
+    selected: bool,
+    focused: bool,
+) {
     let hover = motion::hover(ui.ctx(), id.with("row-hover"), hovered);
     let select = motion::select(ui.ctx(), id.with("row-select"), selected);
     let painter = ui.painter();
+    painter.rect_filled(rect, theme::R_SM, fill);
     if hover > 0.0 {
         painter.rect_filled(rect, theme::R_SM, theme::ROW_HOVER.gamma_multiply(hover));
     }
     if select > 0.0 {
         painter.rect_filled(rect, theme::R_SM, theme::ACCENT_SOFT.gamma_multiply(select));
-        let height = (rect.height() - 20.0).max(0.0) * select;
-        let bar =
-            Rect::from_center_size(pos2(rect.left() + 1.0, rect.center().y), vec2(2.0, height));
-        painter.rect_filled(bar, 1, theme::ACCENT);
+        let height = rect.height() * select;
+        let bar = Rect::from_center_size(rect.center(), vec2(rect.width(), height));
+        chosen_bar(painter, bar, false);
     }
     if focused {
         painter.rect_stroke(
             rect,
             theme::R_SM,
-            Stroke::new(1.5, theme::ACCENT),
+            Stroke::new(2.0, theme::ACCENT),
             StrokeKind::Inside,
         );
     }

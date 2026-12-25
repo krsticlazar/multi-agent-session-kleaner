@@ -16,7 +16,7 @@ use std::{
 };
 
 use eframe::egui::{
-    self, Align2, Color32, FontId, Id, Rect, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2,
+    self, Align2, Color32, FontId, Id, Rect, Role, Sense, Ui, WidgetInfo, pos2,
     text::{LayoutJob, TextWrapping},
     vec2,
 };
@@ -309,12 +309,23 @@ impl App {
         }
     }
 
-    fn header(&mut self, ui: &mut Ui, details_only: bool) {
+    fn header(&mut self, ui: &mut Ui, frame: egui::Frame, details_only: bool) {
+        ui.spacing_mut().item_spacing.y = 0.0;
         // In a low window, the details need this room too. Closing them brings it back.
         if !details_only || ui.ctx().content_rect().height() >= 480.0 {
-            self.selectors(ui);
-            ui.add_space(theme::S2);
+            let mut above = frame;
+            above.inner_margin.bottom = 0;
+            above.show(ui, |ui| self.selectors(ui));
         }
+        // The chosen provider's tab has the same fill and joins it.
+        frame.fill(theme::GLASS).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = theme::S1;
+            self.toolbar(ui, details_only);
+        });
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui, details_only: bool) {
         let (mut refresh, mut information, mut server) = (false, false, false);
         let (first_scan, scanning) = (self.first_scan(), self.scanning());
         let loaded = self.loaded[self.current].as_ref();
@@ -724,6 +735,7 @@ impl App {
                                 size: &size_text(found.size()),
                                 status: &sessions,
                                 color: theme::TEXT_SECONDARY,
+                                fill: theme::BACKDROP_TOP,
                                 chosen: self.chosen == Some(Chosen::Project(key.clone())),
                             };
                             let act = row.show(ui);
@@ -758,6 +770,7 @@ impl App {
                                 size: &size_text(memory),
                                 status: if memory > 0 { "Memory" } else { "No memory" },
                                 color: theme::TEXT_SECONDARY,
+                                fill: theme::BACKDROP_TOP,
                                 chosen: self.chosen == Some(Chosen::Project(key.clone())),
                             };
                             if row.show(ui).open {
@@ -821,6 +834,7 @@ impl App {
                                 size: &size_text(found.size),
                                 status: state_text(session),
                                 color,
+                                fill: Color32::TRANSPARENT,
                                 chosen: matches!(&self.chosen, Some(Chosen::Session(c)) if c == id),
                             };
                             let act = row.show(ui);
@@ -925,7 +939,6 @@ impl App {
         widgets::paint_backdrop(
             &ui.ctx().layer_painter(egui::LayerId::background()),
             ui.ctx().content_rect(),
-            self.glass,
         );
         let frame = egui::Frame::new().inner_margin(egui::Margin::symmetric(theme::M4, theme::M2));
         #[cfg(windows)]
@@ -947,19 +960,24 @@ impl App {
         let split = ui.available_width() >= SPLIT_WIDTH;
         let details_only = !split && self.details.is_some();
         egui::Panel::top("header")
-            .frame(frame)
-            .show(ui, |ui| self.header(ui, details_only));
+            .frame(egui::Frame::new())
+            .show(ui, |ui| self.header(ui, frame, details_only));
         egui::Panel::bottom("footer")
-            .frame(frame)
+            .frame(frame.fill(theme::GLASS))
             .show(ui, |ui| self.footer(ui));
         if split && self.details.is_some() {
             egui::Panel::right("details")
-                .frame(frame)
+                .frame(frame.fill(theme::RAISED))
                 .exact_size(DETAILS_WIDTH)
                 .resizable(false)
                 .show(ui, |ui| self.details_view(ui));
         }
-        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+        let center = if details_only {
+            frame.fill(theme::RAISED)
+        } else {
+            frame
+        };
+        egui::CentralPanel::default().frame(center).show(ui, |ui| {
             if !split && self.details.is_some() {
                 self.details_view(ui);
             } else {
@@ -1003,27 +1021,26 @@ fn selector(ui: &mut Ui, title: &str, summary: &str, problem: bool, selected: bo
     let label = format!("{title}: {summary}");
     response.widget_info(|| WidgetInfo::selected(Role::Tab, true, selected, &label));
     let painter = ui.painter();
-    let fill = if selected {
-        theme::ACCENT_SOFT
+    let mut fill = match selected {
+        true => theme::GLASS,
+        false => theme::BACKDROP_TOP,
+    };
+    if response.is_pointer_button_down_on() {
+        fill = theme::CONTROL;
     } else if response.hovered() {
-        theme::CONTROL_HOVER
-    } else {
-        theme::GLASS
-    };
-    let stroke = if selected {
-        theme::ACCENT
-    } else {
-        theme::GLASS_STROKE
-    };
-    painter.rect_filled(rect, theme::R_LG, fill);
-    painter.rect_stroke(
-        rect,
-        theme::R_LG,
-        Stroke::new(1.0, stroke),
-        StrokeKind::Inside,
-    );
+        fill = theme::ROW_HOVER;
+    }
+    let mut tab = rect;
+    if !selected {
+        tab.max.y -= theme::ROW_GAP;
+    }
+    painter.rect_filled(tab, theme::R_LG, fill);
+    if selected {
+        widgets::chosen_bar(painter, tab, true);
+    }
     if response.has_focus() {
-        widgets::focus_ring(painter, rect, theme::R_LG);
+        // Inside: the toolbar is right below it.
+        widgets::focus_ring(painter, tab.shrink(4.0), theme::R_LG);
     }
     let left = rect.left() + theme::S4;
     text_at(
@@ -1032,7 +1049,11 @@ fn selector(ui: &mut Ui, title: &str, summary: &str, problem: bool, selected: bo
         rect.width() - 2.0 * theme::S4,
         title,
         fonts::semibold(theme::TITLE),
-        theme::TEXT_PRIMARY,
+        if selected {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_SECONDARY
+        },
     );
     let mut x = left;
     if problem {
@@ -1088,6 +1109,8 @@ struct RowText<'a> {
     size: &'a str,
     status: &'a str,
     color: Color32,
+    /// Of the row.
+    fill: Color32,
     chosen: bool,
 }
 
@@ -1100,7 +1123,7 @@ struct Act {
 
 impl RowText<'_> {
     fn show(&self, ui: &mut Ui) -> Act {
-        let (rect, _) = ui.allocate_exact_size(
+        let (mut rect, _) = ui.allocate_exact_size(
             vec2(ui.available_width(), theme::ROW_HEIGHT),
             Sense::hover(),
         );
@@ -1114,10 +1137,12 @@ impl RowText<'_> {
             spoken.push_str(&format!(", {blocked}"));
         }
         row.widget_info(|| WidgetInfo::labeled(Role::Button, true, &spoken));
+        rect.max.y -= theme::ROW_GAP;
         widgets::row_background(
             ui,
             rect,
             self.id,
+            self.fill,
             row.contains_pointer(),
             self.chosen,
             row.has_focus(),
@@ -1171,8 +1196,7 @@ impl RowText<'_> {
         if !self.enabled {
             child.disable();
         }
-        // The theme's outline is too faint for a box this small.
-        child.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, theme::TEXT_TERTIARY);
+        widgets::checkbox_style(&mut child, self.checked || self.mixed);
         let check = child.add(egui::Checkbox::without_text(&mut checked).indeterminate(self.mixed));
         let label = format!("Select {}, {}", self.title, self.spoken);
         check.widget_info(|| {
@@ -1183,6 +1207,9 @@ impl RowText<'_> {
             info
         });
 
+        if check.has_focus() {
+            widgets::focus_ring(ui.painter(), check.rect.shrink(2.0), theme::R_SM);
+        }
         focused |= check.gained_focus();
         // Tab only reaches rows that are in view, so the ones around this one must be too.
         if focused {
@@ -1239,6 +1266,15 @@ impl RowText<'_> {
             body,
             theme::TEXT_PRIMARY,
         );
+        // "Blocked" also has its icon.
+        let mut right = right;
+        if self.color == theme::WAITING {
+            let at = pos2(right, bottom);
+            let icon = fonts::icon(theme::SMALL);
+            ui.painter()
+                .text(at, Align2::LEFT_CENTER, icons::ALERT, icon, self.color);
+            right += theme::S4;
+        }
         text_at(
             ui,
             pos2(right, bottom),

@@ -14,8 +14,8 @@ use std::{
 };
 
 use eframe::egui::{
-    self, Color32, FontId, Id, Key, Rect, RichText, Sense, Stroke, Ui, UiBuilder, ViewportCommand,
-    pos2, vec2,
+    self, Color32, FontId, Id, Key, Rect, RichText, Sense, Ui, UiBuilder, ViewportCommand, pos2,
+    vec2,
 };
 
 use super::{
@@ -319,7 +319,9 @@ impl Action {
                 forget_focus(ctx);
                 self.open = false;
                 let mut short = problems(preview, results);
-                short.extend(left_out_short(preview));
+                if !lists_blocked(preview, results) {
+                    short.extend(left_out_short(preview));
+                }
                 self.short = Lines::new(short);
                 self.lines = Lines::new(outcome(&self.request, preview, results));
                 let results = std::mem::take(results);
@@ -422,28 +424,50 @@ impl Action {
         let modal = egui::Modal::new(Id::unique(stage))
             // There is nothing behind it to dim.
             .backdrop_color(Color32::TRANSPARENT)
-            .frame(egui::Frame::popup(ui.style()).inner_margin(theme::M4));
+            .frame(egui::Frame::popup(ui.style()).inner_margin(0));
         modal.show(ui.ctx(), |ui| {
-            ui.set_width(WIDTH.min(window.x - 4.0 * theme::S4));
-            ui.spacing_mut().item_spacing.y = theme::S2;
-            // The buttons always stay in the window, and the rest scrolls.
-            let room = (window.y - 4.0 * theme::S4 - self.pinned).max(0.0);
-            egui::ScrollArea::vertical()
-                .id_salt(stage)
-                .auto_shrink([false, true])
-                // Otherwise it does not grow with its content.
-                .min_scrolled_height(room)
-                .max_height(room)
-                .show(ui, |ui| {
-                    widgets::scroll_keys(ui);
-                    // Room for the scroll bar.
-                    ui.set_max_width(ui.available_width() - theme::S3);
-                    self.content(ui, selected);
-                });
+            ui.set_width(WIDTH.min(window.x - 4.0 * theme::S4) + 2.0 * theme::S4);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let part = |top, bottom| {
+                egui::Frame::new().inner_margin(egui::Margin {
+                    left: theme::M4,
+                    right: theme::M4,
+                    top,
+                    bottom,
+                })
+            };
+            // The title, the question and the buttons always stay in the window. The rest scrolls.
+            let start = ui.min_rect().top();
+            part(theme::M3, theme::M2).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = theme::S1;
+                self.head(ui);
+            });
+            let head = ui.min_rect().bottom() - start;
+            let room = (window.y - 2.0 * theme::S4 - self.pinned).max(0.0);
+            part(0, 0).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = theme::S2;
+                egui::ScrollArea::vertical()
+                    .id_salt(stage)
+                    .auto_shrink([false, true])
+                    // Otherwise it does not grow with its content.
+                    .min_scrolled_height(room)
+                    .max_height(room)
+                    .show(ui, |ui| {
+                        widgets::scroll_keys(ui);
+                        // Room for the scroll bar.
+                        ui.set_max_width(ui.available_width() - theme::S3);
+                        self.content(ui, selected);
+                    });
+            });
             let top = ui.min_rect().bottom();
             ui.add_space(theme::S2);
-            (leave, run) = self.buttons(ui);
-            let pinned = ui.min_rect().bottom() - top;
+            let foot = part(theme::M2, theme::M3).fill(theme::BACKDROP_TOP);
+            foot.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = theme::S2;
+                (leave, run) = self.buttons(ui);
+            });
+            let pinned = head + ui.min_rect().bottom() - top;
             if self.pinned != pinned {
                 self.pinned = pinned;
                 ui.ctx().request_repaint();
@@ -469,40 +493,19 @@ impl Action {
         matches!(&self.stage, Stage::Confirm(preview, _) if preview.plan.operations.is_empty())
     }
 
-    /// Everything but the buttons and what must stay beside them.
-    fn content(&mut self, ui: &mut Ui, selected: Option<usize>) {
+    /// The title, and the question of a confirmation.
+    fn head(&self, ui: &mut Ui) {
         let (icon, color) = match self.request {
-            Request::Purge(_) => (icons::ALERT, theme::FAILED),
-            _ if self.request.deletes() => (icons::TRASH, theme::FAILED),
+            Request::Purge(_) => (icons::ALERT, theme::DANGER),
+            _ if self.request.deletes() => (icons::TRASH, theme::DANGER),
             _ => (icons::INBOX, theme::ACCENT),
         };
-        let title = |ui: &mut Ui, icon: &str, color: Color32, text: &str| {
-            ui.horizontal(|ui| {
-                widgets::icon(ui, icon, theme::DISPLAY, color);
-                let text = RichText::new(text).font(fonts::semibold(theme::DISPLAY));
-                ui.add(egui::Label::new(text.color(theme::TEXT_PRIMARY)).wrap());
-            });
-        };
-        // What the details are called, if they can be closed.
-        let mut toggle = Some("Details");
-        let mut warnings = 0;
-        match &self.stage {
-            Stage::Planning(_) => {
-                title(ui, icon, color, "Making the plan");
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Reading the sessions again. Nothing changes yet.");
-                });
-                return;
-            }
-            Stage::Broken => {
-                title(ui, icons::ALERT, theme::INTERRUPTED, "There is no plan");
-                widgets::wrapped(
-                    ui,
-                    "Planning stopped unexpectedly. Nothing was changed. Go back and try again.",
-                );
-                return;
-            }
+        // Red is only for the confirmation.
+        let quiet = theme::TEXT_SECONDARY;
+        let mut sure = None;
+        let (icon, color, text) = match &self.stage {
+            Stage::Planning(_) => (icon, quiet, "Making the plan".into()),
+            Stage::Broken => (icons::ALERT, theme::INTERRUPTED, "There is no plan".into()),
             Stage::Confirm(preview, _) if preview.plan.operations.is_empty() => {
                 let done = match self.request {
                     Request::Archive(_) => "archived",
@@ -511,20 +514,73 @@ impl Action {
                     _ => "deleted",
                 };
                 let text = format!("Nothing can be {done}");
-                title(ui, icons::ALERT, theme::WAITING, &text);
+                (icons::ALERT, theme::WAITING, text)
+            }
+            Stage::Confirm(preview, _) => {
+                sure = Some(if self.request.deletes() {
+                    "Are you sure? This cannot be undone."
+                } else {
+                    "Nothing is deleted."
+                });
+                (icon, color, question(&self.request, preview))
+            }
+            Stage::Running {
+                preview, results, ..
+            } => {
+                let all = preview.plan.operations.len();
+                let at = results.len().min(all - 1);
+                let text = format!("Working on item {} of {all}", at + 1);
+                (icon, quiet, text)
+            }
+            Stage::Done {
+                results, header, ..
+            } => {
+                debug_assert_eq!(header[0] == ALL_DONE, results.iter().all(is_clean));
+                let (icon, color) = match header[0].as_str() {
+                    ALL_DONE => (icons::CHECK, theme::RUNNING),
+                    NOTHING_DONE => (icons::X, theme::FAILED),
+                    _ => (icons::ALERT, theme::WAITING),
+                };
+                (icon, color, header[0].clone())
+            }
+        };
+        ui.horizontal(|ui| {
+            widgets::icon(ui, icon, theme::DISPLAY, color);
+            let text = RichText::new(text).font(fonts::semibold(theme::DISPLAY));
+            ui.add(egui::Label::new(text.color(theme::TEXT_PRIMARY)).wrap());
+        });
+        if let Some(sure) = sure {
+            ui.label(large(sure));
+        }
+    }
+
+    /// What is between the title and the buttons.
+    fn content(&mut self, ui: &mut Ui, selected: Option<usize>) {
+        // What the details are called, if they can be closed.
+        let mut toggle = Some("Details");
+        let mut warnings = 0;
+        match &self.stage {
+            Stage::Planning(_) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Reading the sessions again. Nothing changes yet.");
+                });
+                return;
+            }
+            Stage::Broken => {
+                widgets::wrapped(
+                    ui,
+                    "Planning stopped unexpectedly. Nothing was changed. Go back and try again.",
+                );
+                return;
+            }
+            Stage::Confirm(preview, _) if preview.plan.operations.is_empty() => {
                 widgets::wrapped(ui, &summary(&self.request, preview));
                 toggle = None;
             }
             Stage::Confirm(preview, _) => {
-                title(ui, icon, color, &question(&self.request, preview));
-                ui.label(large(if self.request.deletes() {
-                    "Are you sure? This cannot be undone."
-                } else {
-                    "Nothing is deleted."
-                }));
                 egui::Frame::new()
-                    .fill(theme::GLASS)
-                    .stroke(Stroke::new(1.0, theme::GLASS_STROKE))
+                    .fill(theme::BACKDROP_TOP)
                     .corner_radius(theme::R_MD)
                     .inner_margin(theme::S2)
                     .show(ui, |ui| {
@@ -543,8 +599,6 @@ impl Action {
             } => {
                 let operations = &preview.plan.operations;
                 let at = results.len().min(operations.len() - 1);
-                let text = format!("Working on item {} of {}", at + 1, operations.len());
-                title(ui, icon, color, &text);
                 // The list's "Working" line can be scrolled out of view.
                 let item = preview.label(Preview::item(&operations[at]));
                 ui.add(egui::Label::new(super::view::one_line(&item)).truncate());
@@ -564,16 +618,7 @@ impl Action {
                 ui.ctx()
                     .accesskit_node_builder(bar.id, |node| node.set_label("Progress"));
             }
-            Stage::Done {
-                results, header, ..
-            } => {
-                let (icon, color) = match header[0].as_str() {
-                    ALL_DONE => (icons::CHECK, theme::RUNNING),
-                    NOTHING_DONE => (icons::X, theme::FAILED),
-                    _ => (icons::ALERT, theme::WAITING),
-                };
-                debug_assert_eq!(header[0] == ALL_DONE, results.iter().all(is_clean));
-                title(ui, icon, color, &header[0]);
+            Stage::Done { header, .. } => {
                 for text in &header[2..] {
                     ui.add(egui::Label::new(large(text)).wrap());
                 }
@@ -676,10 +721,7 @@ impl Action {
                         text.push_str(" (Read \"What will happen?\" first.)");
                     }
                     ui.add_enabled_ui(!unread, |ui| {
-                        // The theme's outline is too faint for a box this small.
-                        ui.visuals_mut().widgets.inactive.bg_stroke =
-                            Stroke::new(1.0, theme::TEXT_TERTIARY);
-                        ui.checkbox(&mut accept.accepted, text);
+                        widgets::checkbox(ui, &mut accept.accepted, &text);
                     });
                 }
                 ui.add_space(theme::S1);
@@ -938,6 +980,11 @@ fn left_out(lines: &mut Vec<Line>, preview: &Preview) {
             lines.extend(labels.map(|label| Line::text(format!("Session: {label}"))));
         }
     }
+}
+
+/// The results of a run have the blocked items as skipped ones, unless it died.
+fn lists_blocked(preview: &Preview, results: &[ItemResult]) -> bool {
+    results.len() > preview.plan.operations.len()
 }
 
 /// One line for each reason.
@@ -1310,7 +1357,9 @@ fn outcome(request: &Request, preview: &Preview, results: &[ItemResult]) -> Vec<
         lines.push(Line::heading("Can stay behind, was not checked"));
         lines.extend(unchecked.into_iter().map(Line::text));
     }
-    left_out(&mut lines, preview);
+    if !lists_blocked(preview, results) {
+        left_out(&mut lines, preview);
+    }
     lines
 }
 

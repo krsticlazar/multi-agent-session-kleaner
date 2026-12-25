@@ -979,6 +979,25 @@ fn blocked_items_have_their_whole_reason() {
     assert!(own.exists());
 }
 
+#[test]
+fn a_blocked_session_is_in_the_results_once() {
+    let lab = claude();
+    let own = lab.fixture.home(&format!("tasks/{A}/CLAUDE.md"));
+    write(&own, "mine");
+    let (mut harness, go) = window(&lab);
+    drop(go);
+    select_and(&mut harness, "Delete selected");
+    click_confirm(&mut harness, "Permanently delete 1 session");
+    wait_for(&mut harness, "Not everything was done");
+    let reason = "can be your own file; move it somewhere else first";
+    let count = |harness: &Harness<App>| harness.query_all_by_label_contains(reason).count();
+    assert!(shows(&harness, "Skipped: ") && !shows(&harness, "Left out"));
+    assert_eq!(count(&harness), 1);
+    click(&mut harness, "Details");
+    assert_eq!(count(&harness), 2, "once more in the details");
+    assert!(own.exists());
+}
+
 /// The smallest window, with every box that a purge can need.
 #[test]
 fn the_buttons_and_boxes_stay_in_the_smallest_window() {
@@ -1011,6 +1030,11 @@ fn the_buttons_and_boxes_stay_in_the_smallest_window() {
             assert!(window.contains_rect(node.rect()), "{}", node.rect());
             assert!(boxes[3].rect().bottom() <= node.rect().top());
         }
+        // Also while the details scroll.
+        let title = harness.get_all_by_label("Purge Claude Code data of my app");
+        let title = title.map(|node| node.rect()).next().unwrap();
+        let sure = harness.get_by_label("Are you sure? This cannot be undone.");
+        assert!(window.contains_rect(title) && title.bottom() <= sure.rect().top());
         // One of the boxes needs the details, so the way to them is in view above the boxes.
         let details = harness.get_by_label("What will happen?").rect();
         let memory = harness.get_by_label("Also deletes project memory and prompts.");

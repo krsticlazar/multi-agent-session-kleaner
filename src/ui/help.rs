@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use eframe::egui::{self, FontId, RichText, Stroke, Ui, vec2};
+use eframe::egui::{self, FontId, RichText, Ui, vec2};
 
 use super::{fonts, icons, screen::problem, theme, widgets};
 
@@ -202,7 +202,8 @@ impl Help {
         let (blocks, more): (Vec<&Block>, Vec<&Block>) = blocks
             .into_iter()
             .partition(|block| page == Page::Information || is_step(block));
-        egui::Panel::top("help-top").frame(frame).show(ui, |ui| {
+        let bar = frame.fill(theme::GLASS);
+        egui::Panel::top("help-top").frame(bar).show(ui, |ui| {
             egui::Sides::new().shrink_left().show(
                 ui,
                 |ui| match page {
@@ -213,8 +214,12 @@ impl Help {
                     Page::Server => {
                         let title = RichText::new(SERVER);
                         ui.label(title.font(fonts::semibold(theme::TITLE)));
-                        ui.selectable_value(&mut self.claude, false, "Codex");
-                        ui.selectable_value(&mut self.claude, true, "Claude Code");
+                        for (claude, name) in [(false, "Codex"), (true, "Claude Code")] {
+                            let tab = ui.selectable_value(&mut self.claude, claude, name);
+                            if self.claude == claude {
+                                widgets::chosen_bar(ui.painter(), tab.rect, true);
+                            }
+                        }
                     }
                 },
                 |ui| {
@@ -231,14 +236,17 @@ impl Help {
         });
         if page == Page::Information {
             egui::Panel::left("help-sections")
-                .frame(frame)
+                .frame(frame.fill(theme::BACKDROP_TOP))
                 .exact_size(210.0)
                 .resizable(false)
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = theme::S2;
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         for (at, section) in self.sections.iter().enumerate() {
-                            ui.selectable_value(&mut self.section, at, &section.title);
+                            let item = ui.selectable_value(&mut self.section, at, &section.title);
+                            if self.section == at {
+                                widgets::chosen_bar(ui.painter(), item.rect, false);
+                            }
                         }
                     });
                 });
@@ -338,11 +346,10 @@ fn show_block<'a>(ui: &mut Ui, block: &'a Block, ticked: &mut HashSet<String>) -
         }
         Block::Check(text) => {
             let mut done = ticked.contains(text);
-            ui.scope(|ui| {
-                // The theme's outline is too faint for a box this small.
-                ui.visuals_mut().widgets.inactive.bg_stroke =
-                    Stroke::new(1.0, theme::TEXT_TERTIARY);
-                if ui.checkbox(&mut done, text).changed() && !ticked.remove(text) {
+            let step = egui::Frame::new().fill(theme::BACKDROP_TOP);
+            step.inner_margin(theme::M2).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if widgets::checkbox(ui, &mut done, text).changed() && !ticked.remove(text) {
                     ticked.insert(text.clone());
                 }
             });
@@ -368,7 +375,11 @@ fn show_spans<'a>(ui: &mut Ui, spans: &'a [Span]) -> Option<&'a str> {
                     );
                 }
                 Span::Link { text, url } => {
-                    if ui.link(text).on_hover_text(url).clicked() {
+                    if ui
+                        .link(RichText::new(text).underline())
+                        .on_hover_text(url)
+                        .clicked()
+                    {
                         clicked = Some(url.as_str());
                     }
                 }
