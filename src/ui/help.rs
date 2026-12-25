@@ -331,7 +331,7 @@ fn show_block<'a>(ui: &mut Ui, block: &'a Block, ticked: &mut HashSet<String>) -
             });
         }
         Block::Open { text, url } => {
-            let button = widgets::large_primary_button(ui, Some(icons::EXTERNAL_LINK), text);
+            let button = widgets::large_primary_button(ui, Some(icons::EXTERNAL_LINK), text, text);
             if button.on_hover_text(url).clicked() {
                 return Some(url);
             }

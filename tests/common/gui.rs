@@ -103,15 +103,14 @@ pub fn operate(
             Some(false) => ("Unarchive selected", "Unarchive"),
             None => ("Delete selected", "Permanently delete"),
         };
-        if archive.is_some() {
-            click(window, "More");
-        }
         click(window, button);
         let plural = if targets.len() == 1 { "" } else { "s" };
         format!("{verb} {} session{plural}", targets.len())
     };
 
     // The confirmation. It must name nothing but the targets and the sandbox.
+    wait_for(window, "What will happen?");
+    click(window, "What will happen?");
     wait_for(window, "Program");
     let plan = texts(window);
     println!("confirmation: {plan:#?}");
@@ -144,6 +143,7 @@ pub fn operate(
     click_confirm(window, &confirm);
 
     wait_for(window, "Back to sessions");
+    click(window, "Details");
     let lines = texts(window);
     println!("results: {lines:#?}");
     assert!(lines.iter().any(|line| line == "Everything was done"));

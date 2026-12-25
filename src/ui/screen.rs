@@ -698,7 +698,16 @@ impl App {
                             let all_of_them =
                                 !matching.is_empty() && selected.count() == matching.len();
                             let any = found.sessions.iter().any(|s| tab.selected.contains(&s.id));
-                            let blocked = found.sessions.iter().filter(|s| !s.blocked.is_empty());
+                            // Like the number of sessions: with what goes with each.
+                            let is_blocked =
+                                |node: &usize| !loaded.session(*node).blocked.is_empty();
+                            let blocked = loaded.roots[project].iter().filter(|&root| {
+                                let others = loaded.nodes[*root].goes_with.iter();
+                                is_blocked(root)
+                                    || others
+                                        .filter_map(|id| loaded.node(id))
+                                        .any(|n| is_blocked(&n))
+                            });
                             let blocked = blocked.count();
                             let row = RowText {
                                 id: Id::unique(("project", self.current, project)),
@@ -923,7 +932,7 @@ impl App {
         let selected = (!self.scanning()).then(|| self.tabs[self.current].selected.len());
         #[cfg(windows)]
         if let Some(action) = &mut self.action {
-            if let Some(exit) = action.show(ui, frame, selected) {
+            if let Some(exit) = action.show(ui, selected) {
                 self.action = None;
                 if let Exit::Again(request) = exit {
                     self.request(request, ui.ctx());
@@ -1330,7 +1339,16 @@ fn problems(ui: &mut Ui, loaded: &Loaded, scanning: bool) -> bool {
         (theme::INTERRUPTED, first(&errors)),
         (
             theme::WAITING,
-            (!running.is_empty()).then(|| "Sessions that are or may be open are blocked".into()),
+            (!running.is_empty()).then(|| {
+                match loaded.data.provider {
+                    // Any of these programs blocks every session.
+                    Provider::Claude => {
+                        "Claude is or may be running, so nothing can be deleted. Close it."
+                    }
+                    Provider::Codex => "Sessions that are or may be open are blocked",
+                }
+                .into()
+            }),
         ),
         (theme::WAITING, first(&notes)),
     ];

@@ -108,10 +108,25 @@ pub fn shows(harness: &Harness<App>, label: &str) -> bool {
     harness.query_all_by_label_contains(label).next().is_some()
 }
 
+/// Waits for the plan and opens all of it. One that can do nothing is open from the start.
+fn wait_for_plan(harness: &mut Harness<App>) {
+    let start = Instant::now();
+    while !shows(harness, "What will happen?") && !shows(harness, "Nothing can be") {
+        assert!(start.elapsed() < Duration::from_secs(60), "no plan");
+        std::thread::sleep(Duration::from_millis(5));
+        harness.step();
+    }
+    harness.run_steps(2);
+    if !shows(harness, "Nothing can be") {
+        click(harness, "What will happen?");
+    }
+    assert!(shows(harness, "Program"));
+}
+
 fn select_and(harness: &mut Harness<App>, action: &str) {
     click(harness, "Select all");
     click(harness, action);
-    wait_for(harness, "Program");
+    wait_for_plan(harness);
 }
 
 const NEWER: &str = "I accept a version of Codex that MASKL was not tested with.";
@@ -131,7 +146,7 @@ fn only_the_confirmed_plan_runs_and_enter_does_not_confirm() {
         harness.key_press(Key::Enter);
         harness.run_steps(2);
     }
-    wait_for(&mut harness, "Program");
+    wait_for_plan(&mut harness);
     let confirm = "Permanently delete 1 session";
     let enter = |harness: &mut Harness<App>| {
         for _ in 0..3 {
@@ -156,6 +171,8 @@ fn only_the_confirmed_plan_runs_and_enter_does_not_confirm() {
     harness.get_all_by_label(confirm).last().unwrap().click();
     harness.run_steps(2);
     wait_for(&mut harness, "Everything was done");
+    assert!(shows(&harness, "1 session deleted · "));
+    click(&mut harness, "Details");
     assert!(shows(&harness, &format!("Deleted: Unnamed session ({A})")));
     assert_eq!(lab.log(), [A]);
     assert!(lab.fixture.rollout(B).exists());
@@ -212,7 +229,7 @@ fn the_plan_holds_the_selected_sessions_after_sorting() {
     assert_eq!(harness.state().selection(), [A, C]);
 
     click(&mut harness, "Delete selected");
-    wait_for(&mut harness, "Program");
+    wait_for_plan(&mut harness);
     assert!(shows(&harness, "Permanently delete 2 sessions"));
     for (id, planned) in [(A, true), (B, false), (C, true)] {
         assert_eq!(shows(&harness, id), planned, "{id}");
@@ -246,7 +263,7 @@ fn the_plan_sums_up_each_project_and_warns_before_it_takes_every_session() {
     harness.state_mut().tabs[1].selected = selected(&[&some[..], &ids(&[A])].concat());
     harness.run_steps(2);
     click(&mut harness, "Delete selected");
-    wait_for(&mut harness, "Program");
+    wait_for_plan(&mut harness);
     let path = |name: &str| lab.fixture.path(name).display().to_string();
     let line = |harness: &Harness<App>, start: &str| {
         let start = format!("{start} · ");
@@ -276,7 +293,7 @@ fn the_plan_sums_up_each_project_and_warns_before_it_takes_every_session() {
     harness.state_mut().tabs[1].selected = selected(&ids(&[A, B]));
     harness.run_steps(2);
     click(&mut harness, "Delete selected");
-    wait_for(&mut harness, "Program");
+    wait_for_plan(&mut harness);
     harness.get_by_label(KEEPS);
 }
 
@@ -299,30 +316,32 @@ fn what_blocks_is_shown_without_arguments_and_can_be_checked_again() {
         }
         harness.run_steps(3);
     }
-    for (lab, sessions, server) in [
+    for (lab, sessions, blocked, server) in [
         (
             Lab::codex(&[A, B, C]),
             3,
+            "Sessions that are or may be open are blocked",
             "a Codex background server is running (process 106)",
         ),
         (
             claude(),
             2,
+            // The program may be any Node.js one, so this must not sound certain.
+            "Claude is or may be running, so nothing can be deleted. Close it.",
             "a Claude Code background server is running (process 103)",
         ),
     ] {
         BUSY.store(true, Relaxed);
         let (mut harness, go) = window(&lab);
         drop(go);
-        const BLOCKED: &str = "Sessions that are or may be open are blocked";
-        assert!(shows(&harness, "Select all") && !shows(&harness, BLOCKED));
+        assert!(shows(&harness, "Select all") && !shows(&harness, blocked));
         Arc::get_mut(&mut harness.state_mut().world)
             .unwrap()
             .processes = processes;
         let ctx = harness.ctx.clone();
         harness.state_mut().refresh(&ctx);
         refreshed(&mut harness);
-        assert!(shows(&harness, BLOCKED));
+        assert!(shows(&harness, blocked));
         ask(&mut harness, "About these warnings");
         assert!(shows(&harness, server));
         assert!(!shows(&harness, "SECRET"));
@@ -352,10 +371,10 @@ fn what_blocks_is_shown_without_arguments_and_can_be_checked_again() {
 
         // The list is older than that plan.
         click(&mut harness, "Cancel");
-        assert!(shows(&harness, BLOCKED));
+        assert!(shows(&harness, blocked));
         click(&mut harness, "Check again");
         refreshed(&mut harness);
-        assert!(!shows(&harness, BLOCKED) && shows(&harness, "Select all"));
+        assert!(!shows(&harness, blocked) && shows(&harness, "Select all"));
     }
 }
 
@@ -393,7 +412,7 @@ fn nothing_is_planned_while_either_provider_is_read() {
         }
         assert_eq!(harness.state().current, current);
         click(&mut harness, "Delete selected");
-        wait_for(&mut harness, "Program");
+        wait_for_plan(&mut harness);
     }
 }
 
@@ -462,7 +481,7 @@ fn the_bottom_bar_purges_one_whole_project_and_says_why_it_cannot() {
         click(&mut harness, PURGE);
         // The plan draws only the visible lines.
         harness.set_size(egui::vec2(size.x, 6000.0));
-        wait_for(&mut harness, "Program");
+        wait_for_plan(&mut harness);
         assert!(shows(&harness, "Purge Claude Code data of my app"));
         assert!(!shows(&harness, "This keeps the project's memory"));
         let path = lab.fixture.path("my app").display().to_string();
@@ -488,10 +507,11 @@ fn a_large_purge_needs_two_acknowledgements_and_unknown_is_no_success() {
     harness.get_by_label_contains("Details of my app").click();
     harness.run_steps(3);
     click_confirm(&mut harness, "Purge project data and memory");
-    wait_for(&mut harness, "Program");
+    wait_for_plan(&mut harness);
     let memory = harness.query_all_by_label_contains("Project memory is DELETED.");
     assert_eq!(memory.count(), 1);
-    let purge = "I accept that a purge removes more than sessions, as listed above.";
+    assert!(shows(&harness, "Also deletes project memory and prompts."));
+    let purge = "I accept that a purge removes more than sessions. See \"What will happen?\".";
     let large = harness.get_by_label_contains("I accept this large deletion: 22 sessions");
     let large = large.accesskit_node().label().unwrap();
     let confirm = |harness: &mut Harness<App>| {
@@ -523,6 +543,7 @@ fn a_large_purge_needs_two_acknowledgements_and_unknown_is_no_success() {
     ));
     assert!(shows(&harness, "Result unknown: "));
     assert!(shows(&harness, "the result cannot be checked"));
+    click(&mut harness, "Details");
     assert!(shows(&harness, "Left: the prompts and the settings entry"));
 }
 
@@ -540,14 +561,14 @@ fn a_project_without_sessions_is_purged_from_its_details() {
     harness.get_by_label_contains("Details of my app").click();
     harness.run_steps(3);
     click_confirm(&mut harness, "Purge project data and memory");
-    wait_for(&mut harness, "Program");
+    wait_for_plan(&mut harness);
     assert!(shows(&harness, "no sessions left"));
     assert!(!shows(&harness, "0 sessions") && !shows(&harness, "Will be deleted"));
     assert!(shows(&harness, "Purge deletes these memory files: "));
     let purge = "Purge Claude Code data of my app";
     click(
         &mut harness,
-        "I accept that a purge removes more than sessions, as listed above.",
+        "I accept that a purge removes more than sessions. See \"What will happen?\".",
     );
     click_confirm(&mut harness, purge);
     assert!(shows(&harness, "Cancel"), "the memory was not accepted");
@@ -581,7 +602,11 @@ fn unchecked_memory_cannot_be_accepted_before_its_warning_was_in_view() {
         let toggled = harness.get_by_label_contains(ACCEPT);
         toggled.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
     };
+    let hint = "(Read \"What will happen?\" first.)";
     assert!(!click(&mut harness));
+    assert!(shows(&harness, hint));
+    super::action_tests::click(&mut harness, "What will happen?");
+    assert!(!click(&mut harness), "the warning is below the window");
     // Past the warning, which is never drawn.
     harness.key_press(Key::End);
     harness.run_steps(3);
@@ -593,12 +618,14 @@ fn unchecked_memory_cannot_be_accepted_before_its_warning_was_in_view() {
         harness.run_steps(3);
     }
     assert!(click(&mut harness));
+    assert!(!shows(&harness, hint));
 }
 
 #[test]
 fn deleting_the_sessions_and_purging_cannot_be_confused() {
     const KEPT: &str = "Project memory is KEPT.";
     const DELETED: &str = "Project memory is DELETED";
+    const PURGES: &str = "Also deletes project memory and prompts.";
     const DELETE: &str = "Delete all sessions";
     const PURGE: &str = "Purge project data and memory";
     for size in [egui::vec2(680.0, 400.0), egui::vec2(960.0, 680.0)] {
@@ -642,7 +669,7 @@ fn deleting_the_sessions_and_purging_cannot_be_confused() {
         };
 
         open(&mut harness, PURGE);
-        ends(&harness, DELETED, "Purge Claude Code data of my app");
+        ends(&harness, PURGES, "Purge Claude Code data of my app");
         assert!(!shows(&harness, "KEPT"));
         click(&mut harness, "Cancel");
         // The details are still open.
@@ -651,7 +678,7 @@ fn deleting_the_sessions_and_purging_cannot_be_confused() {
         open(&mut harness, DELETE);
         let confirm = "Permanently delete 2 sessions of my app";
         ends(&harness, KEPT, confirm);
-        assert!(!shows(&harness, "DELETED"));
+        assert!(!shows(&harness, "DELETED") && !shows(&harness, PURGES));
         click_confirm(&mut harness, confirm);
         wait_for(&mut harness, "Everything was done");
         ends(
@@ -669,7 +696,7 @@ fn deleting_the_sessions_and_purging_cannot_be_confused() {
     harness.run_steps(3);
     assert!(!shows(&harness, "Purge") && !shows(&harness, "Project memory"));
     click(&mut harness, DELETE);
-    wait_for(&mut harness, "Program");
+    wait_for_plan(&mut harness);
     assert!(shows(&harness, "Codex may keep memories"));
     assert!(!shows(&harness, "This keeps the project's memory"));
     assert!(!shows(&harness, "Project memory"));
@@ -719,6 +746,7 @@ fn stop_waits_for_the_current_item_and_skips_the_rest() {
     wait_for(&mut harness, "Working on item 1 of 3");
     go.send(()).unwrap();
     assert!(shows(&harness, "a large batch can take minutes"));
+    click(&mut harness, "Details");
     assert!(shows(&harness, "Waiting: "));
     // The run cannot be left.
     harness.key_press(Key::Escape);
@@ -822,6 +850,9 @@ fn a_partial_result_shows_its_reason_and_leftovers() {
         &harness,
         "ended without an error, but something is still there"
     ));
+    // The rest is in the details.
+    assert!(!shows(&harness, "Left: "));
+    click(&mut harness, "Details");
     assert!(shows(&harness, "Left: 1 row(s) of"));
     harness.get_by_label("Copy results").click();
     let copied = (0..3).find_map(|_| {
@@ -870,10 +901,64 @@ fn blocked_items_have_their_whole_reason() {
     ] {
         assert!(shows(&harness, text), "{text}");
     }
+    // It is also in view without the details, in one line. The first Escape closes only these.
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+    assert!(!shows(&harness, "Program") && shows(&harness, "Cancel"));
+    let short = harness.get_by_label_contains(&reason);
+    assert!(
+        short
+            .accesskit_node()
+            .value()
+            .unwrap()
+            .starts_with("Left out: ")
+    );
+    assert!(short.rect().right() <= 680.0 && short.rect().height() < 20.0);
     harness.key_press(Key::Escape);
     harness.run_steps(2);
     assert!(shows(&harness, "Select all"));
     assert!(own.exists());
+}
+
+/// The smallest window, with every box that a purge can need.
+#[test]
+fn the_buttons_and_boxes_stay_in_the_smallest_window() {
+    let lab = purge_lab();
+    for number in 10..30 {
+        let id = format!("eeeeeeee-0000-4000-8000-0000000000{number}");
+        lab.fixture.claude("my app", &id);
+    }
+    fs::remove_dir_all(lab.fixture.path("my app")).unwrap();
+    lab.version.set(Version(2, 2, 0));
+    let (mut harness, _go) = window(&lab);
+    let size = egui::vec2(680.0, 400.0);
+    harness.set_size(size);
+    let ctx = harness.ctx.clone();
+    let request = Request::Purge(lab.fixture.path("my app"));
+    harness.state_mut().request(request, &ctx);
+    wait_for(&mut harness, "What will happen?");
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+    for open in [false, true] {
+        if open {
+            click(&mut harness, "What will happen?");
+        }
+        let boxes: Vec<_> = harness.get_all_by_role(Role::CheckBox).collect();
+        assert_eq!(boxes.len(), 4);
+        let confirm = harness.get_all_by_label("Purge Claude Code data of my app");
+        for rect in boxes.iter().map(|node| node.rect()) {
+            assert!(window.contains_rect(rect), "{rect}");
+        }
+        for node in [harness.get_by_label("Cancel"), confirm.last().unwrap()] {
+            assert!(window.contains_rect(node.rect()), "{}", node.rect());
+            assert!(boxes[3].rect().bottom() <= node.rect().top());
+        }
+        // One of the boxes needs the details, so the way to them is in view above the boxes.
+        let details = harness.get_by_label("What will happen?").rect();
+        let memory = harness.get_by_label("Also deletes project memory and prompts.");
+        let below = memory.rect().top();
+        assert!(details.bottom() <= below, "{details} {below}");
+        assert!(open || shows(&harness, " warnings"));
+    }
 }
 
 #[test]
@@ -892,7 +977,7 @@ fn archiving_says_that_it_frees_nothing_and_does_not_look_like_deleting() {
     assert!(harness.state().action.is_none());
     click(&mut harness, "Select all");
     click(&mut harness, "Archive selected");
-    wait_for(&mut harness, "Program");
+    wait_for_plan(&mut harness);
     assert!(shows(&harness, "Archiving is not deletion."));
     assert!(shows(&harness, "Will be archived"));
     assert!(!shows(&harness, "cannot be undone"));

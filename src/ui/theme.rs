@@ -70,6 +70,8 @@ pub const SHADOW_POPUP: Shadow = Shadow {
 };
 
 // Type sizes in points.
+/// The question before an action, and its result.
+pub const DISPLAY: f32 = 22.0;
 pub const TITLE: f32 = 18.0;
 /// The text of a large button.
 pub const LARGE: f32 = 15.0;

@@ -21,21 +21,21 @@ Some traces stay after every deletion. The sections "Codex" and "Claude Code" li
 
 ## Actions
 
-Every action first shows a plan with the sessions, files, commands and known leftovers. Near its top is one line for each project, with the number of sessions, the size and the newest activity, so that a wrong selection stands out. Nothing is archived or deleted before you confirm it. Afterwards MASKL reads the storage again and reports each item, so a partial result is not shown as success.
+Every action first shows a plan with the sessions, files, commands and known leftovers. The number of projects and sessions, and for a deletion the size, is shown at once. "What will happen?" opens the rest, with one line for each project, its number of sessions, size and newest activity near the top, so that a wrong selection stands out. Nothing is archived or deleted before you confirm it. Afterwards MASKL reads the storage again and reports each item, so a partial result is not shown as success.
 
 To find sessions, filter the list by text, project, status, size and age. "Folder is missing" in the status filter finds the sessions of project folders that are gone, and a moved or renamed folder counts too. The age counts from the newest activity of a session and everything that is deleted with it. A folder on a drive that was not checked and an unknown date never match.
 
 "No sessions left" in the status filter lists the Claude Code projects that still have a settings entry in `.claude.json` but no session on this computer, with the size of their memory. Open the details of one to purge what is left of it. MASKL found no sessions that ran in these folders. Worktrees are listed separately.
 
-While a program runs that can have sessions open, a line above the list names it with its process ID, but never with its command line, which can hold a prompt. Close it and press "Check again". A plan that is blocked as a whole has the same button.
+While a program runs that can have sessions open, a line above the list says so. The "?" button beside it names the program with its process ID, but never with its command line, which can hold a prompt. Close it and press "Check again". A plan that is blocked as a whole has the same button.
 
 | Action | Codex | Claude Code |
 | --- | --- | --- |
-| Delete selected | Yes, with subagents. Works for archived sessions too, and archiving first is not needed. | Yes, with subagents. Project memory stays. |
-| Delete all sessions (one project) | Yes. The same as selecting every session of the project. | Yes. The same as selecting every session of the project. Project memory stays. |
-| Purge project data and memory (one project) | No such command. | Yes. Deletes all sessions and also project memory, typed prompts and the project's settings entry. Shared memory can stay, and the plan says so. Needs its own confirmation. |
-| Delete on server | Shows the steps and opens the provider's page. You delete there yourself, before you delete in MASKL. | Shows the steps and opens the provider's page. You delete there yourself, before you delete in MASKL. |
-| Archive selected and Unarchive selected, under "More" | Yes. Archiving only hides a session. It moves the session to Codex's archive, deletes nothing and frees no space. Unarchive moves it back. | No. MASKL found no command that archives a local session. |
+| Delete | Yes, with subagents. Works for archived sessions too, and archiving first is not needed. | Yes, with subagents. Project memory stays. |
+| Delete all sessions, in the details of a project | Yes. The same as selecting every session of the project. | Yes. The same as selecting every session of the project. Project memory stays. |
+| Purge (one project) | No such command. | Yes. Deletes all sessions and also project memory, typed prompts and the project's settings entry. Shared memory can stay, and the plan says so. Needs its own confirmation. |
+| Delete on server, behind the "?" button at the top | Shows the steps and opens the provider's page. You delete there yourself, before you delete in MASKL. | Shows the steps and opens the provider's page. You delete there yourself, before you delete in MASKL. |
+| Archive and Unarchive | Yes. Archiving only hides a session. It moves the session to Codex's archive, deletes nothing and frees no space. Unarchive moves it back. | No. MASKL found no command that archives a local session. |
 
 ## Codex
 
@@ -113,7 +113,7 @@ The Claude folder is `%USERPROFILE%\.claude`, or the folder in `CLAUDE_CONFIG_DI
 
 If another project shares the folder with the transcripts, its sessions and the shared memory stay. The plan says which case applies.
 
-If the project folder is gone, nobody can see whether a Git worktree elsewhere still uses the memory. The plan then lists the memory files and needs its own confirmation for them.
+If the project folder is gone, nobody can see whether a Git worktree elsewhere still uses the memory. The plan then lists the memory files under "What will happen?" and needs its own confirmation for them, which you can give only after that list was in view.
 
 The preview starts Claude Code, which can write a backup of its settings or change them. MASKL itself changes nothing before you confirm.
 
@@ -123,7 +123,7 @@ Subagents are deleted with their session. They cannot be deleted alone.
 
 ### Project memory
 
-Deleting sessions keeps project memory. If a deletion takes all sessions of a project, the plan reminds you that a purge would also remove the memory, the typed prompts and the settings entry. Afterwards you find the project under "No sessions left", if `.claude.json` has an entry for it. Only "Purge project data and memory" can remove it. The confirmation says near the top whether memory is kept or deleted.
+Deleting sessions keeps project memory. If a deletion takes all sessions of a project, the plan reminds you that a purge would also remove the memory, the typed prompts and the settings entry. Afterwards you find the project under "No sessions left", if `.claude.json` has an entry for it. Only "Purge" can remove it. The confirmation says above its buttons whether memory is kept or deleted.
 
 ### What stays after deleting a session
 
@@ -289,7 +289,7 @@ The tests ran on Windows 11 with the real programs, disposable sessions and a lo
 MASKL asks GitHub once at each start whether there is a newer release. There is no setting to turn this off. Without a connection, or if anything goes wrong, MASKL says nothing and works as usual. It does not ask again until the next start.
 
 - The check is one request to `api.github.com`. It sends the name and version of MASKL, such as `maskl/0.2.0`. As with every connection, GitHub sees your IP address. Nothing about you, your sessions or your projects is sent.
-- If there is a newer release, "Update available" appears next to Information. Nothing is downloaded until you press "Update & restart".
+- If there is a newer release, "Update available" appears at the top. Nothing is downloaded until you press "Update & restart".
 - An update downloads three files from the release on `github.com`, which sends the download on to GitHub's file servers: the program, a list of checksums and its signature.
 - MASKL installs the program only if the signature is from the key of MASKL's maker and the checksum is right. The public key is part of MASKL.
 - Then MASKL closes its other windows of the same file, puts the new version in its place and starts it. If the new version does not start, the old one comes back.

@@ -235,8 +235,8 @@ pub fn large_button(ui: &mut Ui, icon: Option<&str>, text: &str, name: &str) -> 
     named_control(ui, Kind::Secondary, true, icon, text, name)
 }
 
-pub fn large_primary_button(ui: &mut Ui, icon: Option<&str>, text: &str) -> Response {
-    named_control(ui, Kind::Primary, true, icon, text, text)
+pub fn large_primary_button(ui: &mut Ui, icon: Option<&str>, text: &str, name: &str) -> Response {
+    named_control(ui, Kind::Primary, true, icon, text, name)
 }
 
 /// Only for what deletes.

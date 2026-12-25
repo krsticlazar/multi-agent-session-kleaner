@@ -14,7 +14,8 @@ use std::{
 };
 
 use eframe::egui::{
-    self, Color32, FontId, Key, Rect, RichText, Stroke, Ui, UiBuilder, ViewportCommand, pos2, vec2,
+    self, Color32, FontId, Id, Key, Rect, RichText, Sense, Stroke, Ui, UiBuilder, ViewportCommand,
+    pos2, vec2,
 };
 
 use super::{
@@ -36,6 +37,8 @@ use crate::{
 /// From here on, a deletion needs an extra acknowledgement.
 const LARGE_COUNT: usize = 20;
 const LARGE_SIZE: u64 = 1 << 30;
+/// Of what the modal shows, without its margins. It fits in the smallest window.
+const WIDTH: f32 = 560.0;
 
 const TAKES_TIME: &str =
     "Each item is checked before and after it changes, so a large batch can take minutes.";
@@ -81,6 +84,14 @@ impl Preview {
         match &operation.method {
             Method::Purge { command, .. } => &command[2],
             _ => &operation.sessions[0].id,
+        }
+    }
+
+    /// The name of the only item, or how many there are.
+    fn short_label(&self, items: &[&str]) -> String {
+        match items {
+            [item] => self.names.get(*item).map_or(*item, String::as_str).into(),
+            _ => count_text(items.len(), "session"),
         }
     }
 
@@ -159,7 +170,13 @@ pub struct Action {
     provider: Provider,
     request: Request,
     stage: Stage,
+    /// What must be seen without opening the details, each in one line.
+    short: Lines,
+    /// The details, which are closed at first.
     lines: Lines,
+    pub(super) open: bool,
+    /// The height of what is below the part that scrolls.
+    pinned: f32,
     /// What planning has read, for the run.
     cache: Cache,
     /// The user closed the window during the run.
@@ -184,7 +201,10 @@ impl Action {
             provider,
             request: request.clone(),
             stage: Stage::Planning(receiver),
+            short: Lines::default(),
             lines: Lines::default(),
+            open: false,
+            pinned: 0.0,
             cache: Cache::default(),
             closing: false,
             refused: None,
@@ -222,6 +242,13 @@ impl Action {
                     let unchecked = "Purge deletes these memory files: ";
                     let mut lines = self.lines.lines.iter();
                     self.lines.unread = lines.position(|line| line.text.contains(unchecked));
+                    // If nothing can be done, the reasons are all there is to show.
+                    self.open = preview.plan.operations.is_empty();
+                    self.short = Lines::new(if self.open {
+                        Vec::new()
+                    } else {
+                        left_out_short(&preview).collect()
+                    });
                     let accepts = accepts(&self.request, &preview);
                     self.stage = Stage::Confirm(preview, accepts);
                     self.cache = cache.clone();
@@ -248,6 +275,7 @@ impl Action {
                             *results = now;
                             let all = preview.plan.operations.len();
                             *left = time_left(started.elapsed(), results.len(), all);
+                            self.short = Lines::new(problems(preview, results));
                             self.lines = Lines::new(progress(preview, results));
                         }
                         Ok(Step::Finished(all)) => {
@@ -280,6 +308,10 @@ impl Action {
                     return None;
                 }
                 forget_focus(ctx);
+                self.open = false;
+                let mut short = problems(preview, results);
+                short.extend(left_out_short(preview));
+                self.short = Lines::new(short);
                 self.lines = Lines::new(outcome(&self.request, preview, results));
                 let results = std::mem::take(results);
                 // What went wrong stays on the screen, also if the user wanted to leave.
@@ -288,7 +320,8 @@ impl Action {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
                 let confirmed = question(&self.request, preview);
-                let header = result_header(self.provider, &self.request, &confirmed, &results);
+                let header =
+                    result_header(self.provider, &self.request, &confirmed, preview, &results);
                 let lines = self.lines.lines.iter().map(|line| match line.style {
                     Style::Text => format!("  {}", line.text),
                     _ => line.text.clone(),
@@ -349,6 +382,8 @@ impl Action {
             thread_ctx.request_repaint();
         });
         forget_focus(ctx);
+        self.open = false;
+        self.short = Lines::default();
         self.lines = Lines::new(progress(preview, &[]));
         let Stage::Confirm(preview, _) = std::mem::replace(&mut self.stage, Stage::Broken) else {
             unreachable!();
@@ -365,12 +400,7 @@ impl Action {
 
     /// Fills the window until the user leaves. `selected` is how many sessions of the list are
     /// selected, if the list is up to date.
-    pub fn show(
-        &mut self,
-        ui: &mut Ui,
-        frame: egui::Frame,
-        selected: Option<usize>,
-    ) -> Option<Exit> {
+    pub fn show(&mut self, ui: &mut Ui, selected: Option<usize>) -> Option<Exit> {
         // Each stage has its own IDs, so that a key press meant for one never reaches the next.
         let stage = match &self.stage {
             Stage::Planning(_) | Stage::Broken => "action-planning",
@@ -378,15 +408,37 @@ impl Action {
             Stage::Running { .. } => "action-running",
             Stage::Done { .. } => "action-done",
         };
-        egui::Panel::top((stage, "top"))
-            .frame(frame)
-            .show(ui, |ui| self.header(ui, selected));
         let (mut leave, mut run) = (false, false);
-        egui::Panel::bottom((stage, "bottom"))
-            .frame(frame)
-            .show(ui, |ui| (leave, run) = self.buttons(ui));
-        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
-            self.lines.show(ui, stage);
+        let window = ui.ctx().content_rect().size();
+        let modal = egui::Modal::new(Id::unique(stage))
+            // There is nothing behind it to dim.
+            .backdrop_color(Color32::TRANSPARENT)
+            .frame(egui::Frame::popup(ui.style()).inner_margin(theme::M4));
+        modal.show(ui.ctx(), |ui| {
+            ui.set_width(WIDTH.min(window.x - 4.0 * theme::S4));
+            ui.spacing_mut().item_spacing.y = theme::S2;
+            // The buttons always stay in the window, and the rest scrolls.
+            let room = (window.y - 4.0 * theme::S4 - self.pinned).max(0.0);
+            egui::ScrollArea::vertical()
+                .id_salt(stage)
+                .auto_shrink([false, true])
+                // Otherwise it does not grow with its content.
+                .min_scrolled_height(room)
+                .max_height(room)
+                .show(ui, |ui| {
+                    widgets::scroll_keys(ui);
+                    // Room for the scroll bar.
+                    ui.set_max_width(ui.available_width() - theme::S3);
+                    self.content(ui, selected);
+                });
+            let top = ui.min_rect().bottom();
+            ui.add_space(theme::S2);
+            (leave, run) = self.buttons(ui);
+            let pinned = ui.min_rect().bottom() - top;
+            if self.pinned != pinned {
+                self.pinned = pinned;
+                ui.ctx().request_repaint();
+            }
         });
         if run {
             self.run(ui.ctx());
@@ -395,23 +447,36 @@ impl Action {
         if self.again {
             return Some(Exit::Again(self.request.clone()));
         }
-        (!running && (leave || ui.input(|input| input.key_pressed(Key::Escape))))
-            .then_some(Exit::Back)
+        let mut escape = ui.input(|input| input.key_pressed(Key::Escape));
+        // The first one only closes the details, if they can be closed.
+        if escape && self.open && !self.nothing_to_do() {
+            self.open = false;
+            escape = false;
+        }
+        (!running && (leave || escape)).then_some(Exit::Back)
     }
 
-    fn header(&self, ui: &mut Ui, selected: Option<usize>) {
-        let (icon, color) = if self.request.deletes() {
-            (icons::TRASH, theme::DANGER)
-        } else {
-            (icons::INBOX, theme::ACCENT)
+    fn nothing_to_do(&self) -> bool {
+        matches!(&self.stage, Stage::Confirm(preview, _) if preview.plan.operations.is_empty())
+    }
+
+    /// Everything but the buttons and what must stay beside them.
+    fn content(&mut self, ui: &mut Ui, selected: Option<usize>) {
+        let (icon, color) = match self.request {
+            Request::Purge(_) => (icons::ALERT, theme::FAILED),
+            _ if self.request.deletes() => (icons::TRASH, theme::FAILED),
+            _ => (icons::INBOX, theme::ACCENT),
         };
         let title = |ui: &mut Ui, icon: &str, color: Color32, text: &str| {
             ui.horizontal(|ui| {
-                widgets::icon(ui, icon, theme::TITLE, color);
-                let text = RichText::new(text).font(fonts::semibold(theme::TITLE));
+                widgets::icon(ui, icon, theme::DISPLAY, color);
+                let text = RichText::new(text).font(fonts::semibold(theme::DISPLAY));
                 ui.add(egui::Label::new(text.color(theme::TEXT_PRIMARY)).wrap());
             });
         };
+        // What the details are called, if they can be closed.
+        let mut toggle = Some("Details");
+        let mut warnings = 0;
         match &self.stage {
             Stage::Planning(_) => {
                 title(ui, icon, color, "Making the plan");
@@ -419,30 +484,46 @@ impl Action {
                     ui.spinner();
                     ui.label("Reading the sessions again. Nothing changes yet.");
                 });
+                return;
             }
             Stage::Broken => {
                 title(ui, icons::ALERT, theme::INTERRUPTED, "There is no plan");
-                ui.label(
+                widgets::wrapped(
+                    ui,
                     "Planning stopped unexpectedly. Nothing was changed. Go back and try again.",
                 );
+                return;
+            }
+            Stage::Confirm(preview, _) if preview.plan.operations.is_empty() => {
+                let done = match self.request {
+                    Request::Archive(_) => "archived",
+                    Request::Unarchive(_) => "unarchived",
+                    Request::Purge(_) => "purged",
+                    _ => "deleted",
+                };
+                let text = format!("Nothing can be {done}");
+                title(ui, icons::ALERT, theme::WAITING, &text);
+                widgets::wrapped(ui, &summary(&self.request, preview));
+                toggle = None;
             }
             Stage::Confirm(preview, _) => {
-                if preview.plan.operations.is_empty() {
-                    let done = match self.request {
-                        Request::Archive(_) => "archived",
-                        Request::Unarchive(_) => "unarchived",
-                        Request::Purge(_) => "purged",
-                        _ => "deleted",
-                    };
-                    let text = format!("Nothing can be {done}");
-                    title(ui, icons::ALERT, theme::WAITING, &text);
+                title(ui, icon, color, &question(&self.request, preview));
+                ui.label(large(if self.request.deletes() {
+                    "Are you sure? This cannot be undone."
                 } else {
-                    title(ui, icon, color, &question(&self.request, preview));
-                }
-                ui.label(summary(&self.request, preview));
-                if self.request.deletes() {
-                    memory(ui, &self.request, preview);
-                }
+                    "Nothing is deleted."
+                }));
+                egui::Frame::new()
+                    .fill(theme::GLASS)
+                    .stroke(Stroke::new(1.0, theme::GLASS_STROKE))
+                    .corner_radius(theme::R_MD)
+                    .inner_margin(theme::S2)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        widgets::wrapped(ui, &summary(&self.request, preview));
+                    });
+                toggle = Some("What will happen?");
+                warnings = hidden_warnings(preview);
             }
             Stage::Running {
                 preview,
@@ -477,23 +558,54 @@ impl Action {
             Stage::Done {
                 results, header, ..
             } => {
-                let (icon, color) = if results.iter().all(is_clean) {
-                    (icons::CHECK, theme::RUNNING)
-                } else {
-                    (icons::ALERT, theme::WAITING)
+                let (icon, color) = match header[0].as_str() {
+                    ALL_DONE => (icons::CHECK, theme::RUNNING),
+                    NOTHING_DONE => (icons::X, theme::FAILED),
+                    _ => (icons::ALERT, theme::WAITING),
                 };
+                debug_assert_eq!(header[0] == ALL_DONE, results.iter().all(is_clean));
                 title(ui, icon, color, &header[0]);
-                let confirmed = RichText::new(&header[1]).color(theme::TEXT_PRIMARY);
-                ui.add(egui::Label::new(confirmed).wrap());
                 for text in &header[2..] {
-                    ui.label(text);
+                    ui.add(egui::Label::new(large(text)).wrap());
                 }
+                let confirmed = RichText::new(&header[1]).color(theme::TEXT_SECONDARY);
+                ui.add(egui::Label::new(confirmed).wrap());
                 if let Some(selected @ 1..) = selected {
                     let are = if selected == 1 { "is" } else { "are" };
                     let sessions = count_text(selected, "session");
                     ui.label(format!("{sessions} {are} still selected."));
                 }
             }
+        }
+        self.short.show(ui);
+        if let Some(text) = toggle {
+            let icon = if self.open {
+                icons::CHEVRON_DOWN
+            } else {
+                icons::CHEVRON_RIGHT
+            };
+            let button = ui.horizontal(|ui| {
+                let button = widgets::button(ui, Some(icon), text);
+                if warnings > 0 {
+                    widgets::icon(ui, icons::ALERT, theme::BODY, theme::WAITING);
+                    let text = RichText::new(count_text(warnings, "warning"));
+                    ui.label(text.color(theme::WAITING));
+                }
+                button
+            });
+            let button = button.inner;
+            if button.clicked() {
+                self.open = !self.open;
+                if self.open {
+                    // In a low window the details would open out of view.
+                    button.scroll_to_me(Some(egui::Align::TOP));
+                }
+            }
+            ui.ctx()
+                .accesskit_node_builder(button.id, |node| node.set_expanded(self.open));
+        }
+        if self.open {
+            self.lines.show(ui);
         }
     }
 
@@ -504,20 +616,24 @@ impl Action {
             _ => String::new(),
         };
         match &mut self.stage {
-            Stage::Planning(_) => (widgets::button(ui, None, "Cancel").clicked(), false),
-            Stage::Broken => (widgets::button(ui, None, "Back").clicked(), false),
+            Stage::Planning(_) => (cancel(ui), false),
+            Stage::Broken => (
+                widgets::large_button(ui, None, "Back", "Back").clicked(),
+                false,
+            ),
             Stage::Confirm(preview, _) if preview.plan.operations.is_empty() => {
                 let back = ui.horizontal(|ui| {
-                    let back = widgets::button(ui, None, "Back").clicked();
-                    let icon = Some(icons::REFRESH);
-                    self.again = widgets::button(ui, icon, "Check again").clicked();
+                    let back = widgets::large_button(ui, None, "Back", "Back").clicked();
+                    let (icon, again) = (Some(icons::REFRESH), "Check again");
+                    self.again = widgets::large_button(ui, icon, again, again).clicked();
                     back
                 });
                 (back.inner, false)
             }
             Stage::Done { copy, .. } => {
                 let back = ui.horizontal(|ui| {
-                    let back = widgets::button(ui, None, "Back to sessions").clicked();
+                    let text = "Back to sessions";
+                    let back = widgets::large_button(ui, None, text, text).clicked();
                     widgets::copy_button(ui, "copy-results", "Copy results", copy);
                     back
                 });
@@ -525,13 +641,21 @@ impl Action {
             }
             Stage::Running { stop, .. } => {
                 ui.add_enabled_ui(!stop.load(Relaxed), |ui| {
-                    if widgets::button(ui, None, "Stop after this item").clicked() {
+                    let text = "Stop after this item";
+                    if widgets::large_button(ui, None, text, text).clicked() {
                         stop.store(true, Relaxed);
                     }
                 });
                 (false, false)
             }
-            Stage::Confirm(_, accepts) => {
+            Stage::Confirm(preview, accepts) => {
+                // Close together, so that "What will happen?" is in view in the smallest window.
+                let spacing = ui.spacing_mut();
+                spacing.interact_size.y = 24.0;
+                spacing.item_spacing.y = 2.0;
+                if self.request.deletes() {
+                    memory(ui, &self.request, preview);
+                }
                 if let Some(reason) = &self.refused {
                     problem(ui, theme::WAITING, reason);
                 }
@@ -540,7 +664,7 @@ impl Action {
                     let unread = memory && self.lines.unread.is_some();
                     let mut text = accept.text.clone();
                     if unread {
-                        text.push_str(" (scroll down first)");
+                        text.push_str(" (Read \"What will happen?\" first.)");
                     }
                     ui.add_enabled_ui(!unread, |ui| {
                         // The theme's outline is too faint for a box this small.
@@ -549,26 +673,40 @@ impl Action {
                         ui.checkbox(&mut accept.accepted, text);
                     });
                 }
+                ui.add_space(theme::S1);
                 let ready = accepts.iter().all(|accept| accept.accepted);
                 let deletes = self.request.deletes();
-                egui::Sides::new().show(
-                    ui,
-                    |ui| widgets::button(ui, None, "Cancel").clicked(),
-                    |ui| {
-                        ui.add_enabled_ui(ready, |ui| {
-                            if deletes {
-                                widgets::danger_button(ui, Some(icons::TRASH), &question)
-                            } else {
-                                widgets::primary_button(ui, Some(icons::INBOX), &question)
-                            }
-                            .clicked()
-                        })
-                        .inner
-                    },
-                )
+                egui::Sides::new().show(ui, cancel, |ui| {
+                    ui.add_enabled_ui(ready, |ui| {
+                        // The title has the whole question, which can be long.
+                        let (icon, text) = match self.request {
+                            Request::Archive(_) => (icons::INBOX, "Archive"),
+                            Request::Unarchive(_) => (icons::INBOX, "Unarchive"),
+                            Request::Purge(_) => (icons::ALERT, "Purge"),
+                            _ => (icons::TRASH, "Permanently delete"),
+                        };
+                        if deletes {
+                            widgets::large_danger_button(ui, Some(icon), text, &question)
+                        } else {
+                            widgets::large_primary_button(ui, Some(icon), text, &question)
+                        }
+                        .clicked()
+                    })
+                    .inner
+                })
             }
         }
     }
+}
+
+fn cancel(ui: &mut Ui) -> bool {
+    widgets::large_button(ui, None, "Cancel", "Cancel").clicked()
+}
+
+fn large(text: &str) -> RichText {
+    RichText::new(text)
+        .size(theme::LARGE)
+        .color(theme::TEXT_PRIMARY)
 }
 
 /// The action in words, for the title, the button and the results.
@@ -590,14 +728,23 @@ fn question(request: &Request, preview: &Preview) -> String {
     }
 }
 
-/// What the plan does to memory. Above the list, so that it cannot be scrolled away.
+/// What the plan does to memory. Beside the buttons, so that it cannot be scrolled away.
 fn memory(ui: &mut Ui, request: &Request, preview: &Preview) {
     let (icon, color) = match request {
         Request::Purge(_) => (icons::ALERT, theme::WAITING),
         _ => (icons::INBOX, theme::TEXT_PRIMARY),
     };
     let operations = preview.plan.operations.iter();
-    let mut texts: Vec<_> = operations.map(|o| o.memory.as_str()).collect();
+    let purges = matches!(request, Request::Purge(_));
+    let short = |memory: &'_ str| match memory {
+        _ if !purges => memory.to_owned(),
+        // The details have the rest.
+        _ if memory.starts_with("Project memory is DELETED") => {
+            "Also deletes project memory and prompts.".into()
+        }
+        _ => "Also deletes prompts. Project memory is KEPT.".into(),
+    };
+    let mut texts: Vec<String> = operations.map(|o| short(&o.memory)).collect();
     // All sessions of a provider say the same.
     texts.dedup();
     for text in texts {
@@ -680,7 +827,8 @@ fn accepts(request: &Request, preview: &Preview) -> Vec<Accept> {
                     name(plan.provider)
                 ),
                 Acknowledgement::ProjectPurge => {
-                    "I accept that a purge removes more than sessions, as listed above.".into()
+                    "I accept that a purge removes more than sessions. See \"What will happen?\"."
+                        .into()
                 }
                 Acknowledgement::MemoryUnchecked => {
                     "I accept that a Git worktree elsewhere may still use the deleted memory."
@@ -714,9 +862,14 @@ fn summary(request: &Request, preview: &Preview) -> String {
         return format!("{provider} · There is nothing to do. The reasons are below.");
     }
     let (sessions, subagents) = preview.counts();
-    let mut parts = vec![provider.to_owned(), count_text(sessions, "session")];
+    let mut parts = vec![provider.to_owned()];
     if sessions == 0 {
-        parts[1] = "no sessions left".into();
+        parts.push("no sessions left".into());
+    } else {
+        let projects = preview.sessions().map(|s| project(s.project.as_deref()));
+        let projects = projects.collect::<HashSet<_>>().len();
+        parts.push(count_text(projects, "project"));
+        parts.push(count_text(sessions, "session"));
     }
     if subagents > 0 {
         parts.push(count_text(subagents, "subagent"));
@@ -728,6 +881,53 @@ fn summary(request: &Request, preview: &Preview) -> String {
         parts.push(format!("{} left out", plan.blocked.len()));
     }
     parts.join(" · ")
+}
+
+/// The blocked items with the same reasons, together.
+fn blocked(preview: &Preview) -> Vec<(&[String], Vec<&str>)> {
+    let mut groups: Vec<(&[String], Vec<&str>)> = Vec::new();
+    for blocked in &preview.plan.blocked {
+        let same = groups.iter_mut().find(|(r, _)| *r == blocked.reasons);
+        match same {
+            Some((_, items)) => items.push(&blocked.item),
+            None => groups.push((&blocked.reasons, vec![&blocked.item])),
+        }
+    }
+    groups
+}
+
+fn left_out(lines: &mut Vec<Line>, preview: &Preview) {
+    if !preview.plan.blocked.is_empty() {
+        lines.push(Line::heading("Left out, because it is blocked"));
+    }
+    for (reasons, items) in blocked(preview) {
+        if let [item] = items.as_slice() {
+            lines.push(Line::item(preview.label(item)));
+            lines.extend(reasons.iter().map(Line::text));
+        } else {
+            let count = count_text(items.len(), "session");
+            lines.push(Line::item(format!("{count} for the same reason")));
+            lines.extend(reasons.iter().map(Line::text));
+            let labels = items.iter().map(|item| preview.label(item));
+            lines.extend(labels.map(|label| Line::text(format!("Session: {label}"))));
+        }
+    }
+}
+
+/// One line for each reason.
+fn left_out_short(preview: &Preview) -> impl Iterator<Item = Line> {
+    blocked(preview).into_iter().map(|(reasons, items)| {
+        let what = preview.short_label(&items);
+        let text = format!("Left out: {what} · {}", reasons.join("; "));
+        Line::short(icons::ALERT, theme::WAITING, text)
+    })
+}
+
+/// How many warnings only the details have. What happens to memory is beside the buttons.
+fn hidden_warnings(preview: &Preview) -> usize {
+    let plan: &Contents = &preview.plan;
+    let known = |text: &&String| !plan.operations.iter().any(|o| o.memory == **text);
+    plan.warnings.iter().filter(known).count() + plan.notes.len()
 }
 
 /// The whole plan. Nothing is shortened.
@@ -760,37 +960,12 @@ fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
     if plan.operations.len() > 1 {
         lines.push(Line::text(TAKES_TIME));
     }
-    // The header has what a purge does to memory.
-    let in_header = |text: &String| plan.operations.iter().any(|o| o.memory == *text);
-    let warnings = plan.warnings.iter().filter(|text| !in_header(text));
-    lines.extend(warnings.map(Line::warning));
+    lines.extend(plan.warnings.iter().map(Line::warning));
     let unseen = plan.notes.iter();
     lines.extend(unseen.map(|note| Line::warning(format!("Not everything was read: {note}"))));
 
     projects(&mut lines, request, preview);
-    if !plan.blocked.is_empty() {
-        lines.push(Line::heading("Left out, because it is blocked"));
-        let mut groups: Vec<(&[String], Vec<&str>)> = Vec::new();
-        for blocked in &plan.blocked {
-            let same = groups.iter_mut().find(|(r, _)| *r == blocked.reasons);
-            match same {
-                Some((_, items)) => items.push(&blocked.item),
-                None => groups.push((&blocked.reasons, vec![&blocked.item])),
-            }
-        }
-        for (reasons, items) in groups {
-            if let [item] = items.as_slice() {
-                lines.push(Line::item(preview.label(item)));
-                lines.extend(reasons.iter().map(Line::text));
-            } else {
-                let count = count_text(items.len(), "session");
-                lines.push(Line::item(format!("{count} for the same reason")));
-                lines.extend(reasons.iter().map(Line::text));
-                let labels = items.iter().map(|item| preview.label(item));
-                lines.extend(labels.map(|label| Line::text(format!("Session: {label}"))));
-            }
-        }
-    }
+    left_out(&mut lines, preview);
     let section = |lines: &mut Vec<Line>, title: &str, of: fn(&Operation) -> Vec<String>| {
         // Many sessions say the same.
         let mut seen = HashSet::new();
@@ -802,7 +977,7 @@ fn describe(request: &Request, preview: &Preview) -> Vec<Line> {
         }
     };
     // Before the sessions, which can be many.
-    // For a deletion, the header says it.
+    // For a deletion, it is beside the buttons.
     if !request.deletes() {
         section(&mut lines, "Memory", |o| vec![o.memory.clone()]);
     }
@@ -947,14 +1122,41 @@ fn status_text(status: Status) -> &'static str {
     }
 }
 
-fn result_line(result: &ItemResult, label: &str) -> Line {
-    let (icon, color) = match result.status {
+fn look(result: &ItemResult) -> (&'static str, Color32) {
+    match result.status {
         _ if is_clean(result) => (icons::CHECK, theme::RUNNING),
         Status::Skipped | Status::Unsupported => (icons::X, theme::TEXT_SECONDARY),
         Status::Failed => (icons::ALERT, theme::INTERRUPTED),
         // Also an unknown result, and something that is done, but not as planned.
         _ => (icons::ALERT, theme::WAITING),
+    }
+}
+
+/// What did not end as planned: one line for each status and reason.
+fn problems(preview: &Preview, results: &[ItemResult]) -> Vec<Line> {
+    let mut groups: Vec<(&ItemResult, Vec<&str>)> = Vec::new();
+    for result in results.iter().filter(|r| !is_clean(r)) {
+        let same = |r: &ItemResult| (r.status, &r.reason) == (result.status, &result.reason);
+        match groups.iter_mut().find(|(first, _)| same(first)) {
+            Some((_, items)) => items.push(&result.item),
+            None => groups.push((result, vec![&result.item])),
+        }
+    }
+    groups.sort_by_key(|(r, _)| r.status == Status::Skipped);
+    let line = |(result, items): (&ItemResult, Vec<&str>)| {
+        let (icon, color) = look(result);
+        let status = status_text(result.status);
+        let mut text = format!("{status}: {}", preview.short_label(&items));
+        if !result.reason.is_empty() {
+            text.push_str(&format!(" · {}", result.reason));
+        }
+        Line::short(icon, color, text)
     };
+    groups.into_iter().map(line).collect()
+}
+
+fn result_line(result: &ItemResult, label: &str) -> Line {
+    let (icon, color) = look(result);
     Line::note(
         icon,
         color,
@@ -962,7 +1164,8 @@ fn result_line(result: &ItemResult, label: &str) -> Line {
     )
 }
 
-fn totals(provider: Provider, request: &Request, results: &[ItemResult]) -> String {
+/// How many results there are of each kind.
+fn totals(provider: Provider, results: &[ItemResult]) -> String {
     use Status::*;
     let mut parts = vec![name(provider).to_owned()];
     for status in [
@@ -980,10 +1183,27 @@ fn totals(provider: Provider, request: &Request, results: &[ItemResult]) -> Stri
             parts.push(format!("{}: {count}", status_text(status)));
         }
     }
+    parts.join(" · ")
+}
+
+/// How many sessions are done, and the space that this freed.
+fn affected(request: &Request, preview: &Preview, results: &[ItemResult]) -> String {
+    let (done, verb) = match request {
+        Request::Archive(_) => (Status::Archived, "archived"),
+        Request::Unarchive(_) => (Status::Unarchived, "unarchived"),
+        _ => (Status::Deleted, "deleted"),
+    };
+    let operations = preview.plan.operations.iter().zip(results);
+    let operations = operations.filter(|(_, result)| result.status == done);
+    let (sessions, _) = counts(operations.flat_map(|(operation, _)| &operation.sessions));
+    let mut parts = Vec::new();
+    if sessions > 0 {
+        parts.push(format!("{} {verb}", count_text(sessions, "session")));
+    }
     if request.deletes() {
         let freed = results.iter().filter_map(ItemResult::reclaimed).sum();
         parts.push(format!("{} freed (measured)", size_text(freed)));
-        let missing = |r: &&ItemResult| r.status != Skipped && r.reclaimed().is_none();
+        let missing = |r: &&ItemResult| r.status != Status::Skipped && r.reclaimed().is_none();
         let missing = results.iter().filter(missing).count();
         if missing > 0 {
             parts.push(format!("not measured for {}", count_text(missing, "item")));
@@ -1002,32 +1222,47 @@ fn time_left(elapsed: Duration, done: usize, all: usize) -> Option<String> {
     Some(format!("About {} left.", count_text(minutes, "minute")))
 }
 
+const ALL_DONE: &str = "Everything was done";
+const NOTHING_DONE: &str = "Nothing was done";
+
+/// The title, what was confirmed, and the numbers.
 fn result_header(
     provider: Provider,
     request: &Request,
     confirmed: &str,
+    preview: &Preview,
     results: &[ItemResult],
 ) -> Vec<String> {
-    let title = if results.iter().all(is_clean) {
-        "Everything was done"
+    let nothing = |r: &ItemResult| {
+        use Status::{Failed, Skipped, Unsupported};
+        matches!(r.status, Failed | Skipped | Unsupported)
+    };
+    let clean = results.iter().all(is_clean);
+    let title = if clean {
+        ALL_DONE
+    } else if results.iter().all(nothing) {
+        NOTHING_DONE
     } else {
         "Not everything was done"
     };
-    let mut lines = vec![
-        title.into(),
-        format!("You confirmed: {confirmed}"),
-        totals(provider, request, results),
-    ];
-    let removed = |r: &ItemResult| matches!(r.status, Status::Deleted | Status::Partial);
-    if request.deletes() && results.iter().any(removed) {
-        lines.push("Only data on this computer was deleted, not server copies.".into());
+    let mut lines = vec![title.into(), format!("You confirmed: {confirmed}")];
+    lines.push(affected(request, preview, results));
+    if !clean {
+        lines.push(totals(provider, results));
     }
+    lines.retain(|line| !line.is_empty());
     lines
 }
 
 /// Every result with its reason and what was found afterwards.
 fn outcome(request: &Request, preview: &Preview, results: &[ItemResult]) -> Vec<Line> {
     let mut lines = Vec::new();
+    let removed = |r: &ItemResult| matches!(r.status, Status::Deleted | Status::Partial);
+    if request.deletes() && results.iter().any(removed) {
+        lines.push(Line::text(
+            "Only data on this computer was deleted, not server copies.",
+        ));
+    }
     // What needs attention comes first; `results` itself stays in the order of the operations.
     let mut ordered: Vec<_> = results.iter().collect();
     ordered.sort_by_key(|r| (is_clean(r), r.status == Status::Skipped));
@@ -1056,6 +1291,7 @@ fn outcome(request: &Request, preview: &Preview, results: &[ItemResult]) -> Vec<
         lines.push(Line::heading("Can stay behind, was not checked"));
         lines.extend(unchecked.into_iter().map(Line::text));
     }
+    left_out(&mut lines, preview);
     lines
 }
 
@@ -1064,6 +1300,8 @@ enum Style {
     Item,
     Text,
     Note(&'static str, Color32),
+    /// A note cut off after one line. The details have all of it.
+    Short(&'static str, Color32),
 }
 
 struct Line {
@@ -1094,6 +1332,10 @@ impl Line {
         Self::new(Style::Note(icon, color), text)
     }
 
+    fn short(icon: &'static str, color: Color32, text: impl AsRef<str>) -> Self {
+        Self::new(Style::Short(icon, color), text)
+    }
+
     fn warning(text: impl AsRef<str>) -> Self {
         Self::note(icons::ALERT, theme::WAITING, text)
     }
@@ -1111,6 +1353,7 @@ impl Line {
             Style::Item => (body, theme::TEXT_PRIMARY, 0.0, theme::S2),
             Style::Text => (body, theme::TEXT_SECONDARY, 20.0, 2.0),
             Style::Note(_, color) => (body, color, 20.0, theme::S2),
+            Style::Short(_, color) => (body, color, 20.0, theme::S1),
         }
     }
 }
@@ -1142,60 +1385,70 @@ impl Lines {
         let ends = self.lines.iter().map(|line| {
             let (font, color, left, above) = line.look();
             let text = line.text.clone();
-            let galley = ui.painter().layout(text, font, color, width - left);
+            let width = match line.style {
+                Style::Short(..) => f32::INFINITY,
+                _ => width - left,
+            };
+            let galley = ui.painter().layout(text, font, color, width);
             end += above + galley.size().y;
             end
         });
         self.ends = ends.collect();
     }
 
-    fn show(&mut self, ui: &mut Ui, id: &str) {
-        let area = egui::ScrollArea::vertical().id_salt(id).auto_shrink(false);
-        area.show_viewport(ui, |ui, visible| {
-            widgets::scroll_keys(ui);
-            // Room for the scroll bar.
-            let width = ui.available_width() - theme::S3;
-            if self.width != width || self.ends.len() != self.lines.len() {
-                self.measure(ui, width);
-                // The panels take their sizes after the first frame, so only the next one counts.
-                ui.ctx().request_repaint();
-            } else if let Some(at) = self.unread
-                // The last line can be read a little before all of it is in view.
-                && visible.y_range().contains(self.ends[at] - theme::S1)
-            {
-                self.unread = None;
-                // The buttons are drawn already.
-                ui.ctx().request_repaint();
+    /// Inside a scroll area.
+    fn show(&mut self, ui: &mut Ui) {
+        if self.lines.is_empty() {
+            return;
+        }
+        let width = ui.available_width();
+        let known = self.width == width && self.ends.len() == self.lines.len();
+        if !known {
+            self.measure(ui, width);
+            // The modal takes its size after the first frame, so only the next one counts.
+            ui.ctx().request_repaint();
+        }
+        let height = self.ends.last().copied().unwrap_or_default();
+        let (all, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        let clip = ui.clip_rect().translate(-all.min.to_vec2());
+        let visible = clip.y_range();
+        if let Some(at) = self.unread
+            && known
+            && ui.is_visible()
+            // The last line can be read a little before all of it is in view.
+            && visible.contains(self.ends[at] - theme::S1)
+        {
+            self.unread = None;
+            ui.ctx().request_repaint();
+        }
+        let first = self.ends.partition_point(|end| *end < visible.min);
+        for (at, line) in self.lines.iter().enumerate().skip(first) {
+            let start = at.checked_sub(1).map_or(0.0, |before| self.ends[before]);
+            if start > visible.max {
+                break;
             }
-            let origin = ui.max_rect().min;
-            ui.set_height(self.ends.last().copied().unwrap_or_default());
-            let first = self.ends.partition_point(|end| *end < visible.top());
-            for (at, line) in self.lines.iter().enumerate().skip(first) {
-                let start = at.checked_sub(1).map_or(0.0, |before| self.ends[before]);
-                if start > visible.bottom() {
-                    break;
-                }
-                let (font, color, left, above) = line.look();
-                let top = origin.y + start + above;
-                let rect = Rect::from_min_max(
-                    pos2(origin.x + left, top),
-                    pos2(origin.x + width, origin.y + self.ends[at]),
+            let (font, color, left, above) = line.look();
+            let rect = Rect::from_min_max(
+                pos2(all.left() + left, all.top() + start + above),
+                pos2(all.right(), all.top() + self.ends[at]),
+            );
+            if let Style::Note(icon, color) | Style::Short(icon, color) = line.style {
+                ui.painter().text(
+                    rect.min - vec2(left, -1.0),
+                    egui::Align2::LEFT_TOP,
+                    icon,
+                    fonts::icon(theme::BODY),
+                    color,
                 );
-                if let Style::Note(icon, color) = line.style {
-                    ui.painter().text(
-                        rect.min - vec2(left, -1.0),
-                        egui::Align2::LEFT_TOP,
-                        icon,
-                        fonts::icon(theme::BODY),
-                        color,
-                    );
-                }
-                ui.scope_builder(UiBuilder::new().max_rect(rect).id_salt(at), |ui| {
-                    let text = RichText::new(&line.text).font(font).color(color);
-                    ui.add(egui::Label::new(text).wrap());
-                });
             }
-        });
+            ui.scope_builder(UiBuilder::new().max_rect(rect).id_salt(at), |ui| {
+                let label = egui::Label::new(RichText::new(&line.text).font(font).color(color));
+                ui.add(match line.style {
+                    Style::Short(..) => label.truncate(),
+                    _ => label.wrap(),
+                });
+            });
+        }
     }
 }
 

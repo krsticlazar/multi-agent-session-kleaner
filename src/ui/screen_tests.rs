@@ -719,6 +719,20 @@ fn notes_and_errors_are_below_the_running_programs_and_not_beside_them() {
 }
 
 #[test]
+fn the_claude_warning_names_its_cause_and_what_to_do_in_one_line() {
+    let mut app = many_sessions();
+    app.current = 1;
+    let [_, mut data] = fixture().collect();
+    data.running = crate::proc::tests::claude_in_node().running(Provider::Claude);
+    app.loaded[1] = Some(Loaded::new(data));
+    let mut harness = harness(app, 680.0);
+    harness.set_size(egui::vec2(680.0, 400.0));
+    harness.run();
+    let text = "Claude is or may be running, so nothing can be deleted. Close it.";
+    assert!(in_view(&harness, text));
+}
+
+#[test]
 fn the_page_keys_reach_the_end_of_the_warnings_and_leave_the_list_alone() {
     let mut app = many_sessions();
     let data = &mut app.loaded[0].as_mut().unwrap().data;
@@ -751,6 +765,9 @@ fn a_blocked_session_shows_in_its_closed_project_and_first_in_its_details() {
     let blocked = &mut data[0].projects[0].sessions;
     let session = blocked.iter_mut().find(|s| s.id == A).unwrap();
     session.blocked.push("a session file is empty".into());
+    // Its subagent too, but only one of the listed sessions is blocked.
+    let subagent = blocked.iter_mut().find(|s| s.id == B).unwrap();
+    subagent.blocked.push("a session file is empty".into());
     let mut harness = harness(app(data), 680.0);
     harness.set_size(egui::vec2(680.0, 400.0));
     harness.run();
