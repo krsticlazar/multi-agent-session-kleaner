@@ -121,6 +121,24 @@ fn wait_for_plan(harness: &mut Harness<App>) {
         click(harness, "What will happen?");
     }
     assert!(shows(harness, "Program"));
+    // Longer than the confirm button waits, so that a test of a refusal does not pass by that.
+    harness.run_steps(4);
+}
+
+fn is_disabled(harness: &Harness<App>, button: &str) -> bool {
+    let button = harness.get_all_by_label(button).last().unwrap();
+    button.accesskit_node().is_disabled()
+}
+
+#[track_caller]
+pub fn wait_until_enabled(harness: &mut Harness<App>, button: &str) {
+    for _ in 0..20 {
+        if !is_disabled(harness, button) {
+            return;
+        }
+        harness.step();
+    }
+    panic!("{button:?} stays disabled");
 }
 
 fn select_and(harness: &mut Harness<App>, action: &str) {
@@ -511,6 +529,8 @@ fn a_large_purge_needs_two_acknowledgements_and_unknown_is_no_success() {
     let memory = harness.query_all_by_label_contains("Project memory is DELETED.");
     assert_eq!(memory.count(), 1);
     assert!(shows(&harness, "Also deletes project memory and prompts."));
+    // That memory can be shared is only in the details.
+    harness.get_by_label("1 warning");
     let purge = "I accept that a purge removes more than sessions. See \"What will happen?\".";
     let large = harness.get_by_label_contains("I accept this large deletion: 22 sessions");
     let large = large.accesskit_node().label().unwrap();
@@ -679,6 +699,7 @@ fn deleting_the_sessions_and_purging_cannot_be_confused() {
         let confirm = "Permanently delete 2 sessions of my app";
         ends(&harness, KEPT, confirm);
         assert!(!shows(&harness, "DELETED") && !shows(&harness, PURGES));
+        wait_until_enabled(&mut harness, confirm);
         click_confirm(&mut harness, confirm);
         wait_for(&mut harness, "Everything was done");
         ends(
@@ -700,6 +721,44 @@ fn deleting_the_sessions_and_purging_cannot_be_confused() {
     assert!(shows(&harness, "Codex may keep memories"));
     assert!(!shows(&harness, "This keeps the project's memory"));
     assert!(!shows(&harness, "Project memory"));
+}
+
+#[test]
+fn a_double_click_does_not_confirm_and_the_button_enables_by_itself() {
+    let lab = Lab::codex(&[A]);
+    lab.deletes(A, &[A], &[A]);
+    let (mut harness, go) = window(&lab);
+    drop(go);
+    click(&mut harness, "Select all");
+    // From here on, time passes only as the test says.
+    let start = harness.ctx.input(|input| input.time) + 1.0;
+    harness.input_mut().time = Some(start);
+    click(&mut harness, "Delete selected");
+    wait_for(&mut harness, "What will happen?");
+    let confirm = "Permanently delete 1 session";
+    let repaint = |harness: &Harness<App>| {
+        let output = harness.output().viewport_output.get(&ViewportId::ROOT);
+        output.unwrap().repaint_delay
+    };
+    // The first frame took 5 seconds. The delay starts after it.
+    for (time, disabled) in [(5.0, true), (5.45, true), (5.55, false)] {
+        harness.input_mut().time = Some(start + time);
+        harness.run_steps(3);
+        assert_eq!(is_disabled(&harness, confirm), disabled, "{time}");
+        if disabled {
+            assert!(repaint(&harness) <= Duration::from_millis(500), "{time}");
+            click_confirm(&mut harness, confirm);
+            assert!(shows(&harness, "Cancel"), "{time}");
+        }
+    }
+    // Then the window rests.
+    harness.input_mut().time = Some(start + 10.0);
+    harness.run_steps(10);
+    assert_eq!(repaint(&harness), Duration::MAX);
+    assert_eq!(lab.log(), [""; 0]);
+    click_confirm(&mut harness, confirm);
+    wait_for(&mut harness, "Everything was done");
+    assert_eq!(lab.log(), [A]);
 }
 
 #[test]

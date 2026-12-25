@@ -39,6 +39,9 @@ const LARGE_COUNT: usize = 20;
 const LARGE_SIZE: u64 = 1 << 30;
 /// Of what the modal shows, without its margins. It fits in the smallest window.
 const WIDTH: f32 = 560.0;
+/// Seconds before a new plan can be confirmed. The button can appear where the main screen's
+/// "Delete" was, and a double click there must not confirm.
+const CONFIRM_DELAY: f64 = 0.5;
 
 const TAKES_TIME: &str =
     "Each item is checked before and after it changes, so a large batch can take minutes.";
@@ -185,6 +188,9 @@ pub struct Action {
     refused: Option<String>,
     /// The user wants a new plan instead of one that can do nothing.
     again: bool,
+    /// When the plan arrived, and from when it can be confirmed, in egui's time.
+    planned: f64,
+    confirm_from: Option<f64>,
 }
 
 impl Action {
@@ -209,6 +215,8 @@ impl Action {
             closing: false,
             refused: None,
             again: false,
+            planned: 0.0,
+            confirm_from: None,
         };
         forget_focus(ctx);
         let (world, ctx) = (world.clone(), ctx.clone());
@@ -251,6 +259,7 @@ impl Action {
                     });
                     let accepts = accepts(&self.request, &preview);
                     self.stage = Stage::Confirm(preview, accepts);
+                    self.planned = ctx.input(|input| input.time);
                     self.cache = cache.clone();
                     Some(Event::Planned(cache))
                 }
@@ -523,7 +532,7 @@ impl Action {
                         widgets::wrapped(ui, &summary(&self.request, preview));
                     });
                 toggle = Some("What will happen?");
-                warnings = hidden_warnings(preview);
+                warnings = preview.plan.warnings.len() + preview.plan.notes.len();
             }
             Stage::Running {
                 preview,
@@ -674,7 +683,19 @@ impl Action {
                     });
                 }
                 ui.add_space(theme::S1);
-                let ready = accepts.iter().all(|accept| accept.accepted);
+                let now = ui.input(|input| input.time);
+                // Not from the first frame: it can be slow, and clicks during it arrive after it.
+                if self.confirm_from.is_none() && now > self.planned {
+                    self.confirm_from = Some(now + CONFIRM_DELAY);
+                }
+                let wait = self.confirm_from.map_or(CONFIRM_DELAY, |from| from - now);
+                if self.confirm_from.is_none() {
+                    ui.ctx().request_repaint();
+                } else if wait > 0.0 {
+                    let wait = Duration::from_secs_f64(wait);
+                    ui.ctx().request_repaint_after(wait);
+                }
+                let ready = wait <= 0.0 && accepts.iter().all(|accept| accept.accepted);
                 let deletes = self.request.deletes();
                 egui::Sides::new().show(ui, cancel, |ui| {
                     ui.add_enabled_ui(ready, |ui| {
@@ -736,15 +757,11 @@ fn memory(ui: &mut Ui, request: &Request, preview: &Preview) {
     };
     let operations = preview.plan.operations.iter();
     let purges = matches!(request, Request::Purge(_));
-    let short = |memory: &'_ str| match memory {
-        _ if !purges => memory.to_owned(),
-        // The details have the rest.
-        _ if memory.starts_with("Project memory is DELETED") => {
-            "Also deletes project memory and prompts.".into()
-        }
-        _ => "Also deletes prompts. Project memory is KEPT.".into(),
+    let short = |o: &'_ Operation| match purges {
+        true => purged_memory(&o.memory).to_owned(),
+        false => o.memory.clone(),
     };
-    let mut texts: Vec<String> = operations.map(|o| short(&o.memory)).collect();
+    let mut texts: Vec<_> = operations.map(short).collect();
     // All sessions of a provider say the same.
     texts.dedup();
     for text in texts {
@@ -753,6 +770,15 @@ fn memory(ui: &mut Ui, request: &Request, preview: &Preview) {
             let text = RichText::new(text).font(fonts::semibold(theme::BODY));
             ui.add(egui::Label::new(text.color(color)).wrap());
         });
+    }
+}
+
+/// The details have the rest. Only a clear "KEPT" may say that memory stays.
+fn purged_memory(memory: &str) -> &'static str {
+    if memory.starts_with("Project memory is KEPT") {
+        "Also deletes prompts. Project memory is KEPT."
+    } else {
+        "Also deletes project memory and prompts."
     }
 }
 
@@ -921,13 +947,6 @@ fn left_out_short(preview: &Preview) -> impl Iterator<Item = Line> {
         let text = format!("Left out: {what} · {}", reasons.join("; "));
         Line::short(icons::ALERT, theme::WAITING, text)
     })
-}
-
-/// How many warnings only the details have. What happens to memory is beside the buttons.
-fn hidden_warnings(preview: &Preview) -> usize {
-    let plan: &Contents = &preview.plan;
-    let known = |text: &&String| !plan.operations.iter().any(|o| o.memory == **text);
-    plan.warnings.iter().filter(known).count() + plan.notes.len()
 }
 
 /// The whole plan. Nothing is shortened.
@@ -1455,6 +1474,15 @@ impl Lines {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_clear_text_says_that_a_purge_keeps_memory() {
+        let kept = "Also deletes prompts. Project memory is KEPT.";
+        assert_eq!(purged_memory("Project memory is KEPT. If this"), kept);
+        for text in ["Project memory is DELETED. It is in", "Something new", ""] {
+            assert!(!purged_memory(text).contains("KEPT"), "{text}");
+        }
+    }
 
     #[test]
     fn the_time_left_follows_the_average() {

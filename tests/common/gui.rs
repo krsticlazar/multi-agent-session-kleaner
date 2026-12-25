@@ -140,6 +140,7 @@ pub fn operate(
     for label in &boxes {
         click(window, label);
     }
+    wait_until_enabled(window, &confirm);
     click_confirm(window, &confirm);
 
     wait_for(window, "Back to sessions");
