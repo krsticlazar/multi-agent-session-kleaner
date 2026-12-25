@@ -31,9 +31,9 @@ use super::{
     help::{self, Help},
     icons, theme,
     view::{
-        AGE_CHOICES, Chosen, Details, Filter, Loaded, Row, SIZE_CHOICES, Sort, Status, Tab,
-        count_text, date_text, details, one_line, open_key, path_text, project_key, project_name,
-        session_name, size_text, state_text,
+        AGE_CHOICES, BLOCKED, Chosen, Details, Filter, Loaded, Row, SIZE_CHOICES, Sort, Status,
+        Tab, UNNAMED, count_text, date_text, details, one_line, open_key, path_text, project_key,
+        project_name, session_name, size_text, state_text,
     },
     widgets,
 };
@@ -56,6 +56,8 @@ const INDENT: f32 = 20.0;
 const RIGHT: f32 = 100.0;
 /// More lines than this in one list of the details are only counted.
 const LINES: usize = 200;
+/// Properties of the details that only "?" shows.
+const TECHNICAL: [&str; 4] = ["Kind", "Created (UTC)", "With subagents", "Subagents"];
 
 type Scan = (Cache, Loaded);
 
@@ -114,6 +116,8 @@ pub struct App {
     caches: [Cache; 2],
     chosen: Option<Chosen>,
     details: Option<Details>,
+    /// The row with the filters and the order is shown.
+    filters: bool,
     help: Help,
     #[cfg(windows)]
     updater: Updater,
@@ -154,6 +158,7 @@ impl App {
             caches: Default::default(),
             chosen: None,
             details: None,
+            filters: false,
             help: Help::new(),
             #[cfg(windows)]
             updater: Updater::default(),
@@ -305,33 +310,93 @@ impl App {
     }
 
     fn header(&mut self, ui: &mut Ui, details_only: bool) {
-        self.selectors(ui);
-        ui.add_space(theme::S1);
+        // In a low window, the details need this room too. Closing them brings it back.
+        if !details_only || ui.ctx().content_rect().height() >= 480.0 {
+            self.selectors(ui);
+            ui.add_space(theme::S2);
+        }
         let (mut refresh, mut information, mut server) = (false, false, false);
         let (first_scan, scanning) = (self.first_scan(), self.scanning());
+        let loaded = self.loaded[self.current].as_ref();
+        // Where the details replace the list, they need the room of the warnings and filters.
+        let listed = loaded.filter(|_| !details_only);
+        let tab = &mut self.tabs[self.current];
+        let before = tab.filter.clone();
+        let order = tab.sort;
+        let (filtered, count) = (tab.filter.is_on(), tab.filter.count());
+        let mut clear = false;
         egui::Sides::new().shrink_left().show(
             ui,
             |ui| {
-                if first_scan {
-                    // The empty list says it.
-                } else if scanning {
+                // Otherwise the empty list says it.
+                if scanning && !first_scan {
                     reading(ui);
-                } else if let Some(loaded) = &self.loaded[self.current] {
-                    totals(ui, loaded);
+                }
+                if listed.is_some() {
+                    widgets::search_field(
+                        ui,
+                        &mut tab.filter.text,
+                        "Search project, session name or ID",
+                    );
                 }
             },
             |ui| {
+                widgets::help(ui, "Help and information", |ui| {
+                    ui.horizontal(|ui| {
+                        let icon = Some(icons::FILE_TEXT);
+                        information = widgets::button(ui, icon, "Information").clicked();
+                        server = widgets::button(ui, None, "Delete on server").clicked();
+                    });
+                    if let Some(loaded) = loaded {
+                        totals(ui, loaded);
+                    }
+                });
                 ui.add_enabled_ui(!scanning, |ui| {
                     refresh = widgets::button(ui, Some(icons::REFRESH), "Refresh").clicked();
                 });
-                server = widgets::button(ui, None, "Delete on server").clicked();
-                let icon = Some(icons::FILE_TEXT);
-                information = widgets::button(ui, icon, "Information").clicked();
+                if listed.is_some() {
+                    let icon = if self.filters {
+                        icons::CHEVRON_DOWN
+                    } else {
+                        icons::CHEVRON_RIGHT
+                    };
+                    // A filter that is on shows also while the row is closed.
+                    let text = if count > 0 {
+                        format!("Filters ({count})")
+                    } else {
+                        "Filters".into()
+                    };
+                    let button = widgets::button(ui, Some(icon), &text);
+                    self.filters ^= button.clicked();
+                    ui.ctx()
+                        .accesskit_node_builder(button.id, |node| node.set_expanded(self.filters));
+                    if filtered {
+                        let icon = Some(icons::FILTER_X);
+                        clear = widgets::ghost_button(ui, icon, "Clear filters").clicked();
+                    }
+                }
                 #[cfg(windows)]
                 self.updater.indicator(ui);
             },
         );
-        if refresh {
+        let mut again = false;
+        if let Some(loaded) = listed {
+            if self.filters {
+                ui.horizontal_wrapped(|ui| {
+                    filters(ui, loaded, &mut tab.filter);
+                    age_combo(ui, &mut tab.filter.min_age);
+                    sort_combo(ui, &mut tab.sort);
+                });
+            }
+            if clear {
+                tab.filter = Filter::default();
+            }
+            if tab.filter != before || tab.sort != order {
+                tab.arrange(loaded);
+            }
+            again = problems(ui, loaded, scanning);
+        }
+        if refresh || again {
             self.refresh(ui.ctx());
         }
         if information {
@@ -340,160 +405,159 @@ impl App {
         if server {
             self.help.open_server(self.current == 1);
         }
-        // Where the details replace the list, they need the room of the notes and filters.
-        if details_only {
-            return;
-        }
-        let Some(loaded) = &self.loaded[self.current] else {
-            return;
-        };
-        let again = problems(ui, loaded, scanning);
-
-        let tab = &mut self.tabs[self.current];
-        let before = tab.filter.clone();
-        let order = tab.sort;
-        // The order and the age are next to the search, because the row of the filters is full at
-        // the smallest width.
-        egui::Sides::new().shrink_left().show(
-            ui,
-            |ui| {
-                widgets::search_field(
-                    ui,
-                    &mut tab.filter.text,
-                    "Search project, session name or ID",
-                )
-            },
-            |ui| {
-                sort_combo(ui, &mut tab.sort);
-                age_combo(ui, &mut tab.filter.min_age);
-            },
-        );
-        // One row where it fits, so that a low window keeps room for the list.
-        let mut changed = false;
-        ui.horizontal_wrapped(|ui| {
-            filters(ui, loaded, &mut tab.filter);
-            if tab.filter.is_on()
-                && widgets::ghost_button(ui, Some(icons::FILTER_X), "Clear filters").clicked()
-            {
-                tab.filter = Filter::default();
-            }
-            if tab.filter != before || tab.sort != order {
-                tab.arrange(loaded);
-            }
-            let all_selected = tab.matching.iter().all(|id| tab.selected.contains(id));
-            let label = if tab.filter.is_on() {
-                "Select all shown"
-            } else {
-                "Select all"
-            };
-            // Not `add_enabled_ui`: what is in its scope does not wrap.
-            let select = |ui: &mut Ui| widgets::button(ui, Some(icons::LIST_CHECKS), label);
-            if ui.add_enabled(!all_selected, select).clicked() {
-                tab.selected.extend(tab.matching.iter().cloned());
-                changed = true;
-            }
-            let deselect = |ui: &mut Ui| widgets::button(ui, None, "Deselect all");
-            if ui.add_enabled(!tab.selected.is_empty(), deselect).clicked() {
-                tab.selected.clear();
-                changed = true;
-            }
-        });
-        if changed {
-            tab.arrange(loaded);
-        }
-        if tab.filter.status == Status::NoSessions {
-            let text = "MASKL found no sessions that ran in these folders. Worktrees are listed \
-                        separately.";
-            ui.add(egui::Label::new(egui::RichText::new(text).small()).wrap());
-        }
-        if again {
-            self.refresh(ui.ctx());
-        }
     }
 
+    /// What is selected, and what can be done with it.
     fn footer(&mut self, ui: &mut Ui) {
         let Some(loaded) = &self.loaded[self.current] else {
             return;
         };
+        #[cfg(windows)]
+        let purge = (self.current == 1).then(|| self.purge_target());
+        #[cfg(windows)]
+        let scanning = self.scanning();
         let tab = &self.tabs[self.current];
         let (more, size) = tab.selected_size(loaded);
-        // With nothing selected there is nothing to count, and the list gets the room.
-        if !tab.selected.is_empty() {
+        let count = tab.selected.len();
+        let mut about = Vec::new();
+        if count > 0 {
+            let sessions = count_text(count, "session");
+            let projects = count_text(tab.selected_projects(loaded), "project");
+            about.push(format!("Selected: {sessions} in {projects}."));
+            if more > 0 {
+                let s = if more == 1 { "" } else { "s" };
+                about.push(format!("+ {more} subagent{s} or side chat{s}"));
+            }
+            about.push(format!("{} estimated", size_text(size)));
+        }
+        // What is hidden, and why something cannot be done, is not behind "?".
+        let mut limits = Vec::new();
+        if tab.hidden > 0 {
+            let text = format!("{} selected hidden by the filter", tab.hidden);
+            limits.push((theme::WAITING, text));
+        }
+        #[cfg(windows)]
+        if let Some(Err(reason)) = purge {
+            limits.push((theme::TEXT_SECONDARY, reason.into()));
+        }
+        if !limits.is_empty() {
             ui.horizontal_wrapped(|ui| {
-                let sessions = count_text(tab.selected.len(), "session");
-                let projects = count_text(tab.selected_projects(loaded), "project");
-                widgets::stat(ui, &format!("{sessions} in {projects}"), "selected");
-                if more > 0 {
-                    let s = if more == 1 { "" } else { "s" };
-                    ui.label(format!("+ {more} subagent{s} or side chat{s}"));
-                }
-                widgets::stat(ui, &size_text(size), "estimated");
-                if tab.hidden > 0 {
-                    let text = format!("{} selected hidden by the filter", tab.hidden);
-                    problem(ui, theme::WAITING, &text);
+                ui.spacing_mut().interact_size.y = 18.0;
+                for (color, text) in &limits {
+                    if *color == theme::WAITING {
+                        widgets::icon(ui, icons::ALERT, theme::BODY, *color);
+                    }
+                    ui.label(egui::RichText::new(text).color(*color));
                 }
             });
         }
-        #[cfg(windows)]
-        self.selection_actions(ui);
-    }
 
-    #[cfg(windows)]
-    fn selection_actions(&mut self, ui: &mut Ui) {
-        let mut request: Option<fn(Vec<String>) -> Request> = None;
-        let scanning = self.scanning();
-        let ready = !scanning && !self.tabs[self.current].selected.is_empty();
-        let purge = (self.current == 1).then(|| self.purge_target());
-        let mut purged = None;
-        let actions = |ui: &mut Ui| {
-            ui.add_enabled_ui(ready, |ui| {
-                if widgets::danger_button(ui, Some(icons::TRASH), "Delete selected").clicked() {
-                    request = Some(Request::Delete);
+        let all_selected = tab.matching.iter().all(|id| tab.selected.contains(id));
+        let all = if tab.filter.is_on() {
+            "Select all shown"
+        } else {
+            "Select all"
+        };
+        let (mut select, mut deselect) = (false, false);
+        #[cfg(windows)]
+        let mut request: Option<Request> = None;
+        let selection = |ui: &mut Ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().interact_size.y = 18.0;
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let mut text = format!("{count} selected");
+                if count > 0 {
+                    text.push_str(&format!(" · {}", size_text(size)));
                 }
-            });
-            // Claude Code has no command to archive a session.
-            if let Some(target) = &purge {
-                ui.add_enabled_ui(!scanning && target.is_ok(), |ui| {
-                    let label = "Purge project data and memory";
-                    if widgets::danger_button(ui, Some(icons::ALERT), label).clicked() {
-                        purged = target.as_ref().ok().cloned();
-                    }
-                });
-                let text = match target {
-                    Err(reason) => reason,
-                    Ok(_) if !scanning => {
-                        "\"Delete selected\" keeps project memory. Purge deletes it."
-                    }
-                    Ok(_) => return,
-                };
-                // Wraps beside the buttons, so that a low window keeps room for the list.
-                ui.add(egui::Label::new(egui::RichText::new(text).small()).wrap());
-                return;
-            }
-            let more = widgets::button(ui, Some(icons::CHEVRON_DOWN), "More");
-            egui::Popup::menu(&more).gap(theme::S1).show(|ui| {
-                ui.label("Archiving only hides a session. It frees no space.");
-                ui.add_enabled_ui(ready, |ui| {
-                    if widgets::button(ui, Some(icons::INBOX), "Archive selected").clicked() {
-                        request = Some(Request::Archive);
-                    }
-                    if widgets::button(ui, None, "Unarchive selected").clicked() {
-                        request = Some(Request::Unarchive);
-                    }
+                ui.label(egui::RichText::new(text).font(fonts::semibold(theme::BODY)));
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(!all_selected, |ui| {
+                        let icon = Some(icons::LIST_CHECKS);
+                        select = widgets::ghost_button(ui, icon, all).clicked();
+                    });
+                    ui.add_enabled_ui(count > 0, |ui| {
+                        deselect = widgets::ghost_button(ui, None, "Deselect all").clicked();
+                    });
                 });
             });
         };
-        // A wrapping row would give the text beside the purge button a third row.
-        if purge.is_some() {
-            ui.horizontal(actions);
-        } else {
-            ui.horizontal_wrapped(actions);
+        // From right to left.
+        let actions = |ui: &mut Ui| {
+            #[cfg(windows)]
+            {
+                let ids = || self.selection();
+                let ready = !scanning && count > 0;
+                widgets::help(ui, "About these actions", |ui| {
+                    for text in &about {
+                        widgets::wrapped(ui, text);
+                    }
+                    let texts = if let Some(target) = &purge {
+                        [
+                            target.as_ref().err().copied().unwrap_or(
+                                "Purge deletes all sessions of the selected project and also its \
+                                 memory.",
+                            ),
+                            "\"Delete\" keeps project memory. Purge deletes it.",
+                            "Claude Code has no command to archive a session.",
+                        ]
+                    } else {
+                        [
+                            "Archiving only hides a session. It frees no space.",
+                            "Unarchiving moves it back to Codex's list.",
+                            NO_PURGE,
+                        ]
+                    };
+                    for text in texts {
+                        widgets::wrapped(ui, text);
+                    }
+                });
+                if let Some(target) = &purge {
+                    ui.add_enabled_ui(!scanning && target.is_ok(), |ui| {
+                        let name = "Purge project data and memory";
+                        let icon = Some(icons::ALERT);
+                        if widgets::large_danger_button(ui, icon, "Purge", name).clicked() {
+                            request = target.as_ref().ok().cloned().map(Request::Purge);
+                        }
+                    });
+                }
+                ui.add_enabled_ui(ready, |ui| {
+                    let icon = Some(icons::TRASH);
+                    if widgets::large_danger_button(ui, icon, "Delete", "Delete selected").clicked()
+                    {
+                        request = Some(Request::Delete(ids()));
+                    }
+                    // Claude Code has no command to archive a session.
+                    if purge.is_some() {
+                        return;
+                    }
+                    let icon = Some(icons::INBOX);
+                    if widgets::large_button(ui, icon, "Archive", "Archive selected").clicked() {
+                        request = Some(Request::Archive(ids()));
+                    }
+                    if widgets::large_button(ui, None, "Unarchive", "Unarchive selected").clicked()
+                    {
+                        request = Some(Request::Unarchive(ids()));
+                    }
+                });
+            }
+        };
+        egui::Sides::new()
+            .height(theme::LARGE_HEIGHT)
+            .shrink_left()
+            .show(ui, selection, actions);
+
+        if select || deselect {
+            let tab = &mut self.tabs[self.current];
+            if select {
+                tab.selected.extend(tab.matching.iter().cloned());
+            } else {
+                tab.selected.clear();
+            }
+            tab.arrange(loaded);
         }
+        #[cfg(windows)]
         if let Some(request) = request {
-            self.request(request(self.selection()), ui.ctx());
-        }
-        if let Some(path) = purged {
-            self.request(Request::Purge(path), ui.ctx());
+            self.request(request, ui.ctx());
         }
     }
 
@@ -535,40 +599,55 @@ impl App {
         let project = projects.find(|project| project_key(project) == *key);
         let bare = project.is_some_and(|project| project.sessions.is_empty());
         let Some(path) = project.and_then(|project| project.path.clone()) else {
-            ui.label(
-                "These sessions have no known project. Select them in the list to delete them.",
-            );
+            widgets::wrapped(ui, "Project not known. Select its sessions in the list.");
             return;
         };
         let mut request: Option<fn(PathBuf) -> Request> = None;
         let claude = self.current == 1;
-        ui.add_enabled_ui(!self.scanning(), |ui| {
-            if !bare
-                && widgets::danger_button(ui, Some(icons::TRASH), "Delete all sessions").clicked()
-            {
-                request = Some(Request::DeleteProject);
-            }
-            if !claude {
-                ui.label("Codex may keep memories that it made from them.");
-                ui.label("Codex has no command to purge a project, so there is no purge button.");
-                return;
-            }
+        let scanning = self.scanning();
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!scanning, |ui| {
+                if !bare
+                    && widgets::danger_button(ui, Some(icons::TRASH), "Delete all sessions")
+                        .clicked()
+                {
+                    request = Some(Request::DeleteProject);
+                }
+                if bare && purge_button(ui) {
+                    request = Some(Request::Purge);
+                }
+            });
+            widgets::help(ui, "About deleting this project", |ui| {
+                if !claude {
+                    widgets::wrapped(ui, "Codex may keep memories that it made from them.");
+                    widgets::wrapped(ui, NO_PURGE);
+                    return;
+                }
+                if !bare {
+                    widgets::wrapped(ui, "\"Delete all sessions\" keeps project memory.");
+                }
+                let text = if bare {
+                    "Purge deletes project memory, with typed prompts and the settings entry. If \
+                     shared memory stays, the plan says so."
+                } else {
+                    "Purge deletes project memory, with all sessions, typed prompts and the \
+                     settings entry. If shared memory stays, the plan says so."
+                };
+                widgets::wrapped(ui, text);
+            });
+        });
+        if claude {
             if !bare {
                 ui.label("Project memory is KEPT.");
                 ui.separator();
+                ui.add_enabled_ui(!scanning, |ui| {
+                    if purge_button(ui) {
+                        request = Some(Request::Purge);
+                    }
+                });
             }
-            let purge = "Purge project data and memory";
-            if widgets::danger_button(ui, Some(icons::ALERT), purge).clicked() {
-                request = Some(Request::Purge);
-            }
-            ui.label(if bare {
-                "Project memory is DELETED, with typed prompts and the settings entry. If shared \
-                 memory stays, the plan says so."
-            } else {
-                "Project memory is DELETED, with all sessions, typed prompts and the settings \
-                 entry. If shared memory stays, the plan says so."
-            });
-        });
+            ui.label("Project memory is DELETED.");
+        }
         ui.separator();
         if let Some(request) = request {
             self.request(request(path), ui.ctx());
@@ -619,6 +698,8 @@ impl App {
                             let all_of_them =
                                 !matching.is_empty() && selected.count() == matching.len();
                             let any = found.sessions.iter().any(|s| tab.selected.contains(&s.id));
+                            let blocked = found.sessions.iter().filter(|s| !s.blocked.is_empty());
+                            let blocked = blocked.count();
                             let row = RowText {
                                 id: Id::unique(("project", self.current, project)),
                                 depth: 0,
@@ -629,6 +710,8 @@ impl App {
                                 enabled: !matching.is_empty(),
                                 title: &project_name(found),
                                 detail: &folder_text(found),
+                                spoken: &folder_text(found),
+                                blocked,
                                 size: &size_text(found.size()),
                                 status: &sessions,
                                 color: theme::TEXT_SECONDARY,
@@ -661,6 +744,8 @@ impl App {
                                 enabled: false,
                                 title: &project_name(found),
                                 detail: &folder_text(found),
+                                spoken: &folder_text(found),
+                                blocked: 0,
                                 size: &size_text(memory),
                                 status: if memory > 0 { "Memory" } else { "No memory" },
                                 color: theme::TEXT_SECONDARY,
@@ -691,8 +776,14 @@ impl App {
                             if session.archived {
                                 detail.push("Archived".into());
                             }
-                            detail.push(one_line(shown_id));
                             detail.push(format!("{} UTC", date_text(session.last_activity())));
+                            let title = session_name(session);
+                            let mut spoken = detail.clone();
+                            spoken.insert(detail.len() - 1, one_line(shown_id));
+                            // Only the ID tells unnamed sessions apart; the details have it too.
+                            if title == UNNAMED {
+                                detail.clone_from(&spoken);
+                            }
                             // A subagent is selected exactly when something that takes it is.
                             let with_parent = found.subagent
                                 && tab.selected.iter().any(|selected| {
@@ -714,8 +805,10 @@ impl App {
                                 checked: with_parent || tab.selected.contains(id),
                                 mixed: false,
                                 enabled: !found.subagent,
-                                title: &session_name(session),
+                                title: &title,
                                 detail: &detail.join(" · "),
+                                spoken: &spoken.join(" · "),
+                                blocked: 0,
                                 size: &size_text(found.size),
                                 status: state_text(session),
                                 color,
@@ -759,7 +852,25 @@ impl App {
                     .truncate(),
                 );
             },
-            |ui| close = widgets::button(ui, Some(icons::X), "Close details").clicked(),
+            |ui| {
+                close = widgets::icon_button(ui, icons::X, "Close details").clicked();
+                widgets::help(ui, "Technical details", |ui| {
+                    for (label, value) in &details.properties {
+                        if TECHNICAL.contains(label) {
+                            property(ui, label, value);
+                        }
+                    }
+                    for (title, lines) in &details.sections {
+                        widgets::section_heading(ui, title);
+                        for line in lines.iter().take(LINES) {
+                            widgets::wrapped(ui, line);
+                        }
+                        if lines.len() > LINES {
+                            ui.label(format!("and {} more", lines.len() - LINES));
+                        }
+                    }
+                });
+            },
         );
         #[cfg(windows)]
         self.project_actions(ui);
@@ -769,10 +880,20 @@ impl App {
             .auto_shrink(false)
             .show(ui, |ui| {
                 widgets::scroll_keys(ui);
-                for (label, value) in &details.copies {
-                    widgets::property_row(ui, label, |ui| {
-                        ui.add(egui::Label::new(value).wrap());
+                let blocked = details
+                    .sections
+                    .iter()
+                    .filter(|(title, _)| *title == BLOCKED);
+                for reason in blocked.flat_map(|(_, reasons)| reasons) {
+                    ui.horizontal(|ui| {
+                        widgets::icon(ui, icons::ALERT, theme::BODY, theme::WAITING);
+                        let text = format!("Blocked: {reason}");
+                        let text = egui::RichText::new(text).color(theme::WAITING);
+                        ui.add(egui::Label::new(text).truncate());
                     });
+                }
+                for (label, value) in &details.copies {
+                    property(ui, label, value);
                     widgets::copy_button(
                         ui,
                         label,
@@ -781,17 +902,8 @@ impl App {
                     );
                 }
                 for (label, value) in &details.properties {
-                    widgets::property_row(ui, label, |ui| {
-                        ui.add(egui::Label::new(value).wrap());
-                    });
-                }
-                for (title, lines) in &details.sections {
-                    widgets::section_heading(ui, title);
-                    for line in lines.iter().take(LINES) {
-                        ui.add(egui::Label::new(line).wrap());
-                    }
-                    if lines.len() > LINES {
-                        ui.label(format!("and {} more", lines.len() - LINES));
+                    if !TECHNICAL.contains(label) {
+                        property(ui, label, value);
                     }
                 }
             });
@@ -868,9 +980,17 @@ impl eframe::App for App {
     }
 }
 
+#[cfg(windows)]
+const NO_PURGE: &str = "Codex has no command to purge a project, so there is no purge button.";
+
+#[cfg(windows)]
+fn purge_button(ui: &mut Ui) -> bool {
+    widgets::danger_button(ui, Some(icons::ALERT), "Purge project data and memory").clicked()
+}
+
 /// One of the two provider buttons.
 fn selector(ui: &mut Ui, title: &str, summary: &str, problem: bool, selected: bool) -> bool {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
     let label = format!("{title}: {summary}");
     response.widget_info(|| WidgetInfo::selected(Role::Tab, true, selected, &label));
     let painter = ui.painter();
@@ -899,7 +1019,7 @@ fn selector(ui: &mut Ui, title: &str, summary: &str, problem: bool, selected: bo
     let left = rect.left() + theme::S4;
     text_at(
         ui,
-        pos2(left, rect.top() + 15.0),
+        pos2(left, rect.top() + 18.0),
         rect.width() - 2.0 * theme::S4,
         title,
         fonts::semibold(theme::TITLE),
@@ -908,7 +1028,7 @@ fn selector(ui: &mut Ui, title: &str, summary: &str, problem: bool, selected: bo
     let mut x = left;
     if problem {
         ui.painter().text(
-            pos2(x, rect.top() + 33.0),
+            pos2(x, rect.top() + 37.0),
             Align2::LEFT_CENTER,
             icons::ALERT,
             fonts::icon(theme::BODY),
@@ -918,7 +1038,7 @@ fn selector(ui: &mut Ui, title: &str, summary: &str, problem: bool, selected: bo
     }
     text_at(
         ui,
-        pos2(x, rect.top() + 33.0),
+        pos2(x, rect.top() + 37.0),
         rect.right() - x - theme::S3,
         summary,
         FontId::proportional(theme::BODY),
@@ -927,13 +1047,17 @@ fn selector(ui: &mut Ui, title: &str, summary: &str, problem: bool, selected: bo
     response.clicked()
 }
 
-/// One line, cut with an ellipsis at `width`, vertically centered on `at`.
-fn text_at(ui: &Ui, at: egui::Pos2, width: f32, text: &str, font: FontId, color: Color32) {
+/// One line, cut with an ellipsis at `width`, vertically centered on `at`. Returns its right end.
+fn text_at(ui: &Ui, at: egui::Pos2, width: f32, text: &str, font: FontId, color: Color32) -> f32 {
     let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
     job.wrap = TextWrapping::truncate_at_width(width.max(0.0));
     let galley = ui.painter().layout_job(job);
-    ui.painter()
-        .galley(pos2(at.x, at.y - galley.size().y / 2.0), galley, color);
+    let (left, right) = (
+        pos2(at.x, at.y - galley.size().y / 2.0),
+        at.x + galley.size().x,
+    );
+    ui.painter().galley(left, galley, color);
+    right
 }
 
 struct RowText<'a> {
@@ -948,6 +1072,10 @@ struct RowText<'a> {
     enabled: bool,
     title: &'a str,
     detail: &'a str,
+    /// The detail for screen readers, which can say more.
+    spoken: &'a str,
+    /// How many sessions in this row are blocked, if its status does not say it.
+    blocked: usize,
     size: &'a str,
     status: &'a str,
     color: Color32,
@@ -968,10 +1096,14 @@ impl RowText<'_> {
             Sense::hover(),
         );
         let row = ui.interact(rect, self.id, Sense::click());
-        let spoken = format!(
+        let mut spoken = format!(
             "Details of {}, {}, {}, {}",
-            self.title, self.detail, self.size, self.status
+            self.title, self.spoken, self.size, self.status
         );
+        let blocked = format!("Blocked ({})", self.blocked);
+        if self.blocked > 0 {
+            spoken.push_str(&format!(", {blocked}"));
+        }
         row.widget_info(|| WidgetInfo::labeled(Role::Button, true, &spoken));
         widgets::row_background(
             ui,
@@ -1033,7 +1165,7 @@ impl RowText<'_> {
         // The theme's outline is too faint for a box this small.
         child.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, theme::TEXT_TERTIARY);
         let check = child.add(egui::Checkbox::without_text(&mut checked).indeterminate(self.mixed));
-        let label = format!("Select {}, {}", self.title, self.detail);
+        let label = format!("Select {}, {}", self.title, self.spoken);
         check.widget_info(|| {
             let mut info = WidgetInfo::selected(Role::CheckBox, self.enabled, self.checked, &label);
             if self.mixed {
@@ -1052,7 +1184,7 @@ impl RowText<'_> {
         x = area.right() + theme::S3;
         let right = rect.right() - theme::S2 - RIGHT;
         let width = right - x - theme::S2;
-        let (top, bottom) = (rect.top() + 14.0, rect.top() + 31.0);
+        let (top, bottom) = (rect.top() + 17.0, rect.top() + 35.0);
         let small = FontId::proportional(theme::SMALL);
         let body = FontId::proportional(theme::BODY);
         let title_font = if self.depth == 0 {
@@ -1060,14 +1192,28 @@ impl RowText<'_> {
         } else {
             body.clone()
         };
-        text_at(
+        // Room for the warning beside the name.
+        let warning = if self.blocked > 0 { 100.0 } else { 0.0 };
+        let end = text_at(
             ui,
             pos2(x, top),
-            width,
+            width - warning,
             self.title,
             title_font,
             theme::TEXT_PRIMARY,
         );
+        if self.blocked > 0 {
+            let left = end + theme::S3;
+            ui.painter().text(
+                pos2(left, top),
+                Align2::LEFT_CENTER,
+                icons::ALERT,
+                fonts::icon(theme::BODY),
+                theme::WAITING,
+            );
+            let at = pos2(left + theme::S4 + theme::S1, top);
+            text_at(ui, at, warning, &blocked, small.clone(), theme::WAITING);
+        }
         text_at(
             ui,
             pos2(x, bottom),
@@ -1094,6 +1240,10 @@ impl RowText<'_> {
         );
         act
     }
+}
+
+fn property(ui: &mut Ui, label: &str, value: &str) {
+    widgets::property_row(ui, label, |ui| widgets::wrapped(ui, value));
 }
 
 /// The path of a project and what is known about its folder.
@@ -1126,11 +1276,16 @@ fn totals(ui: &mut Ui, loaded: &Loaded) {
     }
     let others = loaded.data.without_sessions.len();
     if others > 0 {
-        let others = count_text(others, "project");
-        text.push_str(&format!(" · {others} without sessions"));
+        let count = count_text(others, "project");
+        text.push_str(&format!(" · {count} without sessions"));
     }
     text.push_str(" · sizes are estimates");
-    ui.add(egui::Label::new(egui::RichText::new(text).color(theme::TEXT_SECONDARY)).wrap());
+    widgets::wrapped(ui, &text);
+    if others > 0 {
+        let text = "The status filter \"No sessions left\" lists projects without sessions: MASKL \
+                    found no sessions that ran in these folders. Worktrees are listed separately.";
+        widgets::wrapped(ui, text);
+    }
 }
 
 /// An icon and text, so that it is not confused with a destructive action.
@@ -1164,17 +1319,44 @@ fn problems(ui: &mut Ui, loaded: &Loaded, scanning: bool) -> bool {
     if errors.is_empty() && notes.is_empty() && running.is_empty() {
         return false;
     }
-    // One line in a low window, which keeps room for the list. The rest scrolls.
-    let low = ui.ctx().content_rect().height() < 480.0;
-    // Otherwise, two lines of running programs and a note.
-    let height = if low { theme::CONTROL_HEIGHT } else { 72.0 };
-    let list = |ui: &mut Ui| {
-        egui::ScrollArea::vertical()
-            .id_salt("problems")
-            // `Sides` offers only one line.
-            .min_scrolled_height(height)
-            .max_height(height)
-            .show(ui, |ui| {
+    // One short line of each kind. "?" has all of them in full.
+    let first = |texts: &[String]| match texts {
+        [] => None,
+        [text] => Some(text.clone()),
+        [text, rest @ ..] => Some(format!("{text} (and {} more)", rest.len())),
+    };
+    let notes: Vec<String> = notes.iter().map(|note| format!("Note: {note}")).collect();
+    let short = [
+        (theme::INTERRUPTED, first(&errors)),
+        (
+            theme::WAITING,
+            (!running.is_empty()).then(|| "Sessions that are or may be open are blocked".into()),
+        ),
+        (theme::WAITING, first(&notes)),
+    ];
+    let kinds = short.iter().filter(|(_, text)| text.is_some()).count();
+    let mut again = false;
+    egui::Sides::new().shrink_left().show(
+        ui,
+        |ui| {
+            // `Sides` would put them next to each other.
+            ui.vertical(|ui| {
+                // One line is as high as the buttons beside it.
+                if kinds > 1 {
+                    ui.spacing_mut().interact_size.y = 18.0;
+                }
+                for (color, text) in short {
+                    let Some(text) = text else { continue };
+                    ui.horizontal(|ui| {
+                        widgets::icon(ui, icons::ALERT, theme::BODY, color);
+                        let text = egui::RichText::new(text).color(color);
+                        ui.add(egui::Label::new(text).truncate());
+                    });
+                }
+            });
+        },
+        |ui| {
+            widgets::help(ui, "About these warnings", |ui| {
                 for error in &errors {
                     problem(ui, theme::INTERRUPTED, error);
                 }
@@ -1183,24 +1365,18 @@ fn problems(ui: &mut Ui, loaded: &Loaded, scanning: bool) -> bool {
                     let text = format!("Sessions that are or may be open are blocked: {running}.");
                     problem(ui, theme::WAITING, &text);
                 }
-                for note in notes {
-                    problem(ui, theme::WAITING, &format!("Note: {note}"));
+                for note in &notes {
+                    problem(ui, theme::WAITING, note);
                 }
             });
-    };
-    if running.is_empty() {
-        list(ui);
-        return false;
-    }
-    let mut again = false;
-    // `Sides` would put them next to each other.
-    let list = |ui: &mut Ui| ui.vertical(list);
-    egui::Sides::new().shrink_left().show(ui, list, |ui| {
-        ui.add_enabled_ui(!scanning, |ui| {
-            let icon = Some(icons::REFRESH);
-            again = widgets::ghost_button(ui, icon, "Check again").clicked();
-        });
-    });
+            if !running.is_empty() {
+                ui.add_enabled_ui(!scanning, |ui| {
+                    let icon = Some(icons::REFRESH);
+                    again = widgets::ghost_button(ui, icon, "Check again").clicked();
+                });
+            }
+        },
+    );
     again
 }
 
@@ -1208,7 +1384,7 @@ fn filters(ui: &mut Ui, loaded: &Loaded, filter: &mut Filter) {
     let projects = &loaded.data.projects;
     let chosen = filter.project.as_ref().map(|(_, name)| name.clone());
     let response = egui::ComboBox::from_id_salt("project-filter")
-        .width(160.0)
+        .width(112.0)
         .truncate()
         .selected_text(chosen.unwrap_or("All projects".into()))
         .show_ui(ui, |ui| {
@@ -1224,7 +1400,7 @@ fn filters(ui: &mut Ui, loaded: &Loaded, filter: &mut Filter) {
     name_combo(&response, "Project filter");
     const MOVED: &str = "A moved or renamed folder also counts as missing.";
     let mut response = egui::ComboBox::from_id_salt("status-filter")
-        .width(130.0)
+        .width(115.0)
         // The default cuts off the last choices.
         .height(f32::INFINITY)
         .selected_text(
@@ -1250,7 +1426,7 @@ fn filters(ui: &mut Ui, loaded: &Loaded, filter: &mut Filter) {
     }
     name_combo(&response, "Status filter");
     let response = egui::ComboBox::from_id_salt("size-filter")
-        .width(110.0)
+        .width(105.0)
         .selected_text(
             SIZE_CHOICES
                 .iter()
@@ -1269,7 +1445,7 @@ fn filters(ui: &mut Ui, loaded: &Loaded, filter: &mut Filter) {
 fn age_combo(ui: &mut Ui, min_age: &mut u64) {
     let chosen = AGE_CHOICES.iter().find(|(days, _)| days == min_age);
     let response = egui::ComboBox::from_id_salt("age-filter")
-        .width(130.0)
+        .width(112.0)
         .selected_text(chosen.map_or("", |(_, label)| label))
         .show_ui(ui, |ui| {
             for (days, label) in AGE_CHOICES {

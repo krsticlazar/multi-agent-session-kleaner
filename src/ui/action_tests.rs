@@ -14,7 +14,10 @@ use egui_kittest::{
     kittest::{NodeT, Queryable},
 };
 
-use super::{tests::harness, *};
+use super::{
+    tests::{ask, close_help, harness},
+    *,
+};
 use crate::{
     execute::tests::{Lab, bare_lab, claude, purge_lab},
     plan::{
@@ -179,6 +182,7 @@ fn the_plan_holds_the_selected_sessions_after_sorting() {
     }
     let (mut harness, _go) = window(&lab);
     click(&mut harness, "Expand gone");
+    click(&mut harness, "Filters");
     let check = |harness: &mut Harness<App>, id: &str| {
         let label = format!("Select Unnamed session, {id}");
         harness.get_by_label_contains(&label).click();
@@ -318,8 +322,11 @@ fn what_blocks_is_shown_without_arguments_and_can_be_checked_again() {
         let ctx = harness.ctx.clone();
         harness.state_mut().refresh(&ctx);
         refreshed(&mut harness);
-        assert!(shows(&harness, BLOCKED) && shows(&harness, server));
+        assert!(shows(&harness, BLOCKED));
+        ask(&mut harness, "About these warnings");
+        assert!(shows(&harness, server));
         assert!(!shows(&harness, "SECRET"));
+        close_help(&mut harness);
 
         select_and(&mut harness, "Delete selected");
         assert!(shows(&harness, "Nothing can be deleted"));
@@ -449,7 +456,9 @@ fn the_bottom_bar_purges_one_whole_project_and_says_why_it_cannot() {
         tick(&mut harness, "Select my app");
         assert!(!disabled(&harness));
         assert!(!shows(&harness, SELECT));
+        ask(&mut harness, "About these actions");
         assert!(shows(&harness, "keeps project memory. Purge deletes it."));
+        close_help(&mut harness);
         click(&mut harness, PURGE);
         // The plan draws only the visible lines.
         harness.set_size(egui::vec2(size.x, 6000.0));
@@ -868,20 +877,20 @@ fn blocked_items_have_their_whole_reason() {
 }
 
 #[test]
-fn archiving_is_under_more_and_does_not_look_like_deleting() {
+fn archiving_says_that_it_frees_nothing_and_does_not_look_like_deleting() {
     let lab = Lab::codex(&[A]);
     let (mut harness, _go) = window(&lab);
     assert!(shows(&harness, "Delete selected"));
-    assert!(!shows(&harness, "rchive selected"));
-    click(&mut harness, "More");
+    ask(&mut harness, "About these actions");
     assert!(shows(
         &harness,
         "Archiving only hides a session. It frees no space."
     ));
+    close_help(&mut harness);
     // Nothing is selected yet, so this does nothing.
     click(&mut harness, "Archive selected");
+    assert!(harness.state().action.is_none());
     click(&mut harness, "Select all");
-    click(&mut harness, "More");
     click(&mut harness, "Archive selected");
     wait_for(&mut harness, "Program");
     assert!(shows(&harness, "Archiving is not deletion."));

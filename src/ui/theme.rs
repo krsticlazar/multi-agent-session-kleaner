@@ -54,7 +54,9 @@ pub const M2: i8 = 8;
 pub const M3: i8 = 12;
 pub const M4: i8 = 16;
 pub const CONTROL_HEIGHT: f32 = 30.0;
-pub const ROW_HEIGHT: f32 = 44.0;
+/// Of the main action of a screen.
+pub const LARGE_HEIGHT: f32 = 44.0;
+pub const ROW_HEIGHT: f32 = 52.0;
 
 pub const R_SM: CornerRadius = CornerRadius::same(6);
 pub const R_MD: CornerRadius = CornerRadius::same(8);
@@ -69,6 +71,8 @@ pub const SHADOW_POPUP: Shadow = Shadow {
 
 // Type sizes in points.
 pub const TITLE: f32 = 18.0;
+/// The text of a large button.
+pub const LARGE: f32 = 15.0;
 pub const HEADING: f32 = 13.0;
 pub const BODY: f32 = 13.0;
 pub const SMALL: f32 = 11.5;

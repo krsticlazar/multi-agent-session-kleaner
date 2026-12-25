@@ -53,6 +53,18 @@ pub fn harness<'a>(app: App, width: f32) -> Harness<'a, App> {
         )
 }
 
+/// Opens the explanations behind a "?".
+pub fn ask(harness: &mut Harness<App>, name: &str) {
+    harness.get_by_label(name).click();
+    // Not `run`, because a spinner may be on the screen.
+    harness.run_steps(5);
+}
+
+pub fn close_help(harness: &mut Harness<App>) {
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(5);
+}
+
 /// Codex: A with the subagent B, and the archived C. Claude Code: A with a subagent, and B.
 fn fixture() -> Fixture {
     let fixture = Fixture::new();
@@ -264,6 +276,8 @@ fn the_filter_of_a_project_that_is_gone_stays_and_can_be_cleared() {
     show(&mut app, [codex, claude]);
     let mut harness = harness(app, 680.0);
     harness.run();
+    // The closed row says that one is on.
+    ask(&mut harness, "Filters (1)");
     let shown = |harness: &Harness<App>, wanted: &str| {
         harness.output().shapes.iter().any(|clipped| {
             matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == wanted)
@@ -283,7 +297,8 @@ fn the_filter_of_a_project_that_is_gone_stays_and_can_be_cleared() {
     // The footer counts the projects of what is selected.
     harness.get_by_label("Select all").click();
     harness.run();
-    harness.get_by_label("2 sessions in 1 project");
+    ask(&mut harness, "About these actions");
+    harness.get_by_label("Selected: 2 sessions in 1 project.");
 }
 
 #[test]
@@ -395,9 +410,15 @@ fn both_widths_fit_with_zero_one_and_both_providers() {
             }
             let mut harness = harness(app(data), width);
             harness.run();
+            ask(&mut harness, "Help and information");
+            for label in ["Information", "Delete on server"] {
+                let rect = harness.get_by_label(label).rect();
+                assert!(rect.left() >= 0.0 && rect.right() <= width, "{label}");
+            }
+            close_help(&mut harness);
+            ask(&mut harness, "Filters");
             for label in [
-                "Information",
-                "Delete on server",
+                "Help and information",
                 "Refresh",
                 "Sort",
                 "Age filter",
@@ -427,6 +448,7 @@ fn both_widths_fit_with_zero_one_and_both_providers() {
 fn the_totals_are_not_cut_off_at_the_narrowest_width() {
     let mut harness = harness(app(fixture().collect()), 680.0);
     harness.run();
+    ask(&mut harness, "Help and information");
     let shown = harness.output().shapes.iter().any(|clipped| {
         matches!(&clipped.shape, egui::Shape::Text(text)
             if text.galley.text().ends_with("sizes are estimates") && !text.galley.elided)
@@ -448,7 +470,10 @@ fn projects_without_sessions_are_listed_apart_and_cannot_be_selected() {
     harness.state_mut().current = 1;
     harness.run();
     assert!(harness.query_by_label_contains("old app").is_none());
+    ask(&mut harness, "Help and information");
     harness.get_by_label_contains("2 projects without sessions");
+    harness.get_by_label_contains("MASKL found no sessions that ran in these folders.");
+    close_help(&mut harness);
     harness.state_mut().tabs[1].selected = set(&[B]);
     harness.state_mut().tabs[1].filter.status = view::Status::NoSessions;
     harness.state_mut().tabs[1].sort = view::Sort::Largest;
@@ -458,7 +483,6 @@ fn projects_without_sessions_are_listed_apart_and_cannot_be_selected() {
     assert_eq!(app.tabs[1].rows, rows);
     assert!(app.tabs[1].matching.is_empty() && app.tabs[1].hidden == 1);
     harness.run();
-    harness.get_by_label_contains("MASKL found no sessions that ran in these folders.");
     harness.get_by_label_contains("1 selected hidden by the filter");
     // Both rows fit into the smallest window.
     harness.set_size(egui::vec2(680.0, 400.0));
@@ -681,59 +705,63 @@ fn notes_and_errors_are_below_the_running_programs_and_not_beside_them() {
         assert!(error.bottom() <= running.top(), "{error} {running}");
         assert!(running.bottom() <= note.top(), "{running} {note}");
         assert!(note.height() < 20.0, "in one line: {note}");
-        // What does not fit can be scrolled to.
-        harness.hover_at(error.center());
-        harness.event(egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            delta: egui::vec2(0.0, -1e4),
-            phase: egui::TouchPhase::Move,
-            source: egui::MouseWheelSource::Unknown,
-            modifiers: egui::Modifiers::NONE,
-        });
-        harness.run_steps(20);
-        let note = harness.get_by_label_contains("Note: ").rect();
-        let search = harness.get_by_label("Search project, session name or ID");
-        assert!(note.bottom() <= search.rect().top(), "{note} at {size}");
+        let row = harness.get_all_by_label_contains("Details of").next();
+        assert!(note.bottom() <= row.unwrap().rect().top(), "{note}");
+        // One line of each kind is always in view.
+        for text in [
+            "Cannot read locked folder",
+            "Sessions that are or may be open are blocked",
+            "Note: a note takes a line too",
+        ] {
+            assert!(in_view(&harness, text), "{text} at {size}");
+        }
     }
-    // Without the error, there is nothing to scroll in a window of the usual size.
-    let app = harness.state_mut();
-    app.loaded[0].as_mut().unwrap().data.roots.pop();
-    harness.run();
-    assert!(in_view(&harness, "Note: a note takes a line too"));
 }
 
 #[test]
-fn the_end_of_a_long_running_line_can_be_scrolled_to() {
+fn the_page_keys_reach_the_end_of_the_warnings_and_leave_the_list_alone() {
     let mut app = many_sessions();
     let data = &mut app.loaded[0].as_mut().unwrap().data;
-    data.notes.clear();
     data.running = crate::proc::tests::with_a_secret().running(Provider::Codex);
+    data.notes = vec!["one of many"; 40];
+    data.notes.push("the last one");
     let mut harness = harness(app, 680.0);
     harness.set_size(egui::vec2(680.0, 400.0));
     harness.run();
-    let line = |harness: &Harness<App>| {
-        let shapes = harness.output().shapes.iter();
-        let mut found = shapes.filter_map(|clipped| match &clipped.shape {
-            egui::Shape::Text(text) if text.galley.text().starts_with("Sessions that are") => {
-                Some((text.visual_bounding_rect(), clipped.clip_rect))
-            }
-            _ => None,
-        });
-        found.next().unwrap()
-    };
-    let (text, clip) = line(&harness);
-    assert!(text.bottom() > clip.bottom(), "{text} {clip}");
-    harness.hover_at(clip.center());
-    harness.event(egui::Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Point,
-        delta: egui::vec2(0.0, -1e4),
-        phase: egui::TouchPhase::Move,
-        source: egui::MouseWheelSource::Unknown,
-        modifiers: egui::Modifiers::NONE,
-    });
-    harness.run_steps(20);
-    let (text, clip) = line(&harness);
-    assert!(text.bottom() <= clip.bottom(), "{text} {clip}");
+    harness.get_by_label("Note: one of many (and 40 more)");
+    // With the keyboard only.
+    harness.get_by_label("About these warnings").focus();
+    harness.run();
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    assert!(!in_view(&harness, "Note: the last one"));
+    let all = harness.get_by_label_contains("a Codex background server is running (process 106)");
+    assert!(all.rect().left() >= 0.0 && all.rect().right() <= 680.0);
+    for _ in 0..20 {
+        harness.key_press(egui::Key::PageDown);
+        harness.run();
+    }
+    assert!(in_view(&harness, "Note: the last one"));
+    harness.get_by_label_contains("Details of Unknown project");
+}
+
+#[test]
+fn a_blocked_session_shows_in_its_closed_project_and_first_in_its_details() {
+    let mut data = fixture().collect();
+    let blocked = &mut data[0].projects[0].sessions;
+    let session = blocked.iter_mut().find(|s| s.id == A).unwrap();
+    session.blocked.push("a session file is empty".into());
+    let mut harness = harness(app(data), 680.0);
+    harness.set_size(egui::vec2(680.0, 400.0));
+    harness.run();
+    assert!(in_view(&harness, "Blocked (1)"));
+    harness.state_mut().choose(Some(Chosen::Session(A.into())));
+    harness.run();
+    assert!(in_view(&harness, "Blocked: a session file is empty"));
+    assert!(harness.query_by_label_contains("Deleted with it").is_none());
+    ask(&mut harness, "Technical details");
+    harness.get_by_label("a session file is empty");
+    harness.get_by_label_contains("Deleted with it");
 }
 
 /// The whole text is drawn and not cut off.
@@ -749,6 +777,7 @@ fn the_status_menu_shows_every_choice() {
     let mut app = app(fixture().collect());
     app.current = 1;
     let mut harness = harness(app, 680.0);
+    ask(&mut harness, "Filters");
     for size in [egui::vec2(680.0, 400.0), egui::vec2(960.0, 680.0)] {
         harness.set_size(size);
         harness.run();
@@ -799,6 +828,13 @@ fn keys_in_the_search_field_do_not_scroll_the_list() {
         harness.query_by_label_contains(&label).is_some()
     };
     harness.get_by_label(search).focus();
+    harness.run();
+    // A scan begins and ends while the user types.
+    let (_sender, receiver) = channel();
+    harness.state_mut().scans[1] = Some(receiver);
+    harness.run_steps(3);
+    harness.get_by_label("Reading session data…");
+    harness.state_mut().scans[1] = None;
     harness.run();
     for key in [egui::Key::End, egui::Key::PageDown] {
         harness.key_press(key);
@@ -853,6 +889,7 @@ fn information_and_delete_on_server_open_links_only_on_a_click_and_lead_back() {
     let mut harness = harness(app, 960.0);
     harness.run();
 
+    ask(&mut harness, "Help and information");
     harness.get_by_label("Information").click();
     harness.run();
     for title in [
@@ -874,8 +911,17 @@ fn information_and_delete_on_server_open_links_only_on_a_click_and_lead_back() {
     assert!(harness.query_by_label("Tested versions").is_none());
     harness.get_by_label("Refresh");
 
+    ask(&mut harness, "Help and information");
     harness.get_by_label("Delete on server").click();
     harness.run();
+    harness.get_by_label("Do this first, before you delete in MASKL.");
+    // What was not confirmed is one click away. Escape closes only that.
+    let limit = "Not confirmed: the steps in the app";
+    assert!(harness.query_by_label_contains(limit).is_none());
+    ask(&mut harness, "About deleting on the server");
+    harness.get_by_label_contains(limit);
+    close_help(&mut harness);
+    assert!(harness.query_by_label_contains(limit).is_none());
     let step = "Quit the app fully and press Refresh in MASKL. Delete what is still listed.";
     harness.get_by_label(step).click();
     harness.run();
@@ -902,6 +948,11 @@ fn information_and_delete_on_server_open_links_only_on_a_click_and_lead_back() {
     urls.push("https://claude.ai/settings/data-privacy-controls");
     assert_eq!(*opened.lock().unwrap(), urls);
     harness.get_by_label_contains("The browser did not open");
+    ask(&mut harness, "About deleting on the server");
+    ask(&mut harness, "Anthropic: how long data is stored");
+    urls.push("https://privacy.claude.com/en/articles/10023548-how-long-do-you-store-my-data");
+    assert_eq!(*opened.lock().unwrap(), urls);
+    close_help(&mut harness);
     harness.get_by_label("Back to sessions").click();
     harness.run();
     assert!(harness.query_by_label("Back to sessions").is_none());

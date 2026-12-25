@@ -49,6 +49,10 @@ pub fn scroll_keys(ui: &Ui) {
     if ui.ctx().text_edit_focused() {
         return;
     }
+    // An open popup gets them, not what is behind it.
+    if egui::Popup::is_any_open(ui.ctx()) && ui.layer_id().order != egui::Order::Foreground {
+        return;
+    }
     // Once something has the focus, the arrows move it.
     let free = ui.memory(|memory| memory.focused().is_none());
     let line = if free { theme::ROW_HEIGHT } else { 0.0 };
@@ -108,21 +112,40 @@ enum Kind {
 
 /// One painted control: `text` is the exact button text and the accessible name.
 fn control(ui: &mut Ui, kind: Kind, icon: Option<&str>, text: &str) -> Response {
+    named_control(ui, kind, false, icon, text, text)
+}
+
+/// `name` is the accessible name. It says more than `text` where there is little room.
+fn named_control(
+    ui: &mut Ui,
+    kind: Kind,
+    large: bool,
+    icon: Option<&str>,
+    text: &str,
+    name: &str,
+) -> Response {
     let ghost = kind == Kind::Ghost;
-    let font = FontId::proportional(if ghost { theme::SMALL } else { theme::BODY });
+    let font = match kind {
+        _ if large => fonts::semibold(theme::LARGE),
+        Kind::Ghost => FontId::proportional(theme::SMALL),
+        _ => FontId::proportional(theme::BODY),
+    };
     let text_galley = (!text.is_empty()).then(|| galley(ui, text, font));
     let icon_galley = icon.map(|i| galley(ui, i, fonts::icon(ICON_SIZE)));
     let parts: Vec<&Arc<Galley>> = icon_galley.iter().chain(text_galley.iter()).collect();
     let gap = theme::S1 + 2.0;
     let content =
         parts.iter().map(|g| g.size().x).sum::<f32>() + gap * parts.len().saturating_sub(1) as f32;
-    let pad = if ghost { theme::S2 } else { theme::S3 };
-    let height = if ghost { 24.0 } else { theme::CONTROL_HEIGHT };
+    let (pad, height) = match kind {
+        _ if large => (theme::S4, theme::LARGE_HEIGHT),
+        Kind::Ghost => (theme::S2, 24.0),
+        _ => (theme::S3, theme::CONTROL_HEIGHT),
+    };
     let size = vec2(content + 2.0 * pad, height);
 
     let enabled = ui.is_enabled();
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, text));
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, name));
     if !ui.is_rect_visible(rect) {
         return response;
     }
@@ -208,6 +231,54 @@ pub fn ghost_button(ui: &mut Ui, icon: Option<&str>, text: &str) -> Response {
     control(ui, Kind::Ghost, icon, text)
 }
 
+pub fn large_button(ui: &mut Ui, icon: Option<&str>, text: &str, name: &str) -> Response {
+    named_control(ui, Kind::Secondary, true, icon, text, name)
+}
+
+pub fn large_primary_button(ui: &mut Ui, icon: Option<&str>, text: &str) -> Response {
+    named_control(ui, Kind::Primary, true, icon, text, text)
+}
+
+/// Only for what deletes.
+pub fn large_danger_button(ui: &mut Ui, icon: Option<&str>, text: &str, name: &str) -> Response {
+    named_control(ui, Kind::Danger, true, icon, text, name)
+}
+
+/// `name` is its tooltip and accessible name.
+pub fn icon_button(ui: &mut Ui, icon: &str, name: &str) -> Response {
+    named_control(ui, Kind::Secondary, false, Some(icon), "", name).on_hover_text(name)
+}
+
+/// The "?" button and what it opens: explanations that are not needed all the time. Escape or a
+/// click elsewhere closes it, and the page keys scroll it.
+pub fn help(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui)) {
+    let button = named_control(ui, Kind::Secondary, false, None, "?", name).on_hover_text(name);
+    let window = ui.ctx().content_rect().size();
+    egui::Popup::from_toggle_button_response(&button)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .gap(theme::S1)
+        .frame(egui::Frame::popup(ui.style()).inner_margin(theme::M3))
+        .show(|ui| {
+            // It fits above or below its button in the smallest window.
+            egui::ScrollArea::vertical()
+                .max_height(window.y * 0.6)
+                .show(ui, |ui| {
+                    scroll_keys(ui);
+                    ui.set_width(420.0);
+                    // Room for the scroll bar.
+                    ui.set_max_width(420.0 - theme::S3);
+                    ui.spacing_mut().item_spacing.y = theme::S2;
+                    // Else a line of text is as high as a button.
+                    ui.spacing_mut().interact_size.y = 18.0;
+                    add(ui);
+                });
+        });
+}
+
+pub fn wrapped(ui: &mut Ui, text: &str) {
+    ui.add(egui::Label::new(text).wrap());
+}
+
 /// A glyph beside text that already says it all: screen readers skip it.
 pub fn icon(ui: &mut Ui, glyph: &str, size: f32, color: Color32) {
     let response = ui.label(RichText::new(glyph).font(fonts::icon(size)).color(color));
@@ -218,6 +289,8 @@ pub fn icon(ui: &mut Ui, glyph: &str, size: f32, color: Color32) {
 pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str) -> Response {
     let response = ui.add(
         egui::TextEdit::singleline(text)
+            // What comes and goes beside it must not take its focus.
+            .id_salt("search")
             .hint_text(RichText::new(hint).color(theme::TEXT_TERTIARY))
             .desired_width(f32::INFINITY)
             .margin(Margin {
@@ -239,14 +312,6 @@ pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str) -> Response {
         theme::TEXT_TERTIARY,
     );
     response
-}
-
-pub fn stat(ui: &mut Ui, value: &str, label: &str) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = theme::S1;
-        ui.label(RichText::new(value).monospace().color(theme::TEXT_PRIMARY));
-        ui.label(RichText::new(label).color(theme::TEXT_SECONDARY));
-    });
 }
 
 pub fn section_heading(ui: &mut Ui, text: &str) {

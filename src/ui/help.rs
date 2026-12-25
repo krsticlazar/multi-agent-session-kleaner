@@ -190,7 +190,18 @@ impl Help {
     // Not a second window of the system: eframe shows only the first one to screen readers.
     pub fn show(&mut self, ui: &mut Ui, frame: egui::Frame, open: &dyn Fn(&str) -> bool) -> bool {
         let Some(page) = self.page else { return false };
-        let mut leave = ui.input(|input| input.key_pressed(egui::Key::Escape));
+        // Escape first closes what "?" opened.
+        let mut leave = !egui::Popup::is_any_open(ui.ctx())
+            && ui.input(|input| input.key_pressed(egui::Key::Escape));
+        let mut clicked = None;
+        let blocks: Vec<&Block> = match page {
+            Page::Information => self.sections[self.section].blocks.iter().collect(),
+            Page::Server => server_blocks(&self.sections, self.claude),
+        };
+        // On "Delete on server", the explanations are behind "?".
+        let (blocks, more): (Vec<&Block>, Vec<&Block>) = blocks
+            .into_iter()
+            .partition(|block| page == Page::Information || is_step(block));
         egui::Panel::top("help-top").frame(frame).show(ui, |ui| {
             egui::Sides::new().shrink_left().show(
                 ui,
@@ -206,26 +217,32 @@ impl Help {
                         ui.selectable_value(&mut self.claude, true, "Claude Code");
                     }
                 },
-                |ui| leave |= widgets::button(ui, None, "Back to sessions").clicked(),
-            );
-        });
-        let blocks: Vec<&Block> = match page {
-            Page::Information => {
-                egui::Panel::left("help-sections")
-                    .frame(frame)
-                    .exact_size(190.0)
-                    .resizable(false)
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            for (at, section) in self.sections.iter().enumerate() {
-                                ui.selectable_value(&mut self.section, at, &section.title);
+                |ui| {
+                    if page == Page::Server {
+                        widgets::help(ui, "About deleting on the server", |ui| {
+                            for block in &more {
+                                clicked = clicked.or(show_block(ui, block, &mut self.ticked));
                             }
                         });
+                    }
+                    leave |= widgets::button(ui, None, "Back to sessions").clicked();
+                },
+            );
+        });
+        if page == Page::Information {
+            egui::Panel::left("help-sections")
+                .frame(frame)
+                .exact_size(210.0)
+                .resizable(false)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = theme::S2;
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for (at, section) in self.sections.iter().enumerate() {
+                            ui.selectable_value(&mut self.section, at, &section.title);
+                        }
                     });
-                self.sections[self.section].blocks.iter().collect()
-            }
-            Page::Server => server_blocks(&self.sections, self.claude),
-        };
+                });
+        }
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             if let Some(url) = &self.failed {
                 let text = format!("The browser did not open. The address is {url}");
@@ -237,20 +254,28 @@ impl Help {
             area.show(ui, |ui| {
                 widgets::scroll_keys(ui);
                 ui.set_max_width(TEXT_WIDTH.min(ui.available_width() - theme::S3));
-                ui.spacing_mut().item_spacing.y = theme::S2;
+                ui.spacing_mut().item_spacing.y = theme::S3;
                 // Else the first line of a paragraph is as high as a button.
                 ui.spacing_mut().interact_size.y = 18.0;
                 if page == Page::Information {
                     let title = RichText::new(&self.sections[self.section].title);
                     ui.label(title.font(fonts::semibold(theme::TITLE)));
                 }
+                // Only the first sentence; "?" has the rest.
+                if let Some(Block::Text(spans)) = more.first()
+                    && let Some(Span::Text(text)) = spans.first()
+                {
+                    let first = text.split_inclusive(". ").next().unwrap_or(text);
+                    ui.label(first.trim_end());
+                }
                 for block in blocks {
-                    if let Some(url) = show_block(ui, block, &mut self.ticked) {
-                        self.failed = (!open(url)).then(|| url.to_owned());
-                    }
+                    clicked = clicked.or(show_block(ui, block, &mut self.ticked));
                 }
             });
         });
+        if let Some(url) = clicked {
+            self.failed = (!open(url)).then(|| url.to_owned());
+        }
         if leave {
             self.page = None;
             self.failed = None;
@@ -276,6 +301,14 @@ fn server_blocks(sections: &[Section], claude: bool) -> Vec<&Block> {
         .collect()
 }
 
+/// What the user does, not what explains it.
+fn is_step(block: &Block) -> bool {
+    matches!(
+        block,
+        Block::Heading(_) | Block::Open { .. } | Block::Check(_)
+    )
+}
+
 /// The address of a link that was clicked.
 fn show_block<'a>(ui: &mut Ui, block: &'a Block, ticked: &mut HashSet<String>) -> Option<&'a str> {
     match block {
@@ -298,7 +331,7 @@ fn show_block<'a>(ui: &mut Ui, block: &'a Block, ticked: &mut HashSet<String>) -
             });
         }
         Block::Open { text, url } => {
-            let button = widgets::primary_button(ui, Some(icons::EXTERNAL_LINK), text);
+            let button = widgets::large_primary_button(ui, Some(icons::EXTERNAL_LINK), text);
             if button.on_hover_text(url).clicked() {
                 return Some(url);
             }

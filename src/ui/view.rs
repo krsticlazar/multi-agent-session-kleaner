@@ -207,10 +207,12 @@ pub fn path_text(path: &Path) -> String {
     path.to_string_lossy().replace(char::is_control, "\u{fffd}")
 }
 
+pub const UNNAMED: &str = "Unnamed session";
+
 pub fn session_name(session: &Session) -> String {
     let name = session.name.as_deref().map(one_line);
     name.filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| "Unnamed session".into())
+        .unwrap_or_else(|| UNNAMED.into())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -284,6 +286,14 @@ pub struct Filter {
 impl Filter {
     pub fn is_on(&self) -> bool {
         *self != Filter::default()
+    }
+
+    /// How many are on, without the text.
+    pub fn count(&self) -> usize {
+        usize::from(self.project.is_some())
+            + usize::from(self.status != Status::All)
+            + usize::from(self.min_size > 0)
+            + usize::from(self.min_age > 0)
     }
 }
 
@@ -626,6 +636,9 @@ pub fn state_text(session: &Session) -> &'static str {
     }
 }
 
+/// The title of the section with the reasons.
+pub const BLOCKED: &str = "Why it is blocked";
+
 /// What the details view is about.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Chosen {
@@ -815,9 +828,7 @@ fn session_details(loaded: &Loaded, n: usize) -> Details {
         ("With subagents", size_text(node.size)),
     ]);
     if !session.blocked.is_empty() {
-        details
-            .sections
-            .push(("Why it is blocked", session.blocked.clone()));
+        details.sections.push((BLOCKED, session.blocked.clone()));
     }
 
     let named = |id: &str| match loaded.node(id) {
