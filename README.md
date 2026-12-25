@@ -6,6 +6,7 @@ A free, open-source Windows desktop app that lists and permanently deletes local
 [![Windows](https://img.shields.io/badge/Platform-Windows-0078D4)](https://www.microsoft.com/windows/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Latest Release](https://img.shields.io/github/v/release/krsticlazar/multi-agent-session-kleaner)](https://github.com/krsticlazar/multi-agent-session-kleaner/releases/latest)
+[![LinkedIn](https://img.shields.io/badge/LinkedIn-krsticlazar-0A66C2)](https://www.linkedin.com/in/krsticlazar)
 
 ![Illustration of MASKL: select sessions, confirm the deletion, see the result](docs/images/hero.png)
 
