@@ -2,7 +2,7 @@
 
 MASKL is a Windows desktop app that lists the session data that Codex and Claude Code keep on your computer. It archives Codex sessions and permanently deletes the sessions of both that you select and confirm.
 
-Download MASKL only from the [Releases page of this repository](https://github.com/krsticlazar/multi-agent-session-kleaner/releases). This guide was checked on 2026-12-24.
+Download MASKL only from the [Releases page of this repository](https://github.com/krsticlazar/multi-agent-session-kleaner/releases). This guide was checked on 2026-12-25.
 
 ## What MASKL deletes
 
@@ -288,7 +288,7 @@ The tests ran on Windows 11 with the real programs, disposable sessions and a lo
 
 MASKL asks GitHub once at each start whether there is a newer release. There is no setting to turn this off. Without a connection, or if anything goes wrong, MASKL says nothing and works as usual. It does not ask again until the next start.
 
-- The check is one request to `api.github.com`. It sends the name and version of MASKL, such as `maskl/0.2.0`. As with every connection, GitHub sees your IP address. Nothing about you, your sessions or your projects is sent.
+- The check is one request to `api.github.com`. It sends the name and version of MASKL, such as `maskl/0.3.0`. As with every connection, GitHub sees your IP address. Nothing about you, your sessions or your projects is sent.
 - If there is a newer release, "Update available" appears at the top. Nothing is downloaded until you press "Update & restart".
 - An update downloads three files from the release on `github.com`, which sends the download on to GitHub's file servers: the program, a list of checksums and its signature.
 - MASKL installs the program only if the signature is from the key of MASKL's maker and the checksum is right. The public key is part of MASKL.
